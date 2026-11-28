@@ -1121,42 +1121,70 @@
       return Number.isFinite(measured) ? { ticks: Math.max(0, Math.min(of, measured)), of, source: 'measured' }
         : { ticks: CHANNEL_GUESS, of, source: 'guess' };
     }
-    const isArea = (s) => s.coefficient != null ? !!s.area : s.effects.some((e) => e.target === 'ALL_ENEMY');
+    const isArea = (s) => s.heart ? !!s.area : s.effects.some((e) => e.target === 'ALL_ENEMY');
     function castMultiplier(s, state) {
       if (!s) return 1;
       const rules = parse(s.combatRules, {}) || {}, channel = channelTicks(s, state);
       const area = isArea(s) ? 1 + (skillTargets(s, state) - 1) * (rules.secondaryDamageRate ?? 1) : 1;
-      if (s.coefficient != null) return s.coefficient * (channel ? channel.ticks / channel.of : 1) * area;
+      if (s.heart) return (channel ? channel.ticks / channel.of : 1) * area;
       return (channel ? channel.ticks * CHANNEL_SKILLS[s.id].rate : Math.max(1, num(s.hitCount)) * (rules.hitDamageRate ?? 1)) * area;
     }
-    // The 心法 skills of the client of 2026-11-28 (store `characterSkills`). A hit of such a skill is the old hit formula
-    // times the skill's total coefficient `damage[0]` (spread evenly over a channel's ticks; `secondary` on each further
-    // target), with no flat attack bonus, and the sect's element rates (`rates`, %) replace the old stance's PASSIVE_DMG.
-    // Fitted on recorded hits of roles 588, 587 and 184 on 2026-11-28: main and element parts agree to 0.01% up to one
-    // factor per role (1.07, 0.845, 1.54) and 7–10% more for skills than for the basic attack. Those factors scale all
-    // damage alike, so they do not change a gear comparison and are left out. Only skills that deal damage take part;
-    // a rage skill only when it is the chosen one. The old type 3 skill still carries the sect's PASSIVE_STAT (the
-    // combat state's 门派属性 has the same ones), and the chosen stance's 「提升X」 effects act like a buff.
+    // The 心法 skills of the client of 2026-11-28 evening (store `characterSkills`; the morning's coefficient `damage`
+    // is gone). A hit of such a skill is the old hit formula with the skill's `attackAttribute` raised by
+    // attackPoints[0] + attackGrowth[0] × (心法 level − 1) (`dualAtk` raises 外攻 and 内攻; `direct` adds that much
+    // damage instead), split evenly over a channel's hits, and the sect's element rates (`rates`, %) replace the old
+    // stance's PASSIVE_DMG. The basic attack has such a bonus too. Live hits of 2026-11-28 evening match it, every
+    // skill of a role with the same factor (歌 1.31); that factor scales all damage alike and is left out. Only skills
+    // that deal damage take part; a rage skill only when it is the chosen one. The old type 3 skill still carries the
+    // sect's PASSIVE_STAT, and the chosen stance's 「提升X」 effects act like a buff.
     const HEART_STATS = { 外攻: 'EXT_ATK', 内攻: 'INT_ATK', 外防: 'EXT_DEF', 内防: 'INT_DEF', 冰攻: 'ICE_ATK', 火攻: 'FIRE_ATK',
-      毒攻: 'POISON_ATK', 玄攻: 'HOLY_ATK', 最大气血: 'HP', 会心: 'CRIT_RATE', 命中: 'PRECISION', 闪避: 'AVOIDANCE' };
+      毒攻: 'POISON_ATK', 玄攻: 'HOLY_ATK', 最大气血: 'HP', 会心: 'CRIT_RATE', 命中: 'PRECISION', 闪避: 'AVOIDANCE',
+      四系攻击: ['ICE_ATK', 'FIRE_ATK', 'POISON_ATK', 'HOLY_ATK'], 双防: ['EXT_DEF', 'INT_DEF'] };
     const HEART_ELEMENTS = ['ICE', 'FIRE', 'POISON', 'HOLY'];
+    const HEART_ATTACKS = { extAtk: ['extAtk'], intAtk: ['intAtk'], dualAtk: ['extAtk', 'intAtk'], iceAtk: ['iceAtk'],
+      fireAtk: ['fireAtk'], poisonAtk: ['poisonAtk'], holyAtk: ['holyAtk'], direct: [] };
+    // A 心法 skill's attack bonus, or null for a skill without one (or with an attribute this script does not know).
+    function heartAttack(d) {
+      const points = array(d?.attackPoints);
+      if (!points.length || !Object.hasOwn(HEART_ATTACKS, d.attackAttribute)) return null;
+      return { attrs: HEART_ATTACKS[d.attackAttribute], base: num(points[0]), grow: num(array(d.attackGrowth)[0]),
+        direct: d.attackAttribute === 'direct' };
+    }
     // 预约招式 (client of 2026-11-28): the server's own choice casts the 心法 skills rarely on farm maps (歌: 9 of a
     // possible 80 西子捧心 in 22 minutes). Queuing (COMBAT_QUEUE_SKILL, the skill bar's left click) a ready damage skill
     // worth more than the basic attack (coefficient 1) whenever the queue is empty raised own damage per second by 38%,
     // 19% and 33% for 歌, 华 and Ai (2 × 2 minutes each, live 2026-11-28). The chosen rage skill goes first when it has
     // the rage and is off cooldown; queuing past it cut its casts by half. An area skill counts its further targets.
-    function queueChoice(d) {
+    // Since the evening update the combat state's skills carry no damage data (and cost 内力): a skill's worth is its
+    // expected damage from the book's attack bonus on the current target and then the other living monsters up to its
+    // target cap, each at most the monster's remaining 气血, and it must beat the basic attack's. Where the basic attack
+    // kills, queuing single-target skills anyway cut 歌's kills per minute from 35.5 to 26 (2 minutes each, live
+    // 2026-11-28 evening); with the cap nothing was queued and kills held (37). The cap ignores the unknown role factor.
+    function queueChoice(d, book) {
       const p = d?.player;
-      if (d?.stage !== 'running' || !p || p.isDead || p.queuedSkillId != null) return null;
-      const now = num(d.serverTime), skills = array(p.skills), ready = (s) => num(s.nextAvailableAt) <= now;
-      const rageSkill = skills.find((s) => num(s?.character?.rage) > 0);
-      if (rageSkill && num(p.characterState?.rage) >= num(rageSkill.character.rage) && ready(rageSkill)) return null;
-      const alive = array(d.monsterSlots).filter((m) => m && !m.isDead).length;
-      let best = null, bestValue = 1;
+      if (d?.stage !== 'running' || !p || p.isDead || p.queuedSkillId != null || !Array.isArray(book?.skills)) return null;
+      const defs = new Map(book.skills.map((e) => [num(e?.definition?.id), e.definition]));
+      const now = num(d.serverTime), skills = array(p.skills).filter((s) => defs.has(num(s?.id)));
+      const ready = (s) => num(s.nextAvailableAt) <= now && num(p.currentMp) >= num(s.mpCost);
+      const rageSkill = skills.find((s) => num(defs.get(num(s.id)).rage) > 0);
+      if (rageSkill && num(p.rage ?? p.characterState?.rage) >= num(defs.get(num(rageSkill.id)).rage) && ready(rageSkill)) return null;
+      const alive = array(d.monsterSlots).filter((m) => m && !m.isDead && m.base);
+      const targets = [...alive.filter((m) => m.id === p.targetId), ...alive.filter((m) => m.id !== p.targetId)];
+      const mult = Object.fromEntries(elements.map((e, i) => [e, 1 + num(array(book.rates)[i]) / 100]));
+      const worth = (s) => {
+        const def = defs.get(num(s.id)), attack = heartAttack(def);
+        if (!attack || !p.base) return 0;
+        const bonus = effectValue(attack, Math.max(1, num(s.level))), a = { ...p.base };
+        for (const k of attack.attrs) a[k] = num(a[k]) + bonus;
+        return targets.slice(0, Math.max(1, num(def.maxTargets))).reduce((sum, m) => sum + Math.min(num(m.currentHp),
+          combatDamage(a, m.base, num(p.level), num(m.level), mult, {}, attack.direct ? bonus : 0)), 0);
+      };
+      const basic = skills.find((s) => defs.get(num(s.id)).kind === '普攻');
+      let best = null, bestValue = basic ? worth(basic) : 0;
       for (const s of skills) {
-        const c = s?.character, coefficient = num(array(c?.damage)[0]);
-        if (!c || c.kind === '普攻' || num(c.rage) > 0 || !(coefficient > 0) || !ready(s)) continue;
-        const value = coefficient + num(c.secondary) * Math.max(0, Math.min(alive, num(c.maxTargets)) - 1);
+        const def = defs.get(num(s.id));
+        if (def.kind === '普攻' || num(def.rage) > 0 || !ready(s)) continue;
+        const value = worth(s);
         if (value > bestValue) { best = s; bestValue = value; }
       }
       return best ? num(best.id) : null;
@@ -1167,13 +1195,15 @@
       const heartLevel = (d) => num(array(book.hearts).find((h) => num(h?.definition?.id) === num(d.heart))?.level);
       const skills = [];
       for (const entry of book.skills) {
-        const d = entry?.definition, coefficient = num(array(d?.damage)[0]);
-        if (!d || !entry.learned || !(coefficient > 0) || d.kind === '被动' || String(d.kind).endsWith('姿态') ||
+        const d = entry?.definition, attack = heartAttack(d);
+        if (!d || !entry.learned || !attack || d.kind === '被动' || String(d.kind).endsWith('姿态') ||
             (num(d.rage) > 0 && num(d.id) !== num(book.rageSkill))) continue;
         const hits = Math.max(1, num(d.hits)), targets = Math.max(1, num(d.maxTargets));
         skills.push({ id: num(d.id), legacy: num(d.legacy) || null, name: d.name, type: 1, cd: num(d.cooldown), level: heartLevel(d),
-          hitCount: hits, coefficient, area: targets > 1, combatRules: { maxTargets: targets, secondaryDamageRate: num(d.secondary) / coefficient },
-          ...(hits > 1 && num(d.interval) > 0 ? { channelOf: hits } : {}), effects: [] });
+          hitCount: hits, heart: true, area: targets > 1, combatRules: { maxTargets: targets, secondaryDamageRate: 1 },
+          ...(hits > 1 && num(d.interval) > 0 ? { channelOf: hits } : {}),
+          ...(attack.direct ? { direct: { base: attack.base, grow: attack.grow } } : {}),
+          effects: attack.attrs.map((attr) => ({ type: 'INSTANT', target: 'ENEMY', calc: 'PLUS', attr, base: attack.base, grow: attack.grow })) });
       }
       const passive = array(state.skills).filter((s) => num(s?.skillDetail?.type) === 3 && num(s.currentLevel) > 0 &&
           num(s.skillDetail.unlockLevel) <= num(state.role?.level))
@@ -1183,8 +1213,8 @@
       });
       const stance = book.stance ? book.skills.find((e) => num(e?.definition?.id) === num(book.stance)) : null;
       const buffs = array(stance?.learned ? stance.definition.effects : []).flatMap((e) => {
-        const attr = HEART_STATS[/^提升(?:基础)?(.+)$/.exec(e?.kind)?.[1]], value = Number(e?.value);
-        return attr && Number.isFinite(value) && String(e.unit).startsWith('%') ? [{ attr, value: value / 100 }] : [];
+        const attrs = [HEART_STATS[/^提升(?:基础)?(.+)$/.exec(e?.kind)?.[1]] ?? []].flat(), value = Number(e?.value);
+        return Number.isFinite(value) && String(e.unit).startsWith('%') ? attrs.map((attr) => ({ attr, value: value / 100 })) : [];
       });
       return { skills, passive, buffs };
     }
@@ -1261,6 +1291,7 @@
       };
       const cast = (s, share, channel = channelTicks(s, state)) => ({ id: s?.id, name: s?.name, share,
         bonus: s ? bonus(s) : {}, multiplier: castMultiplier(s, state), ...(channel ? { channel } : {}),
+        ...(s?.direct ? { direct: effectValue(s.direct, s.level) } : {}),
         hits: s ? (channel ? channel.ticks : Math.max(1, num(s.hitCount))) * (isArea(s) ? skillTargets(s, state) : 1) : 1 });
       for (const s of skills) {
         if (num(s.type) === 3) for (const e of s.effects) {
@@ -1346,12 +1377,13 @@
       for (const k in factors) if (Object.hasOwn(factors, k)) a[k] = num(a[k]) * factors[k];
       return a;
     }
-    function combatDamage(a, d, la, ld, mult, parts) {
+    // `direct`: a 心法 skill's flat damage. It lands or misses with the hit but does not crit (live 2026-11-28).
+    function combatDamage(a, d, la, ld, mult, parts, direct = 0) {
       const { main, elem } = hitDamage(a, d, la, ld, mult, parts),
         precision = num(a.precision), avoidance = num(d.avoidance),
         ratio = precision + avoidance === 0 ? 0 : precision / (precision + avoidance);
       return ratio * (main * (1 + (critMultiplier(num(a.critRate), num(d.critDef)) - 1) *
-        critChance(num(a.critRate), num(d.critDef))) + elem);
+        critChance(num(a.critRate), num(d.critDef))) + elem + direct);
     }
     function combatParts(values, ctx) {
       const me = combatPlus(values, ctx.buffs, {}), castValues = {}, enemy = {}, activeMe = {}, parts = {};
@@ -1372,7 +1404,7 @@
         if (effect) { artifact = effect; uptime += w * effect.uptime; }
         for (const cast of ctx.casts)
           out += w * cast.share * (cast.multiplier ?? 1) * (effect?.damageMult ?? 1) *
-            combatDamage(combatPlus(activeMe, cast.bonus, castValues), enemy, ctx.me.level, target.level, ctx.elementMult, parts);
+            combatDamage(combatPlus(activeMe, cast.bonus, castValues), enemy, ctx.me.level, target.level, ctx.elementMult, parts, cast.direct);
         taken += w * combatDamage(enemy, activeMe, target.level, ctx.me.level, EMPTY_MULT, parts);
       }
       return { out: out / weight, taken: taken / weight * (ctx.stun ?? 1), hp: hp / weight,
@@ -4618,7 +4650,7 @@
       template, equipQuality, setTemplateIds, sellPlan, gemScoreOrder, smeltProtected, MATERIAL_TYPES,
       SLOT_NAMES, SLOT_SHORT, setCollection, setOfTemplate, boundFilterMatch, bagFilterMatch, equipmentTemplateId, setIndex,
       poolMaps, scoreTargets, survivalWeight, healPerSecond, scoringStatus, scoringText, SUSTAIN_LINE, LOW_HP_SHARE, HP_LINE,
-      CHANNEL_SKILLS, CHANNEL_GUESS, channelTicks, heartSkills, queueChoice,
+      CHANNEL_SKILLS, CHANNEL_GUESS, channelTicks, heartSkills, heartAttack, queueChoice,
       viewedState, isViewedProfile, viewedSkillsMissing, listingBuyable, profileRoleId, profileState, profileScoreText, profileScoreValue, tooltipContext,
       TRADE_CATEGORIES, TRADE_CURRENCIES, TRADE_FEED, tradeCategory, tradeCategoryKey, tradeRuleId, tradeRule, tradeConfig,
       tradeRules, tradeNeedsTarget, tradeTarget, tradeSafe, tradeCurrency, tradeUnitText, tradeNet, tradeExpiry, tradeClaimText, tradeAssetNames,
@@ -4627,7 +4659,7 @@
       transferKind, transferKeyRole, transferMerge, transferMergeData,
       CRIT_BASE, CRIT_RATE, CRIT_FLOOR, CRIT_DEF_OFFSET, CRIT_DEF_RATE, CRIT_DEF_DIVISOR, critMultiplier,
       CRIT_CHANCE_CAP, CRIT_MULT_CAP, critChance,
-      MAIN_SOFTCAP, ELEMENT_RATE, hitDamage, setEffects, combatContext, combatParts, combatValue, combatWeights, gearWeights, statScore,
+      MAIN_SOFTCAP, ELEMENT_RATE, hitDamage, combatDamage, setEffects, combatContext, combatParts, combatValue, combatWeights, gearWeights, statScore,
       hiddenClaimElement,
       equipmentStats, bloodJadeLevel, bloodJadeSet,
       scoreStats,
@@ -6343,9 +6375,9 @@
         }
         if (start && battle.stage !== 'idle') return true;
         if (!start) return true;
+        // The client of 2026-11-28 evening moved 战斗 from the menu's `items` to its `topItems`.
         for (const vm of this.components()) {
-          const items = vm.props?.items;
-          if (!Array.isArray(items)) continue;
+          const items = [vm.props?.items, vm.props?.topItems].flatMap((list) => Array.isArray(list) ? list : []);
           const item = items.find((i) => i?.label === '战斗'),
             click = vm.vnode?.props?.onClick;
           if (item && typeof click === 'function') {
@@ -9042,7 +9074,7 @@
       // At most one 预约 a second, while the autopilot runs; the next state shows whether the queue took it.
       queueSkill(data, now = Date.now()) {
         if (!this.enabled || !this.prefs.battle.queueSkills || now - (this.queuedSkillAt || 0) < 1000) return;
-        const id = P.queueChoice(data);
+        const id = P.queueChoice(data, this.bridge.character?.()?.characterSkills);
         if (id && this.bridge.sendManual('COMBAT_QUEUE_SKILL', { skillId: id })) this.queuedSkillAt = now;
       }
       received(type, packet) {
@@ -12176,7 +12208,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             f('候选地图数', 'battle.smartMaps', { unit: '张', dependsOn: 'battle.smart', min: 2, max: 8 }) +
             f('每图试打', 'battle.smartMinutes', { unit: '分钟', dependsOn: 'battle.smart', min: 5, max: 60 }) +
             f('复查间隔', 'battle.smartHours', { unit: '小时', dependsOn: 'battle.smart', min: 1, max: 48, help: '实测数据超过这个时间就重新试打；明显较差的地图按 4 倍间隔复查' }) +
-            f('自动预约招式', 'battle.queueSkills', { help: '游戏 11 月 28 日起挂机时很少自己放招式。开启后战斗中预约位空着时，替你预约一个已冷却好、比普攻伤害高的招式（同左键点技能栏），群攻按在场怪物数算；出战怒气技能放时先让它放。实测三个角色的输出提高约两到四成' }) +
+            f('自动预约招式', 'battle.queueSkills', { help: '游戏 11 月 28 日起挂机时很少自己放招式。开启后战斗中预约位空着时，替你预约一个已冷却好、内力够、比普攻伤害高的招式（同左键点技能栏）：按心法的攻击加成估算对当前目标和其余怪物（不超过目标上限）的伤害，每只怪最多算到它剩下的气血，所以普攻就能打死时不预约单体招式，群攻按在场怪物数算；出战怒气技能放时先让它放' }) +
             f('阵亡后返城重新选择', 'battle.recoverDeath') +
             f('阵亡后降低选图等级', 'battle.deathDowngrade', { help: '每次阵亡把自动选图的等级再降 5 级，刷新页面后恢复；关闭后按原选图等级差挂机。智能选图时改为阵亡的地图暂停 4 个复查间隔（默认 24 小时）', dependsOn: 'battle.recoverDeath' }) +
             f('每小时阵亡上限', 'battle.maxDeathsPerHour', { unit: '次', help: '达到后暂停托管，0 不限', dependsOn: 'battle.recoverDeath' }) +
