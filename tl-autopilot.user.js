@@ -780,26 +780,38 @@
     function bloodJadeSet(items) {
       return new Set(array(items).filter(bloodJadeFull).map(equipmentTemplateId)).size >= 3 ? 1.1 : 1;
     }
+    const FEIHUANG_ID = 11200001, FEIHUANG_CRIT_CAP = 15;
+    // The game rounds every stat of an item, base and affix apart: the server's totals of three roles on 2026-11-29
+    // leave the same bare character (气血 6525, 命中 130, 会心 10) only when rounded as the client does.
+    const itemStat = Math.round;
     function equipmentStats(eq, gemInfos) {
       const t = template(eq),
         base = stats(t.baseStats),
         out = {};
       // 装备刻铭 (client of 2026-11-23) adds 10% to the enhance percentage of the base stats.
-      addStats(out, base, 1 + (ENHANCE[integer(eq?.enhanceLevel)] || 0) / 100 + (eq?.inscribed ? 0.1 : 0));
+      const factor = 1 + (ENHANCE[integer(eq?.enhanceLevel)] || 0) / 100 + (eq?.inscribed ? 0.1 : 0);
+      for (const [k, n] of Object.entries(base)) addStats(out, { [k]: itemStat(n * factor) });
+      // 飞蝗石: its base 会心 stops at 15 however far it is enhanced (the client's 「最多15点」; the server's totals of
+      // three roles on 2026-11-29 fit only with the cap). Its gems add on top.
+      if (out.critRate > FEIHUANG_CRIT_CAP && equipmentTemplateId(eq) === FEIHUANG_ID) out.critRate = FEIHUANG_CRIT_CAP;
       for (const [k, n] of Object.entries(parse(eq?.extraStats || t.extraStats, {}) || {}))
-        if (Number.isFinite(Number(n))) addStats(out, { [camel(k)]: num(n) }, 1 + bloodJadeLevel(eq, k) / 10);
+        if (Number.isFinite(Number(n))) addStats(out, { [camel(k)]: itemStat(num(n) * (1 + bloodJadeLevel(eq, k) / 10)) });
       const qual = stats(eq?.appraisalStats);
       if (eq?.isAppraisal && [1, 12].includes(num(t.slotType)) && num(t.reqLevel) >= 50) {
-        out.extAtk = (out.extAtk || 0) + ((base.extAtk || 0) * (qual.extScore || 0)) / 10000;
-        out.intAtk = (out.intAtk || 0) + ((base.intAtk || 0) * (qual.intScore || 0)) / 10000;
+        out.extAtk = (out.extAtk || 0) + itemStat(((base.extAtk || 0) * (qual.extScore || 0)) / 10000);
+        out.intAtk = (out.intAtk || 0) + itemStat(((base.intAtk || 0) * (qual.intScore || 0)) / 10000);
       }
       for (const id of slots(eq)) {
         if (id <= 0) continue;
-        const gem = lookup(gemInfos, id),
+        const gem = gemOf(eq, gemInfos, id),
           attr = GEM_ATTR[num(gem?.subType)];
         if (attr) out[attr] = (out[attr] || 0) + num(gem.value);
       }
       return out;
+    }
+    // A gem by the role's gem table, else by the table the item carries (a 商会 listing brings its own `gemInfos`).
+    function gemOf(eq, gemInfos, id) {
+      return lookup(gemInfos, id) || array(eq?.gemInfos).find((g) => num(g?.id) === num(id));
     }
     function scoreStats(values, weights = WEIGHTS) {
       return Object.entries(values).reduce((sum, [k, n]) => sum + num(n) * num(weights[k]), 0);
@@ -829,7 +841,7 @@
       return [eq?.id, eq?.tmplId, t.id, t.slotType, t.reqLevel, t.baseStats, t.extraStats,
         eq?.enhanceLevel, eq?.gemSlots, eq?.isAppraisal, eq?.appraisalStats, eq?.extraStats,
         eq?.quality, t.qualityBase, !!eq?.inscribed, eq?.bloodJade, slots(eq).filter((id) => id > 0).map((id) => {
-          const gem = lookup(state.gemInfos, id);
+          const gem = gemOf(eq, state.gemInfos, id);
           return [id, gem?.id, gem?.subType, gem?.value];
         })];
     }
@@ -939,9 +951,10 @@
       const key = wornSignature(state) + ':' + scoringKey([values, weights]);
       return scoreMemo(ctx, 'stat', key, () => {
         if (!ctx.weights) return scoreStats(values, weights);
-        const next = { ...ctx.me };
+        // Gear stats: the sect's multiplier and the worn blood jade set bonus scale them like the rest of the gear.
+        const next = { ...ctx.me }, jade = wornBaseline(state, ctx).jade;
         for (const k of STAT_KEYS)
-          next[k] = Math.max(0, next[k] + num(values[k]) * (ctx.statMult[k] ?? 1));
+          next[k] = Math.max(0, next[k] + num(values[k]) * (ctx.statMult[k] ?? 1) * (BLOOD_JADE_SET.includes(k) ? jade : 1));
         const after = combatValue(next, ctx);
         return positiveValue(ctx.value) && positiveValue(after) ?
           SCORE_UNIT * Math.log(after / ctx.value) : scoreStats(values, weights) * SCORE_UNIT / ctx.scale;
@@ -962,14 +975,18 @@
         sets: setEffects(items, state), jade: bloodJadeSet(items), bases: new Map() };
       return ctx.worn;
     }
+    const SET_BEFORE_SECT = ['extAtk', 'intAtk'];
     function equipmentValues(items, state, ctx) {
       const old = wornBaseline(state, ctx), next = sumEquipment(items, state);
       const sets = setEffects(items, state), jade = bloodJadeSet(items), values = { ...ctx.me };
       for (const k of Object.keys(WEIGHTS)) {
         // The blood jade set bonus scales the attack sum with the equipment in it; 1 keeps the old arithmetic exact.
-        const [now, was] = BLOOD_JADE_SET.includes(k) ? [jade, old.jade] : [1, 1];
-        values[k] = Math.max(0, values[k] * now / was + (num(next[k]) - num(old.stats[k])) *
-          (ctx.statMult[k] ?? 1) * now + num(sets[k]) * now - num(old.sets[k]) * now);
+        const [now, was] = BLOOD_JADE_SET.includes(k) ? [jade, old.jade] : [1, 1], mult = ctx.statMult[k] ?? 1;
+        // The client's order (its M1, 2026-11-29): a set's 外攻 and 内攻 join the gear before the blood jade bonus and
+        // the sect's multiplier; every other set effect is added after both.
+        const early = SET_BEFORE_SECT.includes(k);
+        values[k] = Math.max(0, values[k] * now / was + (num(next[k]) - num(old.stats[k])) * mult * now +
+          num(sets[k]) * (early ? mult * now : 1) - num(old.sets[k]) * (early ? mult * now : now / was));
       }
       values.weaponId = weaponId(items);
       return values;
@@ -1452,15 +1469,19 @@
         return rows.sort((a, b) => b.percent - a.percent);
       });
     }
-    function pieceAdvice(item, tmpl, pool, percent) {
-      const extra = stats(item.extraStats), keys = Object.keys(parse(item.extraStats, {}) || {});
+    function pieceAdvice(item, tmpl, pool, percent, rerolled) {
+      const raw = parse(item.extraStats, {}) || {}, extra = stats(item.extraStats), keys = Object.keys(raw);
+      const without = (object, key) => Object.fromEntries(Object.entries(object || {}).filter(([k]) => k !== key));
       const affixes = Object.entries(extra).map(([key, value]) => {
-        // A reroll also clears the blood jade on this affix.
-        const worth = value * (1 + bloodJadeLevel(item, keys.find(k => camel(k) === key)) / 10);
+        const rawKey = keys.find(k => camel(k) === key);
+        const worth = itemStat(value * (1 + bloodJadeLevel(item, rawKey) / 10));
         const candidates = pool.filter(row => row.key === key || !Object.hasOwn(extra, row.key));
-        const change = row => row.key === key ? { [key]: row.typical - worth } : { [key]: -worth, [row.key]: row.typical };
+        // A reroll also clears the blood jade on this affix, which takes a full piece out of the 燕弦血玉 set: the
+        // item is scored as it would be afterwards.
+        const after = row => ({ ...item, extraStats: { ...without(raw, rawKey), [row.key]: row.typical },
+          bloodJade: without(parse(item.bloodJade, null), rawKey) });
         const reroll = Object.hasOwn(YANHOU_AFFIXES, key)
-          ? candidates.reduce((sum, row) => sum + percent(change(row)), 0) / candidates.length : null;
+          ? candidates.reduce((sum, row) => sum + rerolled(after(row)), 0) / candidates.length : null;
         return { key, name: affixNames.get(key) || key, value, contribution: -percent({ [key]: -worth }), reroll };
       });
       const best = affixes.reduce((best, row) => row.reroll > (best?.reroll ?? 0) ? row : best, null);
@@ -1471,6 +1492,12 @@
         const artifacts = artifactAdvice(state, prefs);
         if (!artifacts) return null;
         const percent = change => Math.expm1(statScore(change, state, prefs) / SCORE_UNIT) * 100;
+        const ctx = combatContext(state, prefs), worn = array(state.equipments).filter(e => !!e.isEquipped);
+        // The worn gear with one item changed, against the worn gear by the same sums.
+        const wornValue = list => combatValue(equipmentValues(list, state, ctx), ctx);
+        let baseline = null;
+        const rerolled = item => scoreMemo(ctx, 'stat', wornSignature(state) + ':reroll:' + scoringKey(equipmentInputs(item, state)),
+          () => (wornValue(worn.map(e => e.id === item.id ? item : e)) / (baseline ??= wornValue(worn)) - 1) * 100);
         const affixes = Object.entries(YANHOU_AFFIXES).map(([key, [min, max]]) => {
           const typical = Math.round((min + max) / 2);
           return { key, name: affixNames.get(key), min, max, typical, average: percent({ [key]: typical }), full: percent({ [key]: max }) };
@@ -1478,7 +1505,7 @@
         const pieces = array(state.equipments).filter(item => item.isEquipped && YANHOU_IDS.has(equipmentTemplateId(item)))
           .map(item => ({ item, tmpl: item.equipTmpl || lookup(state.allEquipTemplates, equipmentTemplateId(item)) || template(item) }))
           .sort((a, b) => num(a.tmpl.slotType) - num(b.tmpl.slotType))
-          .map(({ item, tmpl }) => pieceAdvice(item, tmpl, affixes, percent));
+          .map(({ item, tmpl }) => pieceAdvice(item, tmpl, affixes, percent, rerolled));
         return { artifacts, affixes, pieces };
       });
     }
@@ -1521,9 +1548,37 @@
         num(weights[b + 'Atk']) - num(weights[a + 'Atk']) ||
         elements.indexOf(a) - elements.indexOf(b))[0];
     }
+    // The sect's attribute multipliers: the PASSIVE_STAT effects of the learned type 3 skill, as combatContext reads them.
+    function sectMultipliers(state) {
+      const out = {}, level = num(state?.role?.level);
+      for (const s of array(state?.skills)) {
+        if (num(s?.skillDetail?.type) !== 3 || !(num(s.currentLevel) > 0) || num(s.skillDetail.unlockLevel) > level) continue;
+        for (const e of array(parse(s.skillDetail.effectConfig, [])))
+          if (e?.type === 'PASSIVE_STAT' && calcType(e) === 'MULTIPLY') out[camel(e.attr)] = (out[camel(e.attr)] ?? 1) * (1 + num(e.base));
+      }
+      return out;
+    }
+    // Fixed weights. The blood jade bonus is a tenth of the six attacks the loadout has without it: the server's
+    // attributes less the bonus worn now and less a set's element bonus (added after the bonus), plus what the
+    // loadout's items and its sets' 外攻 and 内攻 add to the worn ones. The attributes hold the sect's multiplier, so
+    // what is added takes it too; that keeps taking a piece off and putting it back the same size. Nothing until the
+    // attributes are there.
+    function jadeScore(eqs, state, prefs) {
+      const now = bloodJadeSet(eqs);
+      if (!(now > 1) || !(num(state.finalAttributes?.hp) > 0)) return 0;
+      const worn = array(state.equipments).filter((e) => !!e.isEquipped), was = bloodJadeSet(worn);
+      const next = sumEquipment(eqs, state), old = sumEquipment(worn, state);
+      const sets = setEffects(eqs, state), oldSets = setEffects(worn, state), sect = sectMultipliers(state);
+      return BLOOD_JADE_SET.reduce((sum, k) => {
+        const early = SET_BEFORE_SECT.includes(k);
+        return sum + num(prefs.gear.weights?.[k]) * (now - 1) * (Math.max(0, num(state.finalAttributes[k]) -
+          (early ? 0 : num(oldSets[k]))) / was +
+          (num(next[k]) - num(old[k]) + (early ? num(sets[k]) - num(oldSets[k]) : 0)) * (sect[k] ?? 1));
+      }, 0);
+    }
     function setScore(eqs, state, prefs) {
       return eqs.reduce((sum, e) => sum + equipmentScore(e, state, prefs), 0) +
-        scoreStats(setEffects(eqs, state), prefs.gear.weights);
+        scoreStats(setEffects(eqs, state), prefs.gear.weights) + jadeScore(eqs, state, prefs);
     }
 
     function projectedGain(candidate, state, prefs) {
@@ -2454,7 +2509,8 @@
         equipments,
         gemInfos: collectionValues(source.gemInfosOverride ?? data.gemInfo ?? data.gemInfos ??
           equipments.flatMap((e) => array(e.gemInfos))),
-        equipSets: data.equipSets ?? own.equipSets,
+        // An arena snapshot can list one set several times; it counts once.
+        equipSets: data.equipSets ? [...new Map(array(data.equipSets).map((set) => [set?.id ?? set, set])).values()] : own.equipSets,
         allEquipTemplates: own.allEquipTemplates,
         artifactSkills: [...artifactSkills.values()],
         maps: own.maps, monsterTemplates: own.monsterTemplates,
@@ -5307,8 +5363,10 @@
             battle: saved.version === 1 && b.battle > 0 && b.hpLost === 0 && b.kills === 0 ? 0 : b.battle,
             low: saved.version === 1 ? 0 : b.low ?? 0,
             potionHp: Number.isFinite(b.potionHp) && b.potionHp >= 0 ? b.potionHp : undefined,
-            petDmg: Number.isFinite(b.petDmg) && b.petDmg >= 0 ? b.petDmg : undefined,
-            ownDmg: Number.isFinite(b.ownDmg) && b.ownDmg >= 0 ? b.ownDmg : undefined,
+            // Saved totals of before 2026-11-29 (petDmg, ownDmg) counted the orange numbers twice and are not read.
+            // Damage totals count only with the battle time they cover.
+            ...Object.fromEntries(['petHit', 'ownHit', 'hitMs'].map((k) =>
+              [k, Number.isFinite(b.hitMs) && b.hitMs > 0 && Number.isFinite(b[k]) && b[k] >= 0 ? b[k] : undefined])),
             channel: savedChannels(b.channel) }]));
         const p = saved?.pressureFrom;
         if (p && Number.isFinite(p.at) && p.at >= 0 && p.hour === Math.floor(p.at / 3600000) &&
@@ -5447,32 +5505,34 @@
         if (low) b.low += dt;
         b.hpLost += hpLost;
         b.mpUsed += mpUsed;
-        this.damage(d, b);
+        this.damage(d, b, dt);
         this.window.push({ time: d.serverTime, dt, hpLost, mpUsed, currentHp: d.player.currentHp,
           maxHp: d.player.base.hp, maxMp: d.player.base.mp });
         this.trim();
       }
       // The server marks a pet's damage numbers with the pet's id (client of 2026-11-20); every other number on a
-      // monster is the owner's, the unmarked further hits of a multi-hit skill included. An elemental number
-      // belongs to the main hit before it.
-      damage(d, b) {
-        const last = new Map();
+      // monster is the owner's, the unmarked further hits of a multi-hit skill included. The orange elemental number
+      // is part of the number before it since 2026-11-28 (log 「造成了 7,498 点伤害」: red 7498, orange 1262), so it
+      // does not count again.
+      // `hitMs` is the battle time these totals cover: hours saved by a build that counted otherwise, or not at
+      // all, have battle time without it.
+      damage(d, b, dt = 0) {
+        b.hitMs = (b.hitMs || 0) + dt;
         for (const f of P.array(d.floating)) {
-          if (typeof f?.ownerId !== 'string' || !f.ownerId.startsWith('m-') || !/^\d+!?$/.test(f.text)) continue;
-          const pet = f.color === '#ff7043' ? last.get(f.ownerId) === 'pet' : String(f.hitSourceId ?? '').startsWith('pet-');
-          if (f.color !== '#ff7043') last.set(f.ownerId, pet ? 'pet' : 'own');
-          const field = pet ? 'petDmg' : 'ownDmg';
+          if (typeof f?.ownerId !== 'string' || !f.ownerId.startsWith('m-') || !/^\d+!?$/.test(f.text) ||
+              f.color === '#ff7043') continue;
+          const field = String(f.hitSourceId ?? '').startsWith('pet-') ? 'petHit' : 'ownHit';
           b[field] = (b[field] || 0) + parseInt(f.text, 10);
         }
       }
-      // The pet's share of the damage over the latest two battle hours that carry the marks, or null below 10 minutes.
+      // The pet's share of the damage over the latest two battle hours of counted hits, or null below 10 minutes.
       petShare(isFarmMap) {
         const byHour = Map.groupBy(Object.entries(this.buckets), ([key]) => Number(key.split(':')[0]));
         let pet = 0, own = 0, battle = 0;
         for (const hour of Array.from(byHour.keys()).sort((a, b) => b - a)) {
           for (const [key, bucket] of byHour.get(hour)) {
-            if (!(bucket.ownDmg > 0 || bucket.petDmg > 0) || !isFarmMap(Number(key.split(':')[1]))) continue;
-            pet += P.num(bucket.petDmg); own += P.num(bucket.ownDmg); battle += bucket.battle;
+            if (!(bucket.hitMs > 0) || !isFarmMap(Number(key.split(':')[1]))) continue;
+            pet += P.num(bucket.petHit); own += P.num(bucket.ownHit); battle += P.num(bucket.hitMs);
           }
           if (battle >= 7200000) break;
         }
@@ -5499,12 +5559,18 @@
           return ids.find((id) => elapsed.has(id) || before.has(id)) ??
             Object.keys(P.CHANNEL_SKILLS).find((k) => P.CHANNEL_SKILLS[k].name === name);
         };
+        const dodged = new Set();
         for (const line of P.array(d.logs)) {
-          const m = typeof line?.text === 'string' && /你施展【([^】]+)】\(第(\d+)击\)/.exec(line.text);
-          const id = m && channelId(m[1]);
-          if (id) ticks.add(id + ':' + m[2]);
+          const text = typeof line?.text === 'string' ? line.text : '';
+          const m = /你施展【([^】]+)】\(第(\d+)击\)/.exec(text), miss = !m && /^你施展【([^】]+)】，被【[^】]*】闪避了/.exec(text);
+          const id = (m || miss) && channelId((m || miss)[1]);
+          if (id && m) ticks.add(id + ':' + m[2]);
+          else if (id) dodged.add(id);
         }
         for (const key of ticks) count(key.split(':')[0], 1);
+        // A dodge line carries no 第N击. A tick that every target dodged shows only such lines and still is a tick:
+        // the score applies the hit chance itself.
+        for (const id of dodged) if (![...ticks].some((key) => key.split(':')[0] === id)) count(id, 1);
         this.channelElapsed = elapsed;
       }
       // Average ticks per cast over the latest two battle hours of farm maps, for skills cast at least 20 times there.
@@ -6978,7 +7044,9 @@
         const combat = MarketScore.scorePrefs(prefs, 'combat'),
           weights = P.combatWeights(state, combat), ctx = P.combatContext(state, combat),
           structural = JSON.stringify([mode, prefs.gear.scoring, prefs.gear.weights, state.role?.id, state.role?.level,
-            state.equipments.filter((e) => e.isEquipped).map(MarketScore.equipmentSignature), !!ctx, weights !== null]),
+            state.equipments.filter((e) => e.isEquipped).map(MarketScore.equipmentSignature), !!ctx, weights !== null,
+            // The fixed-weight gain prices the blood jade bonus from the attributes once they are there.
+            P.num(state.finalAttributes?.hp) > 0]),
           numeric = JSON.stringify([weights, ctx?.defenseWeight]), now = Date.now();
         let cache = Object.hasOwn(owner, 'listingScores') ? owner.listingScores : null;
         if (!cache || cache.weights !== prefs.gear.weights || cache.structural !== structural ||
@@ -7367,6 +7435,7 @@
               artifactSkills: copy(Array.from(field('artifactSkillConfigs')?.values() || [])),
               maps: field('maps'),
               finalAttributes: copy(field('finalAttributes')),
+              pets: this.controller.bridge.petListRequired ? null : this.controller.bridge.cache.pets?.state ?? null,
               ...scoringState(c, this.controller.bridge, this.controller.prefs, true),
               equipments: field('equipments'),
               bagItems: field('bagItems'),
