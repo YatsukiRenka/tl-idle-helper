@@ -11167,7 +11167,11 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         document.documentElement.appendChild(this.host);
         input.focus();
         this.scrollLock = document.createElement('style');
-        this.scrollLock.textContent = 'html,body{overflow:hidden!important;overscroll-behavior:none!important}';
+        // The page under the cover is not drawn: an opaque cover alone still left the browser painting the game
+        // (Edge GPU 1.6-1.9% of 3.5-4.2% without a cover, live 2026-11-29; 0.1% with this). The script's own layers
+        // hang on <html>, not in <body>, and the game's scripts and layout queries go on as before.
+        this.scrollLock.textContent = 'html,body{overflow:hidden!important;overscroll-behavior:none!important}' +
+          'body>*{content-visibility:hidden!important}';
         document.documentElement.appendChild(this.scrollLock);
         this.syncHead();
         if (options.mute) document.querySelectorAll('audio,video').forEach(el => this.mute(el));
