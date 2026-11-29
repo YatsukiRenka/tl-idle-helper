@@ -1212,11 +1212,20 @@
         if (Number.isFinite(Number(rate))) passive.push({ type: 'PASSIVE_DMG', attr: HEART_ELEMENTS[i] + '_DMG', calc: 'MULTIPLY', base: num(rate) / 100 });
       });
       const stance = book.stance ? book.skills.find((e) => num(e?.definition?.id) === num(book.stance)) : null;
-      const buffs = array(stance?.learned ? stance.definition.effects : []).flatMap((e) => {
-        const attrs = [HEART_STATS[/^提升(?:基础)?(.+)$/.exec(e?.kind)?.[1]] ?? []].flat(), value = Number(e?.value);
-        return Number.isFinite(value) && String(e.unit).startsWith('%') ? attrs.map((attr) => ({ attr, value: value / 100 })) : [];
+      const lines = String(stance?.description ?? '').split('<br/>');
+      const buffs = array(stance?.learned ? stance.definition.effects : []).flatMap((e, i) => {
+        const attrs = [HEART_STATS[/^提升(?:基础)?(.+)$/.exec(e?.kind)?.[1]] ?? []].flat(), value = stancePercent(e, lines[i]);
+        return Number.isFinite(value) ? attrs.map((attr) => ({ attr, value: value / 100 })) : [];
       });
       return { skills, passive, buffs };
+    }
+    // A stance effect's percent. Since the server of 2026-11-29 a growing effect gives its range over the 心法 levels
+    // ("3–7", unit sometimes empty); the description line of the same index holds the value at the current level
+    // (「自身冰、火、毒、玄攻击各提高 5%。」). A fixed effect keeps its number and unit.
+    function stancePercent(e, line) {
+      const fixed = Number(e?.value);
+      if (Number.isFinite(fixed)) return String(e.unit).startsWith('%') ? fixed : NaN;
+      return Number(/提高\s*([\d.]+)%/.exec(line ?? '')?.[1] ?? NaN);
     }
     function enemyEffects(skills, state) {
       const defenseMult = {};
