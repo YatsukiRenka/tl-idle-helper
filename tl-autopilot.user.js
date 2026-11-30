@@ -430,7 +430,8 @@
     const TRADE_CATEGORIES = {
       gem: '宝石', cotton: '棉布', mithril: '秘银', fragment: '残页', book: '技能书',
     };
-    const TRADE_CURRENCIES = [[1, '金币'], [2, '元宝']];
+    // Labels of the currency select after a price field: money prices are entered in 铜.
+    const TRADE_CURRENCIES = [[1, '铜'], [2, '元宝']];
     const TRADE_MAX_PRICE = 2000000000;
     const tradeCategoryKey = item => typeof item === 'string' && Object.hasOwn(TRADE_CATEGORIES, item);
     const tradeNumber = (value, fallback) =>
@@ -2605,9 +2606,9 @@
       const map = roleMap(s);
       return num(map?.mapType) === 1 || farmMap(map);
     }
-    const tradeUnitText = (price, count) => String(Number((price / count).toFixed(2)));
+    const tradeAmount = (price, currency) => num(currency) === 2 ? Number(num(price).toFixed(2)) + ' 元宝' : coins(price);
+    const tradeUnitText = (price, count, currency) => tradeAmount(price / count, currency);
     const tradeNet = (price, currency) => price - Math.ceil(price * (currency === 2 ? 0.01 : 0.05));
-    const tradeCurrency = currency => TRADE_CURRENCIES[num(currency) === 2 ? 1 : 0][1];
     function tradeExpiry(value) {
       if (value == null || value === '') return NaN;
       const n = Number(value);
@@ -2621,7 +2622,7 @@
     }
     function tradeClaimText(claim) {
       const names = tradeAssetNames(claim.assets);
-      if (num(claim.gold) > 0) names.push(num(claim.gold) + ' 金币');
+      if (num(claim.gold) > 0) names.push(coins(claim.gold));
       const yuanbao = num(claim.recharge) + num(claim.gift);
       if (yuanbao > 0) names.push(yuanbao + ' 元宝');
       return names.join('、') || '待领取物品';
@@ -2726,6 +2727,21 @@
       if (a >= 10000) return (n / 10000).toFixed(a >= 1000000 ? 1 : 2) + '万';
       return Math.round(n).toLocaleString('zh-CN');
     }
+    // Money as the game shows it since 2026-11-30: 1 金 = 100 银 = 10000 铜 (the server's unit), zero parts left out.
+    // A fraction (a unit price) stays on the 铜, to two decimals.
+    function coins(value) {
+      const n = Number(num(value).toFixed(2)), a = Math.abs(n), whole = Math.floor(a), digits = String(whole);
+      const parts = [[Number(digits.slice(0, -4)), '金'], [Number(digits.slice(-4, -2)), '银'],
+        [Number((whole % 100 + a - whole).toFixed(2)), '铜']].filter(([part]) => part).map(([part, unit]) => part + unit);
+      return parts.length ? (n < 0 ? '-' : '') + parts.join(' ') : '0铜';
+    }
+    // Money in statistics, as short as statsNumber: 金 with two or one decimals, whole coins below 1 金.
+    function statsCoins(value) {
+      const n = Number(value) || 0, a = Math.abs(n);
+      if (a >= 100000000) return (n / 100000000).toFixed(2) + '万金';
+      if (a >= 10000) return (n / 10000).toFixed(a >= 1000000 ? 1 : 2) + '金';
+      return coins(Math.round(n));
+    }
     function mapRate(hours, mapId, field, fromHour, toHour) {
       const index = field === 'net' ? 6 : 3;
       let n = 0, ms = 0, ms2 = 0, v = 0, v2 = 0, vMs = 0;
@@ -2794,7 +2810,7 @@
       const stay = measured.includes(current) && best.rate <= current.rate * 1.03;
       const chosen = stay ? current : best;
       return result(chosen, 'best', prefix + '「' + chosen.name + '」' +
-        (chosen === best ? '实测最高 ' : '收益接近，继续挂机 ') + statsNumber(chosen.rate) + '/时');
+        (chosen === best ? '实测最高 ' : '收益接近，继续挂机 ') + (battle.smartGoal === 'gold' ? statsCoins : statsNumber)(chosen.rate) + '/时');
     }
     function potionEffect(item, attr) {
       return array(parse(item?.useEffect || item?.use_effect, []))
@@ -3037,20 +3053,20 @@
         return { code: 'trade-reserve', reason: '商会采购后余额不足保留额度' };
       const money = Math.max(0, num(a.moneyCost)),
         exp = Math.max(0, num(a.expCost)),
-        fmt = (n) => Math.floor(num(n)).toLocaleString('zh-CN');
+        fmt = (n) => Math.floor(num(n)).toLocaleString('zh-CN'), cash = (n) => coins(Math.floor(num(n)));
       if (money > 0) {
         const spare = Math.max(0, num(s.role.money) - p.budget.moneyReserve);
         if (money > spare)
           return {
             code: 'money-reserve',
-            reason: '需 ' + fmt(money) + ' 金币；扣除保留金币后可用 ' + fmt(spare),
+            reason: '需 ' + cash(money) + '；扣除保留金币后可用 ' + cash(spare),
           };
         const left =
           p.budget.moneyPerDay > 0 ? Math.max(0, p.budget.moneyPerDay - num(ledger.money)) : Infinity;
         if (money > left)
           return {
             code: 'money-daily',
-            reason: '需 ' + fmt(money) + ' 金币；今日金币预算仅剩 ' + fmt(left),
+            reason: '需 ' + cash(money) + '；今日金币预算仅剩 ' + cash(left),
           };
       }
       if (a.type === 'PET_COMMAND' && a.payload.action === 'feed')
@@ -3148,7 +3164,7 @@
         const a = skillAction(entry);
         if (!budgetBlock(a, s, p, ledger))
           return done('ready', entry.kind + '「' + entry.name + '」Lv.' + entry.level + ' 可升级（' +
-            entry.cost.exp.toLocaleString('zh-CN') + ' 经验 · ' + entry.cost.money.toLocaleString('zh-CN') + ' 金币）',
+            entry.cost.exp.toLocaleString('zh-CN') + ' 经验 · ' + coins(entry.cost.money) + '）',
           true, entry.id, a.key + ':level=' + entry.level);
       }
       const top = list[0],
@@ -3264,8 +3280,8 @@
       const count = tradeLotCount(rule, item, stored), price = tradeLotPrice(rule, count);
       if (!count || price > TRADE_MAX_PRICE) return null;
       const { currency, targetId, targetName } = rule, target = tradeTarget(rule);
-      const label = '上架「' + (item.name || item.id) + '」×' + count + '（' + price + ' ' + tradeCurrency(currency) +
-        '，单价 ' + tradeUnitText(price, count) + '）' + (target ? '，指定 ' + target : '');
+      const label = '上架「' + (item.name || item.id) + '」×' + count + '（' + tradeAmount(price, currency) +
+        '，单价 ' + tradeUnitText(price, count, currency) + '）' + (target ? '，指定 ' + target : '');
       // Only one target field is sent: the server accepts either, and how it treats both is unknown.
       const a = tradeRequest('create', { mode: 'SALE', assets: [{ kind: 'BAG', id: String(item.largest.id), count }],
         price, currency, ...targetName ? { targetNickname: targetName } : { targetId: targetId || null }, note: '' }, label);
@@ -3330,7 +3346,7 @@
       const price = num(row.price), quantity = num(row.quantity);
       return tradeRequest(row.source === 'LEGACY' ? 'legacyBuy' : 'buy',
         { listingId: row.id, legacyId: row.id, price, currency: rule.currency },
-        '购买「' + row.title + '」×' + quantity + '（' + price + ' ' + tradeCurrency(rule.currency) + '）',
+        '购买「' + row.title + '」×' + quantity + '（' + tradeAmount(price, rule.currency) + '）',
         { tradeBuy: { id: rule.id, quantity, unit: price / quantity } });
     }
     function tradeBuyOption(s, p, now, rule, sells) {
@@ -3590,7 +3606,7 @@
       if (w.dailyCost > 0 && num(ledger?.welfare?.[w.currency === 'GOLD' ? 'gold' : 'yuanbao']) + cost > w.dailyCost)
         return blocked('今日' + (w.currency === 'GOLD' ? '金币' : '元宝') + '投注额度不足');
       if (w.currency === 'GOLD' && num(s.role?.money) - cost < p.budget.moneyReserve)
-        return blocked('金币不足（需保留 ' + p.budget.moneyReserve.toLocaleString('zh-CN') + '）');
+        return blocked('金币不足（需保留 ' + coins(p.budget.moneyReserve) + '）');
       if (w.currency === 'YUANBAO' && num(s.role?.yuanbao) < cost) return blocked('元宝不足');
       return { ...result, ready: true };
     }
@@ -4718,7 +4734,7 @@
       CHANNEL_SKILLS, CHANNEL_GUESS, channelTicks, heartSkills, heartAttack, queueChoice,
       viewedState, isViewedProfile, viewedSkillsMissing, listingBuyable, profileRoleId, profileState, profileScoreText, profileScoreValue, tooltipContext,
       TRADE_CATEGORIES, TRADE_CURRENCIES, TRADE_FEED, tradeCategory, tradeCategoryKey, tradeRuleId, tradeRule, tradeConfig,
-      tradeRules, tradeNeedsTarget, tradeTarget, tradeSafe, tradeCurrency, tradeUnitText, tradeNet, tradeExpiry, tradeClaimText, tradeAssetNames,
+      tradeRules, tradeNeedsTarget, tradeTarget, tradeSafe, tradeAmount, tradeUnitText, tradeNet, tradeExpiry, tradeClaimText, tradeAssetNames,
       tradeOwnReads, tradeReads, tradePlans, tradeSells, tradeLotPrice, tradeBalance, tradeFunds, tradeProgress, tradeBought, tradeDone,
       transferFile, configChanges, transferKey, transferRoleKey, transferSettings, transferSummary,
       transferKind, transferKeyRole, transferMerge, transferMergeData,
@@ -4753,7 +4769,7 @@
       normalMap,
       mapRate,
       smartMap,
-      statsNumber,
+      statsNumber, coins, statsCoins,
       doubleExpUntil,
       potionEffect,
       sortDepositPlan, warehouseItemPlans, bagCellItem, bagTabItems, warehouseTabItems, warehouseKeys, keysMatch, shortcutConflicts, loadoutProtection,
@@ -9641,8 +9657,8 @@
             if (queryBatch?.multiple) queryBatch.completed.add(a);
             else if (!a.quiet) this.log(a.label + '：完成', 'success');
             const reward = lotteryDraw && result.data?.receipt?.reward;
-            if (reward) this.log('抽奖获得：' + (['GOLD', 'GIFT'].includes(reward.kind)
-              ? P.num(reward.amount).toLocaleString() + ' ' + reward.name
+            if (reward) this.log('抽奖获得：' + (reward.kind === 'GOLD' ? P.coins(reward.amount)
+              : reward.kind === 'GIFT' ? P.num(reward.amount).toLocaleString() + ' ' + reward.name
               : reward.name + ' ×' + reward.count + (reward.bound ? '（绑定）' : '（不绑定）')), 'success');
             if (!lotteryDraw && !a.readOnly && !a.activity &&
                 !(a.family === 'arena' && ['open', 'list', 'challenge'].includes(a.payload.action)) &&
@@ -10415,7 +10431,7 @@
           return false;
         }
         const { name, price } = equip.equipTmpl;
-        return this.askSale(ui, reasons.join('、') + '。确认出售 ' + name + '，获得 ' + price + ' 金币？');
+        return this.askSale(ui, reasons.join('、') + '。确认出售 ' + name + '，获得 ' + P.coins(price) + '？');
       }
       async askSale(ui, message) {
         let timer;
@@ -10469,7 +10485,7 @@
         if (!sale) return this.stop('出售没有回应，装备可能已在背包');
         if (!sale.success) return this.stop('出售失败：' + sale.message + '，装备已在背包');
         // A successful sale leaves a trace: the game itself only writes it to the chat's system channel.
-        this.controller.log('快捷出售仓库装备「' + name + '」：+' + Math.max(0, money() - before) + ' 金币', 'success');
+        this.controller.log('快捷出售仓库装备「' + name + '」：+' + P.coins(Math.max(0, money() - before)), 'success');
         return true;
       }
       async send(type, payload) {
@@ -10960,7 +10976,7 @@
       arena: "比武 30 级开放。挑战和领奖需要回洛阳找比武校尉，会中断挂机。点赞不中断。每天 0 点（东八区）结算前的这段时间，托管回洛阳驻守并连续挑战：榜单每 30 秒刷新一次，不受每日挑战次数上限限制，期间不进副本。输给某位玩家后，自身战力比当时高 3% 之前不再挑战他，跨天有效。",
       gear: "比较同一张图上换装前后的每小时击杀；只有下降超过设定值且统计上可信（约 2 个标准差）才换回，换装后出现阵亡也会换回。核对期间不换其他装备。被换下的装备留在背包，不会自动出售。",
       hiddenClaim: "领取前请确认属攻；领错后转换要 5 砂。",
-      hidden: "洗炼和喂养需要回洛阳找薛飞，会中断挂机。无相浮屠（300 万金币/轮）不会自动进入；手动进塔时托管不干预。",
+      hidden: "洗炼和喂养需要回洛阳找薛飞，会中断挂机。无相浮屠（300金/轮）不会自动进入；手动进塔时托管不干预。",
       pets: "孵蛋、出战、喂养、领取、放生都要先停止战斗（不用回城）；鉴定要回苏州找云飘飘。孵蛋筛选只放生脚本自己刚孵出的、1 级、未锁定、未出战、资质均值低于设定值的普通宝宝。珍兽栏满了（含繁殖预留位）时跳过孵蛋和繁殖领取，其他照常托管；栏位空出或过 1 小时后再试。「自动放生」按所选条件放生，出战中和繁殖中的不放。放生不可恢复。",
       fill: "宝石、铁匠、裁缝窗口和云飘飘珍兽面板的标题栏出现“一键放入”：按当前功能页把最合适的装备、宝石、符和材料放进槽位，执行仍需自己点。镶嵌、打孔、合成、摘除、雕琢成功后，自动从背包补回刚用掉的同种符、打孔材料和宝石（合成、雕琢），直到用完。",
       tailor: "打造按角色已持有材料处理，目标以当前下发的模板与神器预览为准。",
@@ -12280,7 +12296,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             g('运行状况', '<div class="runtime-status">' + this.runtimeHTML(status) + '</div>') +
             g('计划预览', '<div class="actions"><button class="btn" type="button" data-action="preview">预览下一步计划</button><button class="btn" type="button" data-action="diagnostics">导出当前诊断</button></div><div class="plan-list">' +
               (this.previewPlans.length ? this.previewPlans.map((action) => '<div class="plan"><strong>' + esc(action.label) + '</strong>' +
-                this.statRow('预计金币', action.coinCost) + this.statRow('经验', action.expCost) +
+                this.statRow('预计金币', action.coinCost == null ? action.coinCost : TLPolicy.coins(action.coinCost)) + this.statRow('经验', action.expCost) +
                 (action.requiresTown ? this.chip('在对应城镇处理') : '') + '</div>').join('') :
                 '<div class="empty-state">点击预览可查看当前角色满足条件的动作。</div>') + '</div>');
 
@@ -12316,7 +12332,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             '', false, { help: HELP.activities }) +
             g('快活叁福彩',
             f('自动投注', 'welfare.enabled', { help: '需回苏州' }) +
-            f('币种', 'welfare.currency', { dependsOn: 'welfare.enabled', choices: [['GOLD', '金币 · 10万/倍'], ['YUANBAO', '元宝 · 100/倍（奖金为赠送元宝）']] }) +
+            f('币种', 'welfare.currency', { dependsOn: 'welfare.enabled', choices: [['GOLD', '金币 · 10金/倍'], ['YUANBAO', '元宝 · 100/倍（奖金为赠送元宝）']] }) +
             f('倍数', 'welfare.multiplier', { min: 1, max: 5, step: 1, help: '1～5', dependsOn: 'welfare.enabled' }) +
             f('每期投注', 'welfare.betsPerDraw', { min: 1, max: 10, step: 1, unit: '注', dependsOn: 'welfare.enabled' }) +
             f('每日投注上限', 'welfare.dailyCost', { step: 1, help: '所选币种，0 为不限', dependsOn: 'welfare.enabled' }) +
@@ -12408,7 +12424,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             f('自动锁定', 'pets.hatchLock', { dependsOn: 'pets.hatch', help: '资质均值达到下面设定值的宝宝自动上锁，防止被误放生；关闭后达标的只保留、不上锁' }) +
             f('保留的最低资质均值', 'pets.keepMinAverage', { step: 0.5, help: '宝宝满值 120', dependsOn: 'pets.hatch' }) +
             f('也孵化变异珍兽蛋', 'pets.hatchMutant', { dependsOn: 'pets.hatch' }) +
-            f('自动鉴定珍兽品质', 'pets.appraise', { help: '回苏州找云飘飘，每只 1,000 金币，只鉴定还没鉴定过的珍兽，不改变资质' }) +
+            f('自动鉴定珍兽品质', 'pets.appraise', { help: '回苏州找云飘飘，每只 10银，只鉴定还没鉴定过的珍兽，不改变资质' }) +
             f('自动放生', 'pets.release', { help: '放生后无法恢复。出战中、繁殖中、刚孵出等待筛选的珍兽不放' }) +
             f('自动放生已繁殖的一代珍兽', 'pets.breedRelease', { dependsOn: 'pets.release', help: '一代宝宝一生只能繁殖一次，繁殖过的只占栏位。开启后放生所有繁殖过的一代宝宝' }) +
             f('自动放生最高品级', 'pets.releaseQuality', { dependsOn: 'pets.release',
@@ -12556,8 +12572,8 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         if (this.section === 'budget')
           html =
             g('资源预算',
-            f('保留金币', 'budget.moneyReserve', { unit: '金币' }) +
-            f('每日金币支出额度', 'budget.moneyPerDay', { unit: '金币' }) +
+            f('保留金币', 'budget.moneyReserve', { unit: '铜', help: '1金 = 100银 = 10000铜，例如 500金 填 5000000' }) +
+            f('每日金币支出额度', 'budget.moneyPerDay', { unit: '铜', help: '1金 = 100银 = 10000铜；0 不限' }) +
             f('保留经验', 'budget.expReserve') +
             f('每日技能经验额度', 'budget.skillExpPerDay') +
             f('每日冶炼经验额度', 'budget.smeltExpPerDay') +
@@ -12631,10 +12647,10 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
       }
       statusBudgetsHTML(status) {
         const fmt = (n) => Number(n || 0).toLocaleString('zh-CN'),
-          usage = (used, limit) => (status.ledger ? '已用 ' + fmt(used) + ' / 上限 ' : '') + (limit > 0 ? fmt(limit) : '不限'),
+          usage = (used, limit, show = fmt) => (status.ledger ? '已用 ' + show(used) + ' / 上限 ' : '') + (limit > 0 ? show(limit) : '不限'),
           rows = [
-            ['金币保留', fmt(status.budget.moneyReserve)],
-            ['当日金币预算', usage(status.ledger?.money, status.budget.moneyPerDay)],
+            ['金币保留', TLPolicy.coins(status.budget.moneyReserve)],
+            ['当日金币预算', usage(status.ledger?.money, status.budget.moneyPerDay, TLPolicy.coins)],
             ['当日技能经验预算', usage(status.experienceBudgets?.skill.used, status.budget.skillExpPerDay)],
             ['当日冶炼经验预算', usage(status.experienceBudgets?.smelt.used, status.budget.smeltExpPerDay)],
           ];
@@ -12769,10 +12785,10 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         const range = rule.maxMode ? this.tradeSellQuantity(rule) + ' · ' : '';
         if (rule.priceMode === 'unit') {
           const prefix = rule.maxMode ? '最高价 ' : '每单 ';
-          return range + prefix + (Number.isFinite(price) ? price : '超过 20 亿');
+          return range + prefix + (Number.isFinite(price) ? TLPolicy.tradeAmount(price, rule.currency) : '超过 20 亿');
         }
-        const unit = rule.maxMode ? '单价随个数变化' : '单价 ' + TLPolicy.tradeUnitText(price, rule.count);
-        return range + unit + ' · 税后到账 ' + TLPolicy.tradeNet(price, rule.currency);
+        const unit = rule.maxMode ? '单价随个数变化' : '单价 ' + TLPolicy.tradeUnitText(price, rule.count, rule.currency);
+        return range + unit + ' · 税后到账 ' + TLPolicy.tradeAmount(TLPolicy.tradeNet(price, rule.currency), rule.currency);
       }
       tradeSellPriceHTML(rule) {
         return rule.priceMode === 'unit'
@@ -12813,8 +12829,8 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
       }
       tradeProgressText(rule, progress) {
         return '已购 ' + TLPolicy.tradeBought(rule, progress) + ' 件 · 已花 ' +
-          TLPolicy.num(TLPolicy.tradeProgress(progress, rule.id).spent?.[rule.currency]) + ' ' +
-          TLPolicy.tradeCurrency(rule.currency) + (TLPolicy.tradeDone(rule, progress) ? ' · 已完成' : '');
+          TLPolicy.tradeAmount(TLPolicy.tradeProgress(progress, rule.id).spent?.[rule.currency], rule.currency) +
+          (TLPolicy.tradeDone(rule, progress) ? ' · 已完成' : '');
       }
       tradeBuyNames(s) {
         const names = [...TLPolicy.array(s?.bagItems), ...TLPolicy.array(s?.warehouseItems)].map(bag => bag.itemTmpl?.name);
@@ -12850,13 +12866,13 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
       }
       tradeRuleSummary(kind, { rule, reason }, s, progress) {
         const category = tradeCategoryChoices.find(([key]) => key === rule.item)?.[1];
-        const sell = kind === 'sell', currency = TLPolicy.tradeCurrency(rule.currency);
+        const sell = kind === 'sell', amount = (n) => TLPolicy.tradeAmount(n, rule.currency);
         const name = category || (sell ? (rule.item ? this.tradeSellName(s, rule.item) : '请选择物品')
           : rule.item || '指定给我的商品');
         const summary = sell
-          ? this.tradeSellQuantity(rule) + ' · ' + (rule.priceMode === 'unit' ? '单价 ' + rule.unitPrice : rule.price) +
-            ' ' + currency + (TLPolicy.tradeTarget(rule) ? ' · 指定 ' + TLPolicy.tradeTarget(rule) : '')
-          : '单价≤' + rule.maxUnit + ' ' + currency + ' · ' + (rule.mode === 'count'
+          ? this.tradeSellQuantity(rule) + ' · ' + (rule.priceMode === 'unit' ? '单价 ' + amount(rule.unitPrice) : amount(rule.price)) +
+            (TLPolicy.tradeTarget(rule) ? ' · 指定 ' + TLPolicy.tradeTarget(rule) : '')
+          : '单价≤' + amount(rule.maxUnit) + ' · ' + (rule.mode === 'count'
             ? '已买 ' + TLPolicy.tradeBought(rule, progress) + '/' + rule.count : '持续');
         return '<span class="trade-rule-heading"><span class="trade-rule-name" title="' + esc(name) + '">' + esc(name) + '</span>' +
           (rule.on ? '' : '<span class="trade-rule-disabled">已停用</span>') +
@@ -12891,12 +12907,12 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         const mine = s?.trade?.mine;
         if (!mine) return '<div class="empty-state">商会数据：等待查询</div>';
         const daily = this.controller.tradeData?.(s.role?.id)?.daily;
-        const total = amounts => TLPolicy.num(amounts?.[1]) + ' 金币 · ' + TLPolicy.num(amounts?.[2]) + ' 元宝';
+        const total = amounts => TLPolicy.coins(amounts?.[1]) + ' · ' + TLPolicy.num(amounts?.[2]) + ' 元宝';
         return this.tradeStatusTable('今日', ['卖出已领取', '采购花费'], [[total(daily?.income), total(daily?.spent)]]) +
           this.tradeStatusTable('在售', ['物品', '数量', '价格', '单价', '指定', '剩余'], this.tradeListingRows(mine)) +
           this.tradeStatusTable('待领取', ['内容', '金币', '元宝'], TLPolicy.array(mine.claims).map(claim => {
             const text = TLPolicy.tradeAssetNames(claim.assets).join('、');
-            return [text ? { text, title: text } : '—', TLPolicy.num(claim.gold), TLPolicy.num(claim.recharge) + TLPolicy.num(claim.gift)];
+            return [text ? { text, title: text } : '—', TLPolicy.coins(claim.gold), TLPolicy.num(claim.recharge) + TLPolicy.num(claim.gift)];
           })) + this.tradeRecordsHTML(mine, s.role?.id);
       }
       tradeStatusTable(heading, headers, rows) {
@@ -12909,12 +12925,12 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
           const text = row.title || TLPolicy.tradeAssetNames(row.assets).join('、') || '物品';
           const quantity = TLPolicy.num(row.quantity);
           return [{ text, title: text }, quantity > 0 ? quantity : '—', this.tradePrice(row),
-            quantity > 0 && row.price != null ? TLPolicy.tradeUnitText(row.price, quantity) : '—',
+            quantity > 0 && row.price != null ? TLPolicy.tradeUnitText(row.price, quantity, row.currency) : '—',
             TLPolicy.num(row.target_id) > 0 ? row.target_id : '公开', this.tradeRemaining(row.expires_at, now)];
         });
       }
       tradePrice(row) {
-        return row.price == null ? '—' : row.price + ' ' + TLPolicy.tradeCurrency(row.currency);
+        return row.price == null ? '—' : TLPolicy.tradeAmount(row.price, row.currency);
       }
       tradeRemaining(value, now) {
         const at = new Date(TLPolicy.tradeExpiry(value)), remaining = at.getTime() - now;
@@ -13099,7 +13115,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         let html = this.statRow('当前期次', '', { html: state ? '<span>第 ' + esc(state.period) + ' 期</span><span>' +
           Math.floor(seconds / 60) + ' 分 ' + seconds % 60 + ' 秒</span>' + this.chip(open ? '接受投注' : '停止接受投注', open ? 'ok' : 'neutral') : this.chip('未读取') });
         if (state) html += this.statRow('规则版本', state.rulesVersion || '未读取');
-        html += this.statRow('今日投注', fmt(used.bets) + ' 注') + this.statRow('今日金币支出', fmt(used.gold)) +
+        html += this.statRow('今日投注', fmt(used.bets) + ' 注') + this.statRow('今日金币支出', P.coins(used.gold)) +
           this.statRow('今日元宝支出', fmt(used.yuanbao)) + this.statRow('自动投注', '', {
             html: this.chip(reason, reason === '运行中' ? 'ok' : reason === '已关闭' ? 'neutral' : 'warn'),
           }) + this.statRow('最近开奖结果', last ? numbers : '—', {
@@ -13110,9 +13126,9 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             total = (currency, field) => list.filter((bet) => bet.currency === currency && (field !== 'prize' || bet.hits != null))
               .reduce((sum, bet) => sum + P.num(bet[field]), 0);
           html += '<div class="block-title">游戏返回的最近投注</div>' +
-            this.statRow('投注', list.length + ' 注') + this.statRow('总投注额', '', { html: '<span>' + fmt(total('GOLD', 'cost')) +
-              ' 金币</span><span>/ ' + fmt(total('YUANBAO', 'cost')) + ' 元宝</span>' }) +
-            this.statRow('已开奖总奖金', '', { html: '<span>' + fmt(total('GOLD', 'prize')) + ' 金币</span><span>/ ' +
+            this.statRow('投注', list.length + ' 注') + this.statRow('总投注额', '', { html: '<span>' + P.coins(total('GOLD', 'cost')) +
+              '</span><span>/ ' + fmt(total('YUANBAO', 'cost')) + ' 元宝</span>' }) +
+            this.statRow('已开奖总奖金', '', { html: '<span>' + P.coins(total('GOLD', 'prize')) + '</span><span>/ ' +
               fmt(total('YUANBAO', 'prize')) + ' 赠送元宝</span>' }) +
             this.statRow('未开奖', list.filter((bet) => bet.hits == null).length + ' 注');
         }
@@ -13289,12 +13305,11 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
       smartMapHTML(smart, currentId) {
         if (!smart) return '';
         const states = { trial: '试打中', best: '当前最优', measured: '已测', weak: '较差', loss: '亏药费', blocked: '阵亡暂避' };
-        const fmt = TLRuntime.statsNumber;
-        const rate = (v, se) => v == null ? '—' : fmt(v) + ' ± ' + (Number.isFinite(se) ? fmt(2 * se) : '∞');
+        const rate = (v, se, fmt = TLRuntime.statsNumber) => v == null ? '—' : fmt(v) + ' ± ' + (Number.isFinite(se) ? fmt(2 * se) : '∞');
         return this.scoreTableHTML(['地图', '状态', '经验/时', '净金币/时', '实测'], smart.candidates.map(row => [
           { html: esc(row.name) + (row.id === Number(currentId) ? this.chip('所在地图') : '') }, states[row.state],
           rate(smart.goal === 'exp' ? row.rate : row.exp, smart.goal === 'exp' ? row.se : row.expSe),
-          rate(row.net, row.netSe), Math.floor(row.minutes) + ' 分钟']));
+          rate(row.net, row.netSe, TLPolicy.statsCoins), Math.floor(row.minutes) + ' 分钟']));
       }
       advicePercent(value) {
         const magnitude = Math.abs(value).toFixed(2);
@@ -13462,7 +13477,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             '<button type="button" data-range="' + value + '" aria-pressed="' + (this.uiState().range === value) + '">' + label + '</button>').join('') + '</div>';
       }
       trendHTML(stats) {
-        const metric = this.uiState().metric, fmt = TLRuntime.statsNumber,
+        const metric = this.uiState().metric, fmt = metric === 'net' ? TLPolicy.statsCoins : TLRuntime.statsNumber,
           points = stats.series || [], end = points.at(-1)?.hour,
           values = points.map((p) => p.wall >= 300000 ? (metric === 'net' ? p.gold + p.sell - p.potion : p[metric]) * 3600000 / p.wall : null),
           valid = values.filter((value) => value !== null), range = this.uiState().range;
@@ -13530,19 +13545,19 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         const help = { help: HELP.stats };
         if (!stats) return this.sectionHTML('收益统计', this.rangeSwitch() + this.infoBar('登录后显示'), true, help);
         const fmt = TLRuntime.statsNumber, duration = TLRuntime.statsDuration, range = this.uiState().range,
-          rate = (n, time) => fmt(time ? n * 3600000 / time : 0),
+          cash = TLPolicy.statsCoins, rate = (n, time, show = fmt) => show(time ? n * 3600000 / time : 0),
           b = stats.summary[range] || {}, net = (b.gold || 0) + (b.sell || 0) - (b.potion || 0);
         const tiles = [
-          ['经验', fmt(b.exp), rate(b.exp, b.wall) + '/时'], ['净金币', fmt(net), rate(net, b.wall) + '/时'],
-          ['击杀金币', fmt(b.gold)], ['出售收入', fmt(b.sell)], ['药费', fmt(b.potion)],
+          ['经验', fmt(b.exp), rate(b.exp, b.wall) + '/时'], ['净金币', cash(net), rate(net, b.wall, cash) + '/时'],
+          ['击杀金币', cash(b.gold)], ['出售收入', cash(b.sell)], ['药费', cash(b.potion)],
           ['击杀', fmt(b.kills)], ['阵亡', fmt(b.deaths)], ['战斗占比', (b.wall ? b.battle / b.wall * 100 : 0).toFixed(1) + '%'],
           ['低血量', duration(b.low || 0)], ['用药', '生命 ' + fmt(b.hpPotions) + ' · 内力 ' + fmt(b.mpPotions)],
         ];
         const rows = stats.summary.maps.map((bucket) => [
           (maps || []).find((m) => Number(m.id) === bucket.mapId)?.name || bucket.mapId,
           duration(bucket.battle), rate(bucket.exp, bucket.battle), rate(bucket.expBase, bucket.battle),
-          rate(bucket.gold + bucket.sell, bucket.battle), rate(bucket.potion, bucket.battle),
-          rate(bucket.gold + bucket.sell - bucket.potion, bucket.battle), fmt(bucket.deaths),
+          rate(bucket.gold + bucket.sell, bucket.battle, cash), rate(bucket.potion, bucket.battle, cash),
+          rate(bucket.gold + bucket.sell - bucket.potion, bucket.battle, cash), fmt(bucket.deaths),
         ]);
         return this.sectionHTML('收益统计', this.rangeSwitch() + '<div class="stat-grid">' +
           tiles.map(([label, value, sub]) => this.statTile(label, value, sub)).join('') + '</div>' + this.trendHTML(stats), true, help) +
@@ -13648,10 +13663,11 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         if (s.role) {
           const income = s.stats?.summary?.recent;
           if (income?.wall >= 60000) summary += '<div class="figures">' +
-            [['经验 / 时', income.exp], ['金币 / 时', income.gold + income.sell], ['药费 / 时', income.potion]]
-              .map(([label, value]) => `<div class="figure stat-tile"><span>${label}</span><strong>${esc(TLRuntime.statsNumber(value * 3600000 / income.wall))}</strong></div>`).join('') + '</div>';
+            [['经验 / 时', income.exp, TLRuntime.statsNumber], ['金币 / 时', income.gold + income.sell, TLPolicy.statsCoins],
+              ['药费 / 时', income.potion, TLPolicy.statsCoins]]
+              .map(([label, value, show]) => `<div class="figure stat-tile"><span>${label}</span><strong>${esc(show(value * 3600000 / income.wall))}</strong></div>`).join('') + '</div>';
           summary += '<dl class="facts">' +
-            fact('地图', s.map) + fact('金币', s.role.money == null ? null : this.formatAmount(s.role.money)) +
+            fact('地图', s.map) + fact('金币', s.role.money == null ? null : TLPolicy.coins(s.role.money)) +
             fact('升级', s.levelUp?.reason, true, s.levelUp) + fact('技能', s.skillUp?.reason, true, s.skillUp) +
             fact('比武', s.arena ? `第 ${s.arena.rank} 名 · 挑战 ${s.arena.attempts}/${this.controller.prefs.arena.maxPerDay || '不限'} · 点赞 ${s.arena.liked ? '已' : '未'}` : null, true) +
             fact('珍兽', s.pets && [s.pets.count, s.pets.capacity, s.pets.active, s.pets.eggs].some((v) => v != null) ? `${s.pets.count ?? '?'} / ${s.pets.capacity ?? '?'} · ${s.pets.active ? '出战 ' + s.pets.active.pet.name + ' Lv.' + s.pets.active.pet.level : '未出战'} · 蛋 ${s.pets.eggs ?? '?'}` : null, true) +
