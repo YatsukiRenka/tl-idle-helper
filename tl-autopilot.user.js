@@ -3274,7 +3274,6 @@
         if (over(item, tradeWithdrawLot(rule, item, bag.get(item.id)).q)) return tradePriceError;
       return '';
     }
-    // There is no cap on open listings: every lot the bag can form is listed.
     function tradeSellPlan(rule, item, stored) {
       if (!tradeSellMatches(rule, item)) return null;
       const count = tradeLotCount(rule, item, stored), price = tradeLotPrice(rule, count);
@@ -3289,13 +3288,17 @@
       return a;
     }
     const tradeActiveSells = (s, prefs) => prefs.sell.filter(rule => rule.on && !tradeSellReason(rule, s.role));
+    // The server refuses a new listing while 25 of the seller's are open: 「同时最多上架25条商品」 (live 2026-11-30).
+    const TRADE_MAX_LISTINGS = 25;
+    const tradeOpenListings = mine => array(mine?.listings).filter(row => row && (row.state == null || row.state === 'OPEN')).length;
     function tradeSells(s, prefs) {
       if (!s.trade?.mine || !s.trade.inventory) return [];
-      const active = tradeActiveSells(s, prefs);
-      if (!active.length) return [];
+      const active = tradeActiveSells(s, prefs), room = TRADE_MAX_LISTINGS - tradeOpenListings(s.trade.mine);
+      if (!active.length || room <= 0) return [];
       const items = [...tradeInventoryStacks(s.trade.inventory).values()];
       const warehouse = prefs.fromWarehouse ? tradeStacks(s.warehouseItems) : null;
-      return active.flatMap(rule => items.map(item => tradeSellPlan(rule, item, warehouse?.get(item.id))).filter(Boolean));
+      return active.flatMap(rule => items.map(item => tradeSellPlan(rule, item, warehouse?.get(item.id))).filter(Boolean))
+        .slice(0, room);
     }
     function tradeWithdrawLot(rule, item, bag) {
       const largest = num(bag?.largest.count);
@@ -3615,6 +3618,86 @@
       const view = profileView(s, p, ASSAULT_IDS.includes(name) && assaultAvailable(s, p, name) ? name : 'farm');
       return withScoringPass(view.state, () => plansFrom(view.state, view.prefs, ledger, now, s, p));
     }
+    // Selling equipment and restocking potions: both work in battle and away from town, so they also run during a
+    // rings run (live 2026-12-01: a long run filled the bag and emptied the potions).
+    function upkeepPlans(s, p, ledger, now, farmState, farmPrefs, add) {
+      const role = s.role;
+      if (p.sell.enabled) {
+        const sellable = sellPlan(farmState, farmPrefs, ledger, now).sell;
+        const batch = s.batchSell !== false, items = sellable.slice(0, 20);
+        if (sellable.length >= (batch ? p.sell.batchMin : 1))
+          add(
+            action(
+              batch ? 'SHOP_SELL_BATCH' : 'SHOP_SELL',
+              batch ? { roleEquipIds: items.map(e => num(e.id)) } : { roleEquipId: num(sellable[0].id), count: 1 },
+              '出售普通装备「' + sellable[0].equipTmpl.name + '」' + (batch && items.length > 1 ? '等 ' + items.length + ' 件' : ''),
+              'sell',
+              { inBattle: true, responseType: 'SHOP_SELL_RESPONSE' },
+            ),
+          );
+        else {
+          const material = array(s.bagItems).find(
+            (i) =>
+              !i.hiddenWeapon && num(i.equipTmpl?.slotType) !== 12 &&
+              p.sell.materialIds.map(num).includes(num(i.itemId)) &&
+              num(i.count) > 0 &&
+              num(i.itemTmpl?.price) > 0,
+          );
+          if (material)
+            add(
+              action(
+                'SHOP_SELL',
+                { bagItemId: num(material.id), count: Math.min(integer(material.count), 99) },
+                '出售指定材料「' + material.itemTmpl.name + '」',
+                'sell',
+                { inBattle: true },
+              ),
+            );
+        }
+      }
+      if (p.shop.enabled) {
+        for (const attr of ['HP', 'MP']) {
+          const t = potionPick(s, p, attr, now)?.template || potionChoices(s, attr).find((t) =>
+            array(s.shopItems).some(
+              (i) =>
+                num(i.itemId) === num(t.id) &&
+                (!i.currencyType || num(i.currencyType) === 1) &&
+                num(i.price) > 0,
+            ),
+          );
+          if (!t) continue;
+          const owned = countItem(s, t.id),
+            restocking = ledger.restock?.[num(t.id)];
+          if (owned >= p.shop.targetStock || (owned >= p.shop.minimumStock && !restocking))
+            continue;
+          const offer = array(s.shopItems).find(
+            (i) =>
+              num(i.itemId) === num(t.id) &&
+              (!i.currencyType || num(i.currencyType) === 1) &&
+              num(i.price) > 0,
+          );
+          const quantity = Math.min(
+            p.shop.targetStock - countItem(s, t.id),
+            p.shop.maxBatch,
+            Math.floor(Math.max(0, num(role.money) - p.budget.moneyReserve) / num(offer.price)),
+          );
+          if (quantity > 0)
+            add(
+              action(
+                'SHOP_BUY',
+                { shopItemId: num(offer.id), count: quantity },
+                '补充「' + offer.name + '」×' + quantity,
+                'shop',
+                {
+                  moneyCost: num(offer.price) * quantity,
+                  inBattle: true,
+                  stockItemId: num(t.id),
+                },
+              ),
+            );
+        }
+      }
+    }
     function plansFrom(s, p, ledger, now, farmState, farmPrefs) {
       if (!s?.role || !num(s.role.id)) return [];
       const out = warehouseItemPlans(s, p, now), materials = !ASSAULT_IDS.includes(s?.gearProfile?.worn);
@@ -3629,7 +3712,10 @@
         equipped = array(s.equipments).filter((e) => !!e.isEquipped);
       const ringsDaily = ledger.rings?.day === s.rings?.day ? ledger.rings : null;
       const ring = ringsPlan(s, p, ringsDaily, now);
-      if (p.rings?.enabled && num(role.level) >= 56 && s.rings?.run) return ring ? [ring, ...out] : out;
+      if (p.rings?.enabled && num(role.level) >= 56 && s.rings?.run) {
+        upkeepPlans(s, p, ledger, now, farmState, farmPrefs, add);
+        return ring ? [ring, ...out] : out;
+      }
       const protection = loadoutProtection(s), pending = array(s.gearProfile?.pending);
       const rejected = new Set(materials ? gearRejected(s.gearRejected, now).map((e) => e.id) : []),
         protectedGear = new Set([...rejected, s.gearCheck?.oldItemId, ...protection.keys()]);
@@ -4036,81 +4122,7 @@
             ),
           );
       }
-      if (p.sell.enabled) {
-        const sellable = sellPlan(farmState, farmPrefs, ledger, now).sell;
-        const batch = s.batchSell !== false, items = sellable.slice(0, 20);
-        if (sellable.length >= (batch ? p.sell.batchMin : 1))
-          add(
-            action(
-              batch ? 'SHOP_SELL_BATCH' : 'SHOP_SELL',
-              batch ? { roleEquipIds: items.map(e => num(e.id)) } : { roleEquipId: num(sellable[0].id), count: 1 },
-              '出售普通装备「' + sellable[0].equipTmpl.name + '」' + (batch && items.length > 1 ? '等 ' + items.length + ' 件' : ''),
-              'sell',
-              { inBattle: true, responseType: 'SHOP_SELL_RESPONSE' },
-            ),
-          );
-        else {
-          const material = array(s.bagItems).find(
-            (i) =>
-              !i.hiddenWeapon && num(i.equipTmpl?.slotType) !== 12 &&
-              p.sell.materialIds.map(num).includes(num(i.itemId)) &&
-              num(i.count) > 0 &&
-              num(i.itemTmpl?.price) > 0,
-          );
-          if (material)
-            add(
-              action(
-                'SHOP_SELL',
-                { bagItemId: num(material.id), count: Math.min(integer(material.count), 99) },
-                '出售指定材料「' + material.itemTmpl.name + '」',
-                'sell',
-                { inBattle: true },
-              ),
-            );
-        }
-      }
-      if (p.shop.enabled) {
-        for (const attr of ['HP', 'MP']) {
-          const t = potionPick(s, p, attr, now)?.template || potionChoices(s, attr).find((t) =>
-            array(s.shopItems).some(
-              (i) =>
-                num(i.itemId) === num(t.id) &&
-                (!i.currencyType || num(i.currencyType) === 1) &&
-                num(i.price) > 0,
-            ),
-          );
-          if (!t) continue;
-          const owned = countItem(s, t.id),
-            restocking = ledger.restock?.[num(t.id)];
-          if (owned >= p.shop.targetStock || (owned >= p.shop.minimumStock && !restocking))
-            continue;
-          const offer = array(s.shopItems).find(
-            (i) =>
-              num(i.itemId) === num(t.id) &&
-              (!i.currencyType || num(i.currencyType) === 1) &&
-              num(i.price) > 0,
-          );
-          const quantity = Math.min(
-            p.shop.targetStock - countItem(s, t.id),
-            p.shop.maxBatch,
-            Math.floor(Math.max(0, num(role.money) - p.budget.moneyReserve) / num(offer.price)),
-          );
-          if (quantity > 0)
-            add(
-              action(
-                'SHOP_BUY',
-                { shopItemId: num(offer.id), count: quantity },
-                '补充「' + offer.name + '」×' + quantity,
-                'shop',
-                {
-                  moneyCost: num(offer.price) * quantity,
-                  inBattle: true,
-                  stockItemId: num(t.id),
-                },
-              ),
-            );
-        }
-      }
+      upkeepPlans(s, p, ledger, now, farmState, farmPrefs, add);
       for (const trade of tradePlans(s, p, now)) add(trade);
       if (materials && p.gems.enabled) {
         if (p.gems.synth) {
@@ -4735,7 +4747,7 @@
       viewedState, isViewedProfile, viewedSkillsMissing, listingBuyable, profileRoleId, profileState, profileScoreText, profileScoreValue, tooltipContext,
       TRADE_CATEGORIES, TRADE_CURRENCIES, TRADE_FEED, tradeCategory, tradeCategoryKey, tradeRuleId, tradeRule, tradeConfig,
       tradeRules, tradeNeedsTarget, tradeTarget, tradeSafe, tradeAmount, tradeUnitText, tradeNet, tradeExpiry, tradeClaimText, tradeAssetNames,
-      tradeOwnReads, tradeReads, tradePlans, tradeSells, tradeLotPrice, tradeBalance, tradeFunds, tradeProgress, tradeBought, tradeDone,
+      tradeOwnReads, tradeReads, tradePlans, tradeSells, TRADE_MAX_LISTINGS, tradeLotPrice, tradeBalance, tradeFunds, tradeProgress, tradeBought, tradeDone,
       transferFile, configChanges, transferKey, transferRoleKey, transferSettings, transferSummary,
       transferKind, transferKeyRole, transferMerge, transferMergeData,
       CRIT_BASE, CRIT_RATE, CRIT_FLOOR, CRIT_DEF_OFFSET, CRIT_DEF_RATE, CRIT_DEF_DIVISOR, critMultiplier,
@@ -9775,6 +9787,10 @@
           this.suppress(a, 3600000);
           this.saveLedger();
           if (timeoutPause) this.pauseForTimeout(timeoutPause);
+          // A sale the server refuses (「物品不存在」 after a late batch reply sold it, live 2026-11-30) changes nothing:
+          // re-read the role and go on instead of pausing for hours.
+          else if (a.type === 'SHOP_SELL' && e.code === 'SERVER_ERROR')
+            this.log(safeMessage(e.message) + '；重新读取角色后继续托管', 'warning');
           else if (timedOut && this.prefs.reconnect.enabled)
             this.log(a.label + '：响应超时，结果未确认；先重新读取角色核对结果，再继续托管', 'warning');
           else if (!this.bridge.connected && this.prefs.reconnect.enabled)
