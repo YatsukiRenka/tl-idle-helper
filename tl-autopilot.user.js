@@ -7190,18 +7190,24 @@
         }, 250);
       }
       // A 商会 row: the seller id in the title of its item button, the title, and the whole price of a sale. Text sits in
-      // the element's own text nodes, between the empty anchors of Vue fragments and before a <small> or <em>.
+      // the element's own text nodes, between the empty anchors of Vue fragments and before a <small> or <em>. The price
+      // is the first <span> of .price (a barter row has only a note there).
       read(row) {
         const own = (el) => Array.from(el?.childNodes || []).filter((n) => n.nodeType === 3).map((n) => n.textContent).join('').trim();
         const info = row.querySelector('.product-info'), strong = info?.querySelector('strong'),
           owner = String(info?.getAttribute?.('title') || '').match(/ · #(\d+) · /),
-          price = own(row.querySelector('.price')).match(/^(.*\d)\s*(金币|元宝)$/);
-        return {
-          title: own(strong),
-          owner: owner ? owner[1] : '',
-          price: price ? P.num(price[1].replace(/\D/g, ''), -1) : -1,
-          currency: price ? (price[2] === '金币' ? 1 : 2) : 0,
-        };
+          shown = Array.from(row.querySelector('.price')?.children || []).find((n) => n.tagName === 'SPAN'),
+          [price, currency] = MarketScore.price(shown?.textContent.trim() || '');
+        return { title: own(strong), owner: owner ? owner[1] : '', price, currency };
+      }
+      // A price as the client shows it since 2026-11-30: money as "12金 3银 4铜" (1 金 = 100 银 = 10000 铜, the server's
+      // unit; zero parts are left out) and 元宝 as "1,100 元宝". Returns [price, currency], or [-1, 0] for other text.
+      static price(text) {
+        const yuanbao = text.match(/^(\d[\d,]*)\s*元宝$/);
+        if (yuanbao) return [Number(yuanbao[1].replace(/,/g, '')), 2];
+        const coins = text.match(/^(?:(\d+)金)?\s*(?:(\d+)银)?\s*(?:(\d+)铜)?$/);
+        if (!text || !coins) return [-1, 0];
+        return [Number(coins[1] || 0) * 1e4 + Number(coins[2] || 0) * 100 + Number(coins[3] || 0), 1];
       }
       // Barter rows show a note instead of a price.
       static cardKey(it) {
