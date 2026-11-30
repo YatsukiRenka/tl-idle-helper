@@ -3618,6 +3618,11 @@
       const view = profileView(s, p, ASSAULT_IDS.includes(name) && assaultAvailable(s, p, name) ? name : 'farm');
       return withScoringPass(view.state, () => plansFrom(view.state, view.prefs, ledger, now, s, p));
     }
+    // Right after a start the bag and the potions come first (the user's rule of 2026-12-01): selling, storing and
+    // restocking, and the reads they wait for (the potion list, the monster data the sale scores need).
+    const UPKEEP_TYPES = ['SHOP_SELL', 'SHOP_SELL_BATCH', 'SHOP_BUY', 'WAREHOUSE_DEPOSIT'];
+    const upkeepAction = (a) => UPKEEP_TYPES.includes(a?.type);
+    const upkeepRead = (a) => ['GET_POTION_LIST', 'GET_MONSTER_TMPL'].includes(a?.type);
     // Selling equipment and restocking potions: both work in battle and away from town, so they also run during a
     // rings run (live 2026-12-01: a long run filled the bag and emptied the potions).
     function upkeepPlans(s, p, ledger, now, farmState, farmPrefs, add) {
@@ -4747,6 +4752,7 @@
       viewedState, isViewedProfile, viewedSkillsMissing, listingBuyable, profileRoleId, profileState, profileScoreText, profileScoreValue, tooltipContext,
       TRADE_CATEGORIES, TRADE_CURRENCIES, TRADE_FEED, tradeCategory, tradeCategoryKey, tradeRuleId, tradeRule, tradeConfig,
       tradeRules, tradeNeedsTarget, tradeTarget, tradeSafe, tradeAmount, tradeUnitText, tradeNet, tradeExpiry, tradeClaimText, tradeAssetNames,
+      upkeepAction, upkeepRead,
       tradeOwnReads, tradeReads, tradePlans, tradeSells, TRADE_MAX_LISTINGS, tradeLotPrice, tradeBalance, tradeFunds, tradeProgress, tradeBought, tradeDone,
       transferFile, configChanges, transferKey, transferRoleKey, transferSettings, transferSummary,
       transferKind, transferKeyRole, transferMerge, transferMergeData,
@@ -5090,7 +5096,7 @@
     }
     // The server answers in well under 0.1 s and takes requests back to back (measured 2026-11-20), so an action
     // follows the previous answer after a short gap, and a town errand follows the end of a fight shortly.
-    const ACTION_GAP_MS = 300, TOWN_IDLE_MS = 500;
+    const ACTION_GAP_MS = 300, TOWN_IDLE_MS = 500, UPKEEP_FIRST_MS = 120000;
     function createTicker(fn, onFallback) {
       let worker = null, t = 0, ms = 0, mode = 'main';
       if (typeof Worker === 'function')
@@ -8908,6 +8914,7 @@
         // Automatic recovery retains cooldowns so retries do not consume unkeyed late replies.
         if (!wasUncertain && !fromLateResponse) this.suppressed.clear();
         this.bridge.resetTradeScans?.();
+        this.upkeepUntil = Date.now() + UPKEEP_FIRST_MS;
         this.log('完整托管已开始');
         if (wasUncertain && this.bridge.connected && this.bridge.sessionReady) {
           await this.reconcileRole();
@@ -9210,7 +9217,10 @@
           if (this.lastFailure && !this.lastFailure.reconciledAt)
             this.lastFailure.reconciledAt = new Date().toISOString();
           this.reason = this.enabled ? '连接恢复，重新读取角色与计划' : '角色已就绪';
-          if (this.enabled) this.log('角色快照已恢复，继续核对托管计划');
+          if (this.enabled) {
+            this.upkeepUntil = Date.now() + UPKEEP_FIRST_MS;
+            this.log('角色快照已恢复，继续核对托管计划');
+          }
         }
         if (type === 'WUSHUANG_CLAIM_RESPONSE' && packet.success)
           this.bridge.cache.activityStatus.wushuang = {
@@ -10104,6 +10114,14 @@
         );
         if (special)
           plans = plans.filter((a) => ['GET_POTION_LIST', 'UPDATE_SETTINGS'].includes(a.type));
+        // After a start: sell, store and restock first; activities, errands and farming wait until nothing of that is
+        // left and its reads are back, at most UPKEEP_FIRST_MS. Reads, the potion settings and a better piece of gear
+        // (worn before anything is sold) go along in their plan order.
+        const upkeepFirst = !special && now < (this.upkeepUntil ?? 0) &&
+          plans.some((a) => P.upkeepAction(a) || P.upkeepRead(a));
+        if (!upkeepFirst) this.upkeepUntil = 0;
+        else plans = plans.filter((a) => P.upkeepAction(a) || a.readOnly || a.type === 'UPDATE_SETTINGS' ||
+          a.type === 'EQUIP_ITEM' && !a.profileSwitch);
         const queries = plans.filter(a => a.type !== 'MARKET_COMMAND' && parallelQuery(a));
         if (queries.length) this.executeQueries(queries).catch((e) => this.pause(e.message));
         if (actionBlocked) return;
@@ -10169,6 +10187,11 @@
           return;
         }
         this.idleSince = 0;
+        if (upkeepFirst) {
+          this.reason = '开始托管：先整理背包、补充药品';
+          this.paint();
+          return;
+        }
         if (rushTown && !special) {
           this.reason = '比武结算前驻守「' + rushTown.name + '」，等待可挑战对手';
           if (runtime.stage !== 'idle') {
