@@ -120,7 +120,8 @@
         smeltExpPerDay: 1000000,
       },
       battle: { enabled: true, mapId: 0, levelOffset: 5, smart: false, smartGoal: 'exp', smartMaps: 4,
-        smartMinutes: 10, smartHours: 6, recoverDeath: true, deathDowngrade: true, maxDeathsPerHour: 3, queueSkills: true },
+        smartMinutes: 10, smartHours: 6, recoverDeath: true, deathDowngrade: true, maxDeathsPerHour: 3, queueSkills: true,
+        party: true },
       activities: {
         enabled: true,
         zl: true,
@@ -2305,6 +2306,46 @@
       return next;
     }
     const FARM_MAP_EXCLUDED_IDS = [20050, 20051, 20052, 20060, 20061, 20070, ...RINGS_MAP_IDS];
+    // 秦皇地宫 parties (client of 2026-11-30, probed live on 2026-12-01). QINHUANG_COMMAND BROWSE lists the open parties
+    // {id, leaderName, memberCount, capacity: 6}. JOIN {partyId} moves a role from any map into the party and its
+    // battle, but only out of battle (「请先退出当前战斗或副本」). CREATE works on the map and starts the party's battle
+    // at once. COMBAT_STOP leaves a party and the next member leads. Every member gets the whole exp of each kill.
+    const PARTY_MAP_IDS = [20054];
+    const PARTY_BROWSE_IDLE_MS = 5000, PARTY_BROWSE_ALONE_MS = 30000;
+    const partyCommand = (name, extra, label, options = {}) => action('QINHUANG_COMMAND', { action: name, ...extra },
+      '秦皇地宫：' + label, 'party', { responseType: 'QINHUANG_RESPONSE', ...options });
+    const partyText = (x) => '「' + x.leaderName + '」的队伍（' + num(x.memberCount) + '/' + num(x.capacity) + '）';
+    // The next party step on the map with 自动组队: out of battle, join the fullest open party, else open one. In battle
+    // without a party, or alone in an own party, leave for an open party; two lone leaders meet in the one with the
+    // smaller id. A lone battle also stops to open a party, so that the next role can join. `blocked(key)` tells the
+    // steps refused lately.
+    function partyPlan(s, p, now, { stage = 'idle', members = 0, blocked = () => false } = {}) {
+      if (!p.battle.party || !PARTY_MAP_IDS.includes(num(s.role?.mapId)) || (stage !== 'idle' && members > 1)) return null;
+      const list = s.qinhuang;
+      if (!list || !(now - num(list.at) < (stage === 'idle' ? PARTY_BROWSE_IDLE_MS : PARTY_BROWSE_ALONE_MS)))
+        return partyCommand('BROWSE', {}, '查看队伍', { readOnly: true, inBattle: true, quiet: true });
+      const nick = s.role.nickname, parties = array(list.parties).filter((x) => x?.id != null);
+      const own = members === 1 ? parties.find((x) => x.leaderName === nick) : null;
+      const join = (x) => partyCommand('JOIN', { partyId: x.id }, '加入' + partyText(x));
+      const open = parties.filter((x) => x.leaderName !== nick && num(x.memberCount) > 0 &&
+          num(x.memberCount) < num(x.capacity) && !blocked(join(x).key) &&
+          (members !== 1 || num(x.memberCount) > 1 || (own && String(x.id) < String(own.id))))
+        .sort((a, b) => num(b.memberCount) - num(a.memberCount) || String(a.id).localeCompare(String(b.id)));
+      const create = partyCommand('CREATE', {}, '建立队伍');
+      if (stage === 'idle') return open.length ? join(open[0]) : blocked(create.key) ? null : create;
+      const leave = (label) => ({ kind: 'partyLeave', family: 'party', key: 'party:leave', label: '秦皇地宫：' + label });
+      if (open.length) return leave('停止战斗，去加入' + partyText(open[0]));
+      return !members && !blocked(create.key) ? leave('停止单人战斗，建立队伍') : null;
+    }
+    // In a 秦皇地宫 party COMBAT_STATE's player, pet and logs are the leader's; each member's own units are in
+    // partyMembers [{roleId, player, pet}] (live on 2026-12-01). One member's view: its own units, the logs only when it
+    // leads, and `party` with the member count.
+    function ownCombat(d, roleId) {
+      const members = array(d?.partyMembers), own = members.find((m) => num(m?.roleId) === num(roleId));
+      if (!own?.player) return d;
+      const leads = d.player?.id != null && d.player.id === own.player.id;
+      return { ...d, player: own.player, pet: own.pet ?? null, logs: leads ? d.logs : [], party: members.length };
+    }
     // The next round starts when the board's round ends; a visit goes a moment after that.
     const INVASION_ROUND_DELAY = 3000;
     function invasionDaily(day) {
@@ -4781,6 +4822,7 @@
       assaultTargets, assaultWeight, assaultAvailable, profileView, gearProfileTarget,
       combatSignature, profileLabel, profileLocked, profileWearable, gearChange, RING_NAMES, ringStage, ringsStatus, ringsPlan, ringsPrepare,
       invasionPlan, invasionDaily, invasionStatus, petOwnerBuffs,
+      PARTY_MAP_IDS, partyPlan, ownCombat,
       farmMap,
       fieldMap,
       gearCheckStart, gearCheckAfter, gearCheckVerdict, gearCheckRestored, gearCheckRollback, gearRejected, gearCheckText,
@@ -5226,6 +5268,7 @@
     }
     function requestAllowed(action) {
       if (action?.type === 'XIAOXIAO_COMMAND') return ['open', 'join', 'create', 'claim', 'report'].includes(action.payload?.action);
+      if (action?.type === 'QINHUANG_COMMAND') return ['BROWSE', 'JOIN', 'CREATE'].includes(action.payload?.action);
       return ALLOWED.has(action?.type) || (action?.type === 'USE_ITEM' &&
         (action.petHatch === true || action.doubleExp === true || action.ringsPotion === true));
     }
@@ -5525,7 +5568,10 @@
           this.deathState = { sessionId: d.sessionId, dead: !!dead };
         }
         if (dead) { this.previous = null; return; }
-        this.channels(d, b);
+        // A 秦皇地宫 party shows the leader's logs and everyone's damage numbers: own hits and ticks are unknown there.
+        const party = d.party > 0;
+        if (!party) this.channels(d, b);
+        else this.channelElapsed = null;
         const low = d.player?.base.hp > 0 && d.player.currentHp / d.player.base.hp < P.HP_LINE;
         if (d.stage === 'running' && low) this.lastLowHpAt = d.serverTime;
         const p = this.previous;
@@ -5539,7 +5585,7 @@
         if (low) b.low += dt;
         b.hpLost += hpLost;
         b.mpUsed += mpUsed;
-        this.damage(d, b, dt);
+        if (!party) this.damage(d, b, dt);
         this.window.push({ time: d.serverTime, dt, hpLost, mpUsed, currentHp: d.player.currentHp,
           maxHp: d.player.base.hp, maxMp: d.player.base.mp });
         this.trim();
@@ -6155,6 +6201,11 @@
           if (typeof packet.type !== 'string') return;
           this.lastMessage = Date.now();
           const type = packet.type;
+          // Everything below reads this role's own units, also in a 秦皇地宫 party (the page parses its own copy).
+          if (type === 'COMBAT_STATE' && P.array(packet.data?.partyMembers).length)
+            packet = { ...packet, data: P.ownCombat(packet.data, this.character()?.role?.id) };
+          if (type === 'QINHUANG_RESPONSE' && packet.success && packet.data?.action === 'BROWSE')
+            this.cache.qinhuang = { parties: copy(P.array(packet.data.parties)), at: Date.now() };
           if (type === 'COMBAT_STATE') this.syncTargetRole(P.num(this.character()?.role?.id));
           if (type === 'COMBAT_STATE' && (this.cache.rings?.rings?.run ||
               P.RINGS_MAP_IDS.includes(P.num(this.character()?.role?.mapId)))) {
@@ -6469,9 +6520,10 @@
             Array.isArray(vm.props.monsterSlots) &&
             typeof vm.props.stage === 'string',
         );
+        // The page puts this role's own unit into `player`, also in a 秦皇地宫 party (members in partyMembers).
         return vm
-          ? { stage: vm.props.stage, player: vm.props.player, vm }
-          : { stage: 'idle', player: null, vm: null };
+          ? { stage: vm.props.stage, player: vm.props.player, party: P.array(vm.props.partyMembers), vm }
+          : { stage: 'idle', player: null, party: [], vm: null };
       }
       setBattle(start) {
         const battle = this.battle();
@@ -6671,6 +6723,7 @@
           // The client keeps the server's potion cooldowns with a local nextAvailableAt.
           potionCooldowns: P.array(c.potionCooldowns).map(cd => ({ kind: cd.kind, readyAt: P.num(cd.nextAvailableAt) })),
           invasion: this.cache.invasion && { ...this.cache.invasion, mapId: this.cache.invasionMapId },
+          qinhuang: this.cache.qinhuang || null,
           ringsDirty: this.ringsEpoch !== this.ringsConfirmed,
           ringsDirtyAt: this.ringsDirtyAt ?? null,
           combatPower: c.combatPower,
@@ -8714,6 +8767,32 @@
         return { day: r.day, rounds: 0, retries: 0, roundOpen: false, cleared: 0, runs: 0, failures: 0,
           refusals: 0, lastRunId: null, lastResult: null, ...ledger?.rings };
       }
+      // 秦皇地宫 with 自动组队 (P.partyPlan): one party step instead of a lone battle. True when the step took this tick.
+      async partyTurn(s, runtime, now) {
+        const a = P.partyPlan(s, this.prefs, now, { stage: runtime.stage, members: P.array(runtime.party).length,
+          blocked: (key) => (this.suppressed.get(key) || 0) > now });
+        if (!a || (this.suppressed.get(a.key) || 0) > now) return false;
+        if (a.kind === 'partyLeave') {
+          this.reason = a.label;
+          this.log(a.label);
+          this.bridge.setBattle(false);
+          this.lastLocal = now;
+          this.paint();
+          return true;
+        }
+        if (!this.bridge.responsePending?.(a)) await this.execute(a);
+        return true;
+      }
+      // A refused join is skipped for a minute (the party may be full or gone); a refused CREATE too, and while it is
+      // refused the role fights alone.
+      partyResult(a, result) {
+        if (result.success ?? result.code === 200) {
+          if (!a.readOnly) this.log(a.label + '：完成', 'success');
+          return;
+        }
+        this.log(a.label + '：' + (result.message || '操作未成功'), 'warning');
+        this.suppress(a, 60000);
+      }
       invasionDaily() {
         if (this.ledger.invasion?.day !== this.ledger.day)
           this.ledger.invasion = P.invasionDaily(this.ledger.day);
@@ -9566,6 +9645,7 @@
             if (this.invasionVisit && this.bridge.state()?.role.id === before.role.id) this.invasionResult(a, before, result);
             return;
           }
+          if (a.family === 'party') { this.partyResult(a, result); return; }
           if (a.invasionTravel && this.invasionVisit?.travel) {
             if (result.success) this.invasionVisit.travel = false;
             else if (this.invasionVisit.travelAttempts >= 3) this.finishInvasion();
@@ -10049,6 +10129,15 @@
           special =
             [20050, 20051, 20052].includes(P.num(s.role.mapId)) ||
             (this.activity && P.num(s.role.mapId) === this.activity.mapId);
+        // 「队伍全员阵亡，战斗已停止。点击“战斗”离开队伍。」: 战斗 then only leaves the party (live on 2026-12-01).
+        if (runtime.stage === 'idle' && P.array(runtime.party).length) {
+          if (actionBlocked) return;
+          this.log('秦皇地宫：队伍全员阵亡，离开队伍', 'warning');
+          this.bridge.setBattle(true);
+          this.lastLocal = now;
+          this.paint();
+          return;
+        }
         if (
           runtime.player?.isDead ||
           (runtime.player && P.num(runtime.player.currentHp) <= 0 && runtime.stage !== 'idle')
@@ -10241,13 +10330,15 @@
           });
           return;
         }
+        if (!special && await this.partyTurn(s, runtime, now)) return;
+        const party = P.array(runtime.party).length;
         if (runtime.stage === 'idle') {
           this.bridge.closeOwnedWindows();
           const started = this.bridge.setBattle(true);
           this.reason = started ? '已通过原页面开始战斗' : '未找到原页面战斗入口，托管等待';
           this.lastLocal = now;
           this.log(this.reason, started ? 'info' : 'warning');
-        } else this.reason = '战斗中：' + (map?.name || s.role.mapId) +
+        } else this.reason = '战斗中：' + (map?.name || s.role.mapId) + (party ? '（队伍 ' + party + ' 人）' : '') +
           (!special && this.smartDecision ? ' · ' + this.smartDecision.reason : '');
         this.paint();
       }
@@ -12345,6 +12436,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             g('挂机与恢复',
             f('自动开始战斗', 'battle.enabled') +
             f('挂机地图', 'battle.mapId', { choices: TLPolicy.mapChoices(s?.maps) }) +
+            f('秦皇地宫自动组队', 'battle.party', { dependsOn: { path: 'battle.mapId', value: 20054 }, help: '挂机地图选“秦皇地宫一层”时生效：先查看队伍列表，加入人数最多、还没满的队伍（队伍里每人都拿到每只怪的全部经验）；没有就自己建队，让别的角色来加入。队里只有自己时每 30 秒查看一次，有人数更多的队伍（或另一支也只有一人的队伍）就停战并过去；单人战斗也会停下来组队。全员阵亡后自动离队重新组队。关闭后不建队，单人挂机' }) +
             f('选图等级差', 'battle.levelOffset', { unit: '级', help: '比角色低多少级选图', dependsOn: { path: 'battle.mapId', value: 0 } }) +
             f('智能选图', 'battle.smart', { dependsOn: { path: 'battle.mapId', value: 0 }, help: '在能进入的最高几张野外挂机地图中各试打一段时间，按实测收益选图，并定时复查。只在“挂机地图”为自动时生效；没有可用候选时按选图等级差选图' }) +
             f('智能选图目标', 'battle.smartGoal', { dependsOn: 'battle.smart', choices: [['exp', '经验最高（按单倍经验比较）'], ['gold', '净金币最高（击杀金币 + 出售 − 药费）']] }) +
