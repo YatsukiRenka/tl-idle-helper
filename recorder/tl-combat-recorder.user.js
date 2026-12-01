@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name TL战斗数据记录器
 // @namespace https://github.com/YatsukiRenka/tl-idle-helper
-// @version 0.1.8
+// @version 0.1.9
 // @description 本地记录自身战斗数据用于评分校准，不上传任何数据。
 // @match https://tl.jayczee.top/*
 // @match https://tl2.jayczee.top/*
@@ -346,9 +346,35 @@
       const hours = Object.keys(this.data.hours), configs = Object.values(this.data.configs);
       return { battleHours: Object.values(this.data.hours).reduce((n, b) => n + b.battle, 0) / 3600000, configs: configs.length, hours: hours.length, samples: configs.reduce((n, c) => n + c.out.length + c.in.length, 0), bytes: JSON.stringify(this.data).length, since: hours.length ? Math.min(...hours.map(k => Number(k.split('|')[0]))) * 3600000 : null };
     }
-    exportData(meta) { return { format: 'tl-combat-data', version: 1, recorder: '0.1.8', exportedAt: this.now(), ...meta, data: clone(this.data) }; }
+    exportData(meta) { return { format: 'tl-combat-data', version: 1, recorder: '0.1.9', exportedAt: this.now(), ...meta, data: clone(this.data) }; }
   }
-  if (typeof module !== 'undefined') { module.exports = { Recorder, ATTRS, hash }; return; }
+  // The battle lane (client of 2026-12-01) sends a full COMBAT_STATE now and then and BATTLE_DELTA frames in between:
+  // [path, value] changes on the frame `base` of the same session, every key on a path existing. Null when it does not fit.
+  function applyBattleDelta(frame, delta) {
+    if (!frame || !delta || frame.sessionId !== delta.sessionId || frame.sequence !== delta.base || !Array.isArray(delta.changes)) return null;
+    const copied = new WeakSet();
+    const set = (node, path, i, value) => {
+      if (i === path.length) return value;
+      const key = path[i];
+      if (!node || typeof node !== 'object' || !Object.hasOwn(node, key) || key === '__proto__') throw new Error('base');
+      const next = copied.has(node) ? node : Array.isArray(node) ? node.slice() : { ...node };
+      copied.add(next);
+      next[key] = set(next[key], path, i + 1, value);
+      return next;
+    };
+    try { for (const [path, value] of delta.changes) frame = set(frame, path, 0, value); } catch { return null; }
+    return frame.sequence === delta.sequence ? frame : null;
+  }
+  // One socket's packets with its battle deltas rebuilt into COMBAT_STATE packets (null while no full frame is known).
+  function framer() {
+    let frame = null;
+    return p => {
+      if (p?.type !== 'COMBAT_STATE' && p?.type !== 'BATTLE_DELTA') return p;
+      frame = p.type === 'COMBAT_STATE' ? p.data : applyBattleDelta(frame, p.data);
+      return frame ? { ...p, type: 'COMBAT_STATE', data: clone(frame) } : null;
+    };
+  }
+  if (typeof module !== 'undefined') { module.exports = { Recorder, ATTRS, hash, applyBattleDelta, framer }; return; }
   if (window.__TL_COMBAT_RECORDER__) return;
   window.__TL_COMBAT_RECORDER__ = true;
   let warned = false;
@@ -367,7 +393,8 @@
     const u = new URL(socket.url, location.href);
     if (u.pathname !== '/ws' || u.host !== location.host || attached.has(socket)) return;
     attached.add(socket);
-    socket.addEventListener('message', e => safe(() => { if (!paused) recorder.packet(JSON.parse(e.data), context()); }));
+    const frames = framer();
+    socket.addEventListener('message', e => safe(() => { const p = frames(JSON.parse(e.data)); if (p && !paused) recorder.packet(p, context()); }));
   }
   safe(() => {
     const send = Native.prototype.send;

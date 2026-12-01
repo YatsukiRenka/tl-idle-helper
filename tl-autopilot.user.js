@@ -2346,6 +2346,30 @@
       const leads = d.player?.id != null && d.player.id === own.player.id;
       return { ...d, player: own.player, pet: own.pet ?? null, logs: leads ? d.logs : [], party: members.length };
     }
+    // The battle lane (client of 2026-12-01) sends a full COMBAT_STATE now and then and BATTLE_DELTA frames in
+    // between. A delta's `changes` are [path, value] pairs on the frame `base` of the same session; like the client,
+    // every key on a path must exist. Returns the next frame and leaves the old one as it was, or null when the delta
+    // does not fit (wait for the next full frame).
+    function applyBattleDelta(frame, delta) {
+      if (!frame || !delta || frame.sessionId !== delta.sessionId || frame.sequence !== delta.base ||
+          !Array.isArray(delta.changes)) return null;
+      const copied = new WeakSet();
+      const set = (node, path, i, value) => {
+        if (i === path.length) return value;
+        const key = path[i];
+        if (!node || typeof node !== 'object' || !Object.hasOwn(node, key) || key === '__proto__') throw new Error('base');
+        const next = copied.has(node) ? node : Array.isArray(node) ? node.slice() : { ...node };
+        copied.add(next);
+        next[key] = set(next[key], path, i + 1, value);
+        return next;
+      };
+      try {
+        for (const [path, value] of delta.changes) frame = set(frame, path, 0, value);
+      } catch {
+        return null;
+      }
+      return frame.sequence === delta.sequence ? frame : null;
+    }
     // The next round starts when the board's round ends; a visit goes a moment after that.
     const INVASION_ROUND_DELAY = 3000;
     function invasionDaily(day) {
@@ -4822,7 +4846,7 @@
       assaultTargets, assaultWeight, assaultAvailable, profileView, gearProfileTarget,
       combatSignature, profileLabel, profileLocked, profileWearable, gearChange, RING_NAMES, ringStage, ringsStatus, ringsPlan, ringsPrepare,
       invasionPlan, invasionDaily, invasionStatus, petOwnerBuffs,
-      PARTY_MAP_IDS, partyPlan, ownCombat,
+      PARTY_MAP_IDS, partyPlan, ownCombat, applyBattleDelta,
       farmMap,
       fieldMap,
       gearCheckStart, gearCheckAfter, gearCheckVerdict, gearCheckRestored, gearCheckRollback, gearRejected, gearCheckText,
@@ -6017,24 +6041,35 @@
         const send = Native.prototype.send;
         Native.prototype.send = function (...args) {
           if (bridge.tryAdopt(this)) bridge.observeSend(args[0]);
+          else bridge.tryAdoptLane(this);
           return Reflect.apply(send, this, args);
         };
         window.WebSocket = new Proxy(Native, {
           construct(target, args, newTarget) {
             const socket = Reflect.construct(target, args, newTarget);
             if (bridge.gameSocketUrl(args[0])) bridge.attach(socket);
+            else if (bridge.laneName(args[0])) bridge.attachLane(socket);
             return socket;
           },
         });
         this.socketHookInstalled = true;
       }
-      gameSocketUrl(value) {
+      // The client of 2026-12-01 opens /ws?multi=1 for commands and replies, then /ws?lane=battle (combat frames)
+      // and /ws?lane=messages (chat and system pushes) beside it. Only the main socket is the bridge's socket.
+      socketUrl(value) {
         try {
           const url = new URL(String(value), location.href);
-          return url.pathname === '/ws' && url.hostname === location.hostname && url.port === location.port;
+          return url.pathname === '/ws' && url.hostname === location.hostname && url.port === location.port ? url : null;
         } catch {
-          return false;
+          return null;
         }
+      }
+      gameSocketUrl(value) {
+        const url = this.socketUrl(value);
+        return !!url && !url.searchParams.has('lane');
+      }
+      laneName(value) {
+        return this.socketUrl(value)?.searchParams.get('lane') || '';
       }
       tryAdopt(socket) {
         if (socket === this.socket || this.connected || socket?.readyState !== 1 || !this.gameSocketUrl(socket.url))
@@ -6043,6 +6078,38 @@
         if (this.character()?.role?.id) this.enterSession();
         this.log('已接管游戏连接（脚本启动晚于游戏）');
         return true;
+      }
+      // A lane opened before this script is hooked on its first send (the battle lane acknowledges every frame). Its
+      // deltas cannot be rebuilt without a full frame, so the battle lane is closed: the game then opens a new one,
+      // which starts with a full frame, as it does itself after a lost delta.
+      tryAdoptLane(socket) {
+        if (this.laneSockets?.has(socket) || socket?.readyState !== 1) return;
+        const lane = this.laneName(socket.url);
+        if (!lane) return;
+        this.attachLane(socket);
+        if (lane === 'battle') setTimeout(() => socket.close(), 0);
+      }
+      attachLane(socket) {
+        (this.laneSockets ||= new WeakSet()).add(socket);
+        const battle = this.laneName(socket.url) === 'battle';
+        let frame = null;
+        socket.addEventListener('message', (ev) => {
+          if (typeof ev.data !== 'string') return;
+          let packet;
+          try {
+            packet = JSON.parse(ev.data);
+          } catch {
+            return;
+          }
+          if (typeof packet?.type !== 'string') return;
+          if (battle && (packet.type === 'COMBAT_STATE' || packet.type === 'BATTLE_DELTA')) {
+            frame = packet.type === 'COMBAT_STATE' ? packet.data : P.applyBattleDelta(frame, packet.data);
+            if (!frame) return;
+            // Frames share unchanged parts; the handlers get their own copy, as they did of each parsed packet.
+            packet = { ...packet, type: 'COMBAT_STATE', data: copy(frame) };
+          }
+          if (this.connected) this.receivePacket(packet, this.socket);
+        });
       }
       enterSession() {
         this.sessionReady = true;
@@ -6198,238 +6265,241 @@
           } catch {
             return;
           }
-          if (typeof packet.type !== 'string') return;
-          this.lastMessage = Date.now();
-          const type = packet.type;
-          // Everything below reads this role's own units, also in a 秦皇地宫 party (the page parses its own copy).
-          if (type === 'COMBAT_STATE' && P.array(packet.data?.partyMembers).length)
-            packet = { ...packet, data: P.ownCombat(packet.data, this.character()?.role?.id) };
-          if (type === 'QINHUANG_RESPONSE' && packet.success && packet.data?.action === 'BROWSE')
-            this.cache.qinhuang = { parties: copy(P.array(packet.data.parties)), at: Date.now() };
-          if (type === 'COMBAT_STATE') this.syncTargetRole(P.num(this.character()?.role?.id));
-          if (type === 'COMBAT_STATE' && (this.cache.rings?.rings?.run ||
-              P.RINGS_MAP_IDS.includes(P.num(this.character()?.role?.mapId)))) {
-            if (this.ringsCombat && packet.data?.stage !== 'running') this.invalidateRings();
-            this.ringsCombat = packet.data?.stage === 'running';
-            if (packet.data) this.recordRingsCombat(packet.data, this.character());
-          }
-          const assaultMap = type === 'COMBAT_STATE' && P.mapProfile(this.character()?.role?.mapId);
-          if (type === 'COMBAT_STATE' && packet.data?.stage === 'running' &&
-              Array.isArray(packet.data.monsterSlots) && (assaultMap || !this.holdTargets && P.farmMap(P.array(this.character()?.maps).find(
-                (map) => P.num(map.id) === P.num(this.character()?.role?.mapId))))) {
-            const alive = packet.data.monsterSlots.filter((m) => m && !m.isDead && m.currentHp > 0).length;
-            const targets = assaultMap ? ((this.cache.profileTargets ||= {})[assaultMap] ||= {}) : this.cache.targets;
-            targets.alive = targets.alive === undefined ? alive : targets.alive + 0.02 * (alive - targets.alive);
-            // Packets arrive about three times a second; store the mean only after a visible change.
-            if (targets.aliveSaved === undefined || Math.abs(targets.alive - targets.aliveSaved) >= 0.25) {
-              targets.aliveSaved = targets.alive;
-              if (assaultMap) writeStorage(taggedKey('alive:' + assaultMap, this.targetRole), targets.alive);
-              else writeStorage(taggedKey('targets', this.targetRole), { mapId: targets.mapId, list: Array.from(targets.list), alive: targets.alive });
-            }
-          }
-          if (type === 'COMBAT_STATE' && !this.holdTargets && Array.isArray(packet.data?.monsterSlots) &&
-              mergeTargets(this.cache.targets, P.num(this.character()?.role?.mapId),
-                packet.data.monsterSlots, P.farmMap(P.array(this.character()?.maps).find(
-                  (map) => P.num(map.id) === P.num(this.character()?.role?.mapId)))))
-            writeStorage(taggedKey('targets', this.targetRole), { mapId: this.cache.targets.mapId,
-              list: Array.from(this.cache.targets.list), alive: this.cache.targets.alive });
-          if (
-            type === 'LOGIN_FAILED' ||
-            (type === 'LOGIN_RESPONSE' && packet.success === false) ||
-            (type === 'RECONNECT_RESPONSE' && packet.success === false)
-          ) {
-            this.authFailed = true;
-            this.sessionReady = false;
-          }
-          if (type === 'ENTER_GAME_RESPONSE' && packet.success && packet.data?.role?.id) this.enterSession();
-          if (type === 'GET_PLAYER_INFO_RESPONSE' && packet.success && packet.data?.role?.id) {
-            const data = packet.data, role = data.role,
-              entries = this.cache.viewedPlayers || (this.cache.viewedPlayers = new Map()), id = P.num(role.id);
-            entries.delete(id);
-            entries.set(id, { role: { id, level: role.level, sect: role.sect, nickname: role.nickname },
-              skills: copy(data.skills), equipments: copy(data.equipments), gemInfo: copy(data.gemInfo),
-              equipSets: copy(data.equipSets), at: Date.now() });
-            while (entries.size > 5) entries.delete(entries.keys().next().value);
-          }
-          if (type === 'MARKET_RESPONSE' && packet.success && packet.data?.action === 'list' && Array.isArray(packet.data.items))
-            this.cacheMarketItems(packet.data.items);
-          if (type === 'MARKET_RESPONSE' && this.marketCreates?.delete(packet.data?.requestId) && packet.success)
-            this.onMarketCreate?.();
-          if (type === 'GET_MONSTER_TMPL_RESPONSE' && packet.success && Array.isArray(packet.data)) {
-            for (const entry of packet.data.filter((e) => e.template))
-              this.cache.monsterTemplates.set(entry.category + ':' + entry.id, {
-                category: entry.category, level: P.num(entry.template.level),
-                base: Object.fromEntries(Object.keys(P.WEIGHTS).map((k) => [k, P.num(entry.template[k])])) });
-            this.cache.monsterTemplatesAt = Date.now();
-            writeStorage(PREFIX + ':monsters', { at: this.cache.monsterTemplatesAt, list: [...this.cache.monsterTemplates] });
-          }
-          if (type === 'GET_POTION_LIST_RESPONSE' && packet.success && Array.isArray(packet.data)) {
-            this.cache.potions = copy(packet.data);
-            writeStorage(PREFIX + ':potions', { at: Date.now(), list: this.cache.potions });
-          }
-          if (
-            type === 'ZL_STATUS_RESPONSE' &&
-            packet.data &&
-            typeof packet.data.claimedToday !== 'undefined' &&
-            typeof packet.data.tokenCount !== 'undefined'
-          ) {
-            this.cache.activityStatus.zl = copy(packet.data);
-            (this.cache.activityStamp || (this.cache.activityStamp = {})).zl = Date.now();
-          }
-          if (
-            type === 'CAMP_STATUS_RESPONSE' &&
-            packet.data &&
-            typeof packet.data.remainingToday !== 'undefined'
-          ) {
-            this.cache.activityStatus.camp = copy(packet.data);
-            (this.cache.activityStamp || (this.cache.activityStamp = {})).camp = Date.now();
-          }
-          if (type === 'WUSHUANG_STATUS_RESPONSE' && packet.data &&
-              typeof packet.data.claimedToday !== 'undefined') {
-            this.cache.activityStatus.wushuang = copy(packet.data);
-            (this.cache.activityStamp || (this.cache.activityStamp = {})).wushuang = Date.now();
-          }
-          const data = packet.data;
-          if (type === 'XIAOXIAO_RESPONSE' && packet.success && data?.board?.page === 0) {
-            this.syncInvasionRole(this.character()?.role?.id);
-            this.cache.invasion = { board: copy(data.board), at: Date.now() };
-            this.cache.invasionMapId = P.num(this.character()?.role?.mapId);
-          }
-          if (type === 'XIAOXIAO_STATE') {
-            this.syncInvasionRole(this.character()?.role?.id);
-            this.cache.invasionStartAt = Date.now();
-          }
-          if (type === 'RINGS_RESPONSE') {
-            // The server does not echo the request id (seen live on 2026-11-18) and the game client sends its
-            // own status commands on a map change, so answers are matched to commands in the order sent.
-            const cutoff = Date.now() - 20000;
-            for (const [key, at] of this.ringsRequestAt)
-              if (at < cutoff) {
-                this.ringsRequestAt.delete(key);
-                this.ringsRequests.delete(key);
-              }
-            const id = data?.requestId ?? packet.requestId ?? this.ringsRequests.keys().next().value ?? null;
-            this.ringsRequestAt.delete(id);
-            packet.ringsRequestId = id;
-            if (this.ringsRequests.has(id) && this.ringsRequests.get(id) !== 'status') this.invalidateRings();
-            this.ringsRequests.delete(id);
-            if (packet.success && data?.rings) {
-              this.cache.rings = { rings: copy(data.rings), at: Date.now() };
-              if (!data.rings.run) this.ringsCombat = false;
-              if (!data.rings.run) this.ringsCombatState = null;
-            }
-          }
-          const lottery = type === 'ONLINE_LOTTERY_STATE' ? data :
-            type === 'ONLINE_LOTTERY_RESPONSE' ? data?.state : null;
-          if (lottery && typeof lottery.balance !== 'undefined')
-            this.cache.lottery = { ...copy(lottery), at: Date.now() };
-          if (type === 'WELFARE_LOTTERY_RESPONSE') {
-            const request = this.welfareRequests.get(data?.requestId);
-            this.welfareRequests.delete(data?.requestId);
-            if (packet.success) {
-              const at = Date.now();
-              if (Number.isFinite(data?.state?.drawAt)) this.cache.welfare = { ...copy(data.state), at };
-              if (Array.isArray(data?.history) && (data.action === 'open' && (!request || request.page === 0) || data.action === 'bet' ||
-                  data.action === 'history' && request?.action === 'history' && request.page === 0))
-                this.cache.welfareHistory = { list: copy(data.history), at };
-            }
-          }
-          if (type === 'ARENA_RESPONSE' && data) {
-            const arena = this.cache.arena || (this.cache.arena = {});
-            if (data.board) Object.assign(arena, { board: copy(data.board), at: Date.now() });
-            if (data.action === 'open' && data.token)
-              Object.assign(arena, { token: data.token, tokenAt: Date.now() });
-          }
-          const match = type === 'ARENA_STATE' ? data :
-            type === 'ARENA_RESPONSE' && data?.action === 'challenge' ? data.battle : null;
-          if (match) this.cache.arenaMatch = { ...copy(match), at: Date.now() };
-          if (type === 'TRIAL_RESPONSE' && data?.trial) {
-            const trial = data.trial, at = Date.now(), role = this.character()?.role?.id;
-            const ended = this.cache.trial?.trial?.run && trial.run === null;
-            this.cache.trial = { trial: copy(trial), at };
-            if (role && trial.floor?.number > 0 && P.array(trial.floor.enemies).length) {
-              const { number, kind, enemies } = trial.floor;
-              const record = { number, kind, at, enemies: enemies.map((e) => ({ level: P.num(e.level),
-                base: Object.fromEntries(Object.keys(P.WEIGHTS).map((key) => [key, P.num(e.base?.[key])])) })) };
-              const floors = this.towerFloors(role).filter((f) => f.number !== number);
-              this.cache.towerFloors = P.keptFloors([record, ...floors], at);
-              writeStorage(PREFIX + ':towerFloors:' + role, this.cache.towerFloors);
-            }
-            if (ended) this.onTowerEnd?.();
-          }
-          this.packetTypes.push({ type, time: this.lastMessage });
-          this.packetTypes = this.packetTypes.slice(-40);
-          const pending = this.pendingWaiters(), waiter = pending.find((w) => matchesResponse(w, packet));
-          if (type === 'PET_RESPONSE') this.recordPetResponse(packet, waiter);
-          const answered = !!waiter;
-          if (answered) waiter.answered = true;
-          for (const late of this.lateWaiters || []) {
-            if (Date.now() >= late.lateUntil) {
-              this.lateWaiters.delete(late);
-              clearTimeout(late.lateTimer);
-            } else if (!answered && late.socket === socket && matchesResponse(late, packet)) {
-              this.lateWaiters.delete(late);
-              clearTimeout(late.lateTimer);
-              late.answered = true;
-              this.onLateResponse?.(late, packet, Math.max(0, Date.now() - late.started));
-              break;
-            }
-          }
-          if (type === 'ERROR')
-            for (const current of pending) {
-              const unattributed = pending.length > 1 && current !== this.waiter,
-                message = safeMessage(packet.message || '操作错误');
-              this.rejectWaiter(current, Object.assign(this.requestError(current,
-                unattributed ? 'SERVER_ERROR_UNATTRIBUTED' : 'SERVER_ERROR',
-                unattributed ? '服务器返回错误“' + message + '”，无法确定对应哪个查询' :
-                  current.label + '：等待响应时服务器提示“' + message + '”', type), { serverMessage: message }));
-            }
-          this.recordStats?.(packet);
-          this.filler?.response(packet);
-          const manual = this.manualResponse;
-          if (manual && manual.type === type) {
-            this.manualResponse = null;
-            manual.resolve(packet);
-          }
-          setTimeout(() => {
-            try {
-              this.syncState(packet);
-              this.onMessage(type, packet);
-            } catch (error) {
-              if (waiter && this.hasWaiter(waiter) && matchesResponse(waiter, packet))
-                this.rejectWaiter(
-                  waiter,
-                  this.requestError(
-                    waiter,
-                    'STATE_SYNC_FAILED',
-                    waiter.label +
-                      '：已收到响应，但角色状态更新失败（' +
-                      safeMessage(error.message) +
-                      '）',
-                    type,
-                  ),
-                );
-              else this.log('页面状态更新异常：' + safeMessage(error.message), 'warning');
-              return;
-            }
-            if (waiter && this.hasWaiter(waiter) && matchesResponse(waiter, packet)) {
-              if (waiter.interference)
-                this.rejectWaiter(
-                  waiter,
-                  this.requestError(
-                    waiter,
-                    'INTERFERENCE',
-                    '该动作同时被页面操作触发，暂停以核对结果',
-                    type,
-                  ),
-                );
-              else {
-                this.removeWaiter(waiter);
-                waiter.resolve(packet);
-              }
-            }
-          }, 0);
+          if (typeof packet.type === 'string') this.receivePacket(packet, socket);
         });
+      }
+      // Every packet of the main socket, and the lanes' packets with battle deltas rebuilt into COMBAT_STATE frames.
+      receivePacket(packet, socket) {
+        this.lastMessage = Date.now();
+        const type = packet.type;
+        // Everything below reads this role's own units, also in a 秦皇地宫 party (the page parses its own copy).
+        if (type === 'COMBAT_STATE' && P.array(packet.data?.partyMembers).length)
+          packet = { ...packet, data: P.ownCombat(packet.data, this.character()?.role?.id) };
+        if (type === 'QINHUANG_RESPONSE' && packet.success && packet.data?.action === 'BROWSE')
+          this.cache.qinhuang = { parties: copy(P.array(packet.data.parties)), at: Date.now() };
+        if (type === 'COMBAT_STATE') this.syncTargetRole(P.num(this.character()?.role?.id));
+        if (type === 'COMBAT_STATE' && (this.cache.rings?.rings?.run ||
+            P.RINGS_MAP_IDS.includes(P.num(this.character()?.role?.mapId)))) {
+          if (this.ringsCombat && packet.data?.stage !== 'running') this.invalidateRings();
+          this.ringsCombat = packet.data?.stage === 'running';
+          if (packet.data) this.recordRingsCombat(packet.data, this.character());
+        }
+        const assaultMap = type === 'COMBAT_STATE' && P.mapProfile(this.character()?.role?.mapId);
+        if (type === 'COMBAT_STATE' && packet.data?.stage === 'running' &&
+            Array.isArray(packet.data.monsterSlots) && (assaultMap || !this.holdTargets && P.farmMap(P.array(this.character()?.maps).find(
+              (map) => P.num(map.id) === P.num(this.character()?.role?.mapId))))) {
+          const alive = packet.data.monsterSlots.filter((m) => m && !m.isDead && m.currentHp > 0).length;
+          const targets = assaultMap ? ((this.cache.profileTargets ||= {})[assaultMap] ||= {}) : this.cache.targets;
+          targets.alive = targets.alive === undefined ? alive : targets.alive + 0.02 * (alive - targets.alive);
+          // Packets arrive about three times a second; store the mean only after a visible change.
+          if (targets.aliveSaved === undefined || Math.abs(targets.alive - targets.aliveSaved) >= 0.25) {
+            targets.aliveSaved = targets.alive;
+            if (assaultMap) writeStorage(taggedKey('alive:' + assaultMap, this.targetRole), targets.alive);
+            else writeStorage(taggedKey('targets', this.targetRole), { mapId: targets.mapId, list: Array.from(targets.list), alive: targets.alive });
+          }
+        }
+        if (type === 'COMBAT_STATE' && !this.holdTargets && Array.isArray(packet.data?.monsterSlots) &&
+            mergeTargets(this.cache.targets, P.num(this.character()?.role?.mapId),
+              packet.data.monsterSlots, P.farmMap(P.array(this.character()?.maps).find(
+                (map) => P.num(map.id) === P.num(this.character()?.role?.mapId)))))
+          writeStorage(taggedKey('targets', this.targetRole), { mapId: this.cache.targets.mapId,
+            list: Array.from(this.cache.targets.list), alive: this.cache.targets.alive });
+        if (
+          type === 'LOGIN_FAILED' ||
+          (type === 'LOGIN_RESPONSE' && packet.success === false) ||
+          (type === 'RECONNECT_RESPONSE' && packet.success === false)
+        ) {
+          this.authFailed = true;
+          this.sessionReady = false;
+        }
+        if (type === 'ENTER_GAME_RESPONSE' && packet.success && packet.data?.role?.id) this.enterSession();
+        if (type === 'GET_PLAYER_INFO_RESPONSE' && packet.success && packet.data?.role?.id) {
+          const data = packet.data, role = data.role,
+            entries = this.cache.viewedPlayers || (this.cache.viewedPlayers = new Map()), id = P.num(role.id);
+          entries.delete(id);
+          entries.set(id, { role: { id, level: role.level, sect: role.sect, nickname: role.nickname },
+            skills: copy(data.skills), equipments: copy(data.equipments), gemInfo: copy(data.gemInfo),
+            equipSets: copy(data.equipSets), at: Date.now() });
+          while (entries.size > 5) entries.delete(entries.keys().next().value);
+        }
+        if (type === 'MARKET_RESPONSE' && packet.success && packet.data?.action === 'list' && Array.isArray(packet.data.items))
+          this.cacheMarketItems(packet.data.items);
+        if (type === 'MARKET_RESPONSE' && this.marketCreates?.delete(packet.data?.requestId) && packet.success)
+          this.onMarketCreate?.();
+        if (type === 'GET_MONSTER_TMPL_RESPONSE' && packet.success && Array.isArray(packet.data)) {
+          for (const entry of packet.data.filter((e) => e.template))
+            this.cache.monsterTemplates.set(entry.category + ':' + entry.id, {
+              category: entry.category, level: P.num(entry.template.level),
+              base: Object.fromEntries(Object.keys(P.WEIGHTS).map((k) => [k, P.num(entry.template[k])])) });
+          this.cache.monsterTemplatesAt = Date.now();
+          writeStorage(PREFIX + ':monsters', { at: this.cache.monsterTemplatesAt, list: [...this.cache.monsterTemplates] });
+        }
+        if (type === 'GET_POTION_LIST_RESPONSE' && packet.success && Array.isArray(packet.data)) {
+          this.cache.potions = copy(packet.data);
+          writeStorage(PREFIX + ':potions', { at: Date.now(), list: this.cache.potions });
+        }
+        if (
+          type === 'ZL_STATUS_RESPONSE' &&
+          packet.data &&
+          typeof packet.data.claimedToday !== 'undefined' &&
+          typeof packet.data.tokenCount !== 'undefined'
+        ) {
+          this.cache.activityStatus.zl = copy(packet.data);
+          (this.cache.activityStamp || (this.cache.activityStamp = {})).zl = Date.now();
+        }
+        if (
+          type === 'CAMP_STATUS_RESPONSE' &&
+          packet.data &&
+          typeof packet.data.remainingToday !== 'undefined'
+        ) {
+          this.cache.activityStatus.camp = copy(packet.data);
+          (this.cache.activityStamp || (this.cache.activityStamp = {})).camp = Date.now();
+        }
+        if (type === 'WUSHUANG_STATUS_RESPONSE' && packet.data &&
+            typeof packet.data.claimedToday !== 'undefined') {
+          this.cache.activityStatus.wushuang = copy(packet.data);
+          (this.cache.activityStamp || (this.cache.activityStamp = {})).wushuang = Date.now();
+        }
+        const data = packet.data;
+        if (type === 'XIAOXIAO_RESPONSE' && packet.success && data?.board?.page === 0) {
+          this.syncInvasionRole(this.character()?.role?.id);
+          this.cache.invasion = { board: copy(data.board), at: Date.now() };
+          this.cache.invasionMapId = P.num(this.character()?.role?.mapId);
+        }
+        if (type === 'XIAOXIAO_STATE') {
+          this.syncInvasionRole(this.character()?.role?.id);
+          this.cache.invasionStartAt = Date.now();
+        }
+        if (type === 'RINGS_RESPONSE') {
+          // The server does not echo the request id (seen live on 2026-11-18) and the game client sends its
+          // own status commands on a map change, so answers are matched to commands in the order sent.
+          const cutoff = Date.now() - 20000;
+          for (const [key, at] of this.ringsRequestAt)
+            if (at < cutoff) {
+              this.ringsRequestAt.delete(key);
+              this.ringsRequests.delete(key);
+            }
+          const id = data?.requestId ?? packet.requestId ?? this.ringsRequests.keys().next().value ?? null;
+          this.ringsRequestAt.delete(id);
+          packet.ringsRequestId = id;
+          if (this.ringsRequests.has(id) && this.ringsRequests.get(id) !== 'status') this.invalidateRings();
+          this.ringsRequests.delete(id);
+          if (packet.success && data?.rings) {
+            this.cache.rings = { rings: copy(data.rings), at: Date.now() };
+            if (!data.rings.run) this.ringsCombat = false;
+            if (!data.rings.run) this.ringsCombatState = null;
+          }
+        }
+        const lottery = type === 'ONLINE_LOTTERY_STATE' ? data :
+          type === 'ONLINE_LOTTERY_RESPONSE' ? data?.state : null;
+        if (lottery && typeof lottery.balance !== 'undefined')
+          this.cache.lottery = { ...copy(lottery), at: Date.now() };
+        if (type === 'WELFARE_LOTTERY_RESPONSE') {
+          const request = this.welfareRequests.get(data?.requestId);
+          this.welfareRequests.delete(data?.requestId);
+          if (packet.success) {
+            const at = Date.now();
+            if (Number.isFinite(data?.state?.drawAt)) this.cache.welfare = { ...copy(data.state), at };
+            if (Array.isArray(data?.history) && (data.action === 'open' && (!request || request.page === 0) || data.action === 'bet' ||
+                data.action === 'history' && request?.action === 'history' && request.page === 0))
+              this.cache.welfareHistory = { list: copy(data.history), at };
+          }
+        }
+        if (type === 'ARENA_RESPONSE' && data) {
+          const arena = this.cache.arena || (this.cache.arena = {});
+          if (data.board) Object.assign(arena, { board: copy(data.board), at: Date.now() });
+          if (data.action === 'open' && data.token)
+            Object.assign(arena, { token: data.token, tokenAt: Date.now() });
+        }
+        const match = type === 'ARENA_STATE' ? data :
+          type === 'ARENA_RESPONSE' && data?.action === 'challenge' ? data.battle : null;
+        if (match) this.cache.arenaMatch = { ...copy(match), at: Date.now() };
+        if (type === 'TRIAL_RESPONSE' && data?.trial) {
+          const trial = data.trial, at = Date.now(), role = this.character()?.role?.id;
+          const ended = this.cache.trial?.trial?.run && trial.run === null;
+          this.cache.trial = { trial: copy(trial), at };
+          if (role && trial.floor?.number > 0 && P.array(trial.floor.enemies).length) {
+            const { number, kind, enemies } = trial.floor;
+            const record = { number, kind, at, enemies: enemies.map((e) => ({ level: P.num(e.level),
+              base: Object.fromEntries(Object.keys(P.WEIGHTS).map((key) => [key, P.num(e.base?.[key])])) })) };
+            const floors = this.towerFloors(role).filter((f) => f.number !== number);
+            this.cache.towerFloors = P.keptFloors([record, ...floors], at);
+            writeStorage(PREFIX + ':towerFloors:' + role, this.cache.towerFloors);
+          }
+          if (ended) this.onTowerEnd?.();
+        }
+        this.packetTypes.push({ type, time: this.lastMessage });
+        this.packetTypes = this.packetTypes.slice(-40);
+        const pending = this.pendingWaiters(), waiter = pending.find((w) => matchesResponse(w, packet));
+        if (type === 'PET_RESPONSE') this.recordPetResponse(packet, waiter);
+        const answered = !!waiter;
+        if (answered) waiter.answered = true;
+        for (const late of this.lateWaiters || []) {
+          if (Date.now() >= late.lateUntil) {
+            this.lateWaiters.delete(late);
+            clearTimeout(late.lateTimer);
+          } else if (!answered && late.socket === socket && matchesResponse(late, packet)) {
+            this.lateWaiters.delete(late);
+            clearTimeout(late.lateTimer);
+            late.answered = true;
+            this.onLateResponse?.(late, packet, Math.max(0, Date.now() - late.started));
+            break;
+          }
+        }
+        if (type === 'ERROR')
+          for (const current of pending) {
+            const unattributed = pending.length > 1 && current !== this.waiter,
+              message = safeMessage(packet.message || '操作错误');
+            this.rejectWaiter(current, Object.assign(this.requestError(current,
+              unattributed ? 'SERVER_ERROR_UNATTRIBUTED' : 'SERVER_ERROR',
+              unattributed ? '服务器返回错误“' + message + '”，无法确定对应哪个查询' :
+                current.label + '：等待响应时服务器提示“' + message + '”', type), { serverMessage: message }));
+          }
+        this.recordStats?.(packet);
+        this.filler?.response(packet);
+        const manual = this.manualResponse;
+        if (manual && manual.type === type) {
+          this.manualResponse = null;
+          manual.resolve(packet);
+        }
+        setTimeout(() => {
+          try {
+            this.syncState(packet);
+            this.onMessage(type, packet);
+          } catch (error) {
+            if (waiter && this.hasWaiter(waiter) && matchesResponse(waiter, packet))
+              this.rejectWaiter(
+                waiter,
+                this.requestError(
+                  waiter,
+                  'STATE_SYNC_FAILED',
+                  waiter.label +
+                    '：已收到响应，但角色状态更新失败（' +
+                    safeMessage(error.message) +
+                    '）',
+                  type,
+                ),
+              );
+            else this.log('页面状态更新异常：' + safeMessage(error.message), 'warning');
+            return;
+          }
+          if (waiter && this.hasWaiter(waiter) && matchesResponse(waiter, packet)) {
+            if (waiter.interference)
+              this.rejectWaiter(
+                waiter,
+                this.requestError(
+                  waiter,
+                  'INTERFERENCE',
+                  '该动作同时被页面操作触发，暂停以核对结果',
+                  type,
+                ),
+              );
+            else {
+              this.removeWaiter(waiter);
+              waiter.resolve(packet);
+            }
+          }
+        }, 0);
       }
       cacheMarketItems(items) {
         const market = this.cache.market;
