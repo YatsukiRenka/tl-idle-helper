@@ -9031,9 +9031,15 @@
       }
       pauseForTimeout(reason) {
         if (!this.enabled) return;
-        const reload = this.prefs.reconnect.autoReload;
-        if (reload && this.reloadWithinLimit(Date.now(), reason + '；刷新页面后继续托管')) return;
-        this.pause(reason + (reload ? '；本小时自动刷新次数已用完' : '') + '；请检查网络或游戏服务器后重新开始');
+        const { autoReload, enabled: recover } = this.prefs.reconnect;
+        if (autoReload && this.reloadWithinLimit(Date.now(), reason + '；刷新页面后继续托管')) return;
+        // With the hour's reloads spent the autopilot goes on: an uncertain result is re-read every 30 s, and the
+        // next timeout after a reload frees up reloads.
+        if (autoReload && recover) {
+          this.log(reason + '；本小时自动刷新次数已用完，继续托管，等服务器恢复', 'warning');
+          return;
+        }
+        this.pause(reason + (autoReload ? '；本小时自动刷新次数已用完' : '') + '；请检查网络或游戏服务器后重新开始');
         this.timeoutPause = this.lastPause;
       }
       responseTimeout(now = Date.now()) {
@@ -12725,7 +12731,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             f('页面刷新后恢复托管', 'resumeAfterReload') +
             f('托管时持有 Web Lock', 'keepAwake', { help: '防标签页睡眠' }) +
             f('连接恢复后继续托管', 'reconnect.enabled') +
-            f('断线或服务器无回应时刷新页面', 'reconnect.autoReload', { help: '连接中断超过下面的秒数，或服务器 10 分钟内 3 次没有回应时，刷新页面并继续托管。本小时次数用完后，断线时等待恢复，没有回应时暂停托管' }) +
+            f('断线或服务器无回应时刷新页面', 'reconnect.autoReload', { help: '连接中断超过下面的秒数，或服务器 10 分钟内 3 次没有回应时，刷新页面并继续托管。本小时次数用完后不暂停，继续等待恢复，有空余次数时再刷新' }) +
             f('断线多久后刷新', 'reconnect.reloadAfterSeconds', { unit: '秒', dependsOn: 'reconnect.autoReload' }) +
             f('每小时最多自动刷新', 'reconnect.maxReloadsPerHour', { unit: '次', dependsOn: 'reconnect.autoReload' }) +
             f('策略检查间隔', 'tickMs', { min: 700, unit: '毫秒' }) +
