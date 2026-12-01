@@ -9031,7 +9031,9 @@
       }
       pauseForTimeout(reason) {
         if (!this.enabled) return;
-        this.pause(reason);
+        const reload = this.prefs.reconnect.autoReload;
+        if (reload && this.reloadWithinLimit(Date.now(), reason + '；刷新页面后继续托管')) return;
+        this.pause(reason + (reload ? '；本小时自动刷新次数已用完' : '') + '；请检查网络或游戏服务器后重新开始');
         this.timeoutPause = this.lastPause;
       }
       responseTimeout(now = Date.now()) {
@@ -9810,7 +9812,7 @@
             this.responseTimeouts = [...(this.responseTimeouts || []).filter((entry) => now - entry.at < 600000),
               ...(!e.waiter?.answered ? [{ at: now, waiter: e.waiter || e }] : [])];
           const timeoutPause = timedOut && this.responseTimeouts.length >= 3
-            ? '服务器 10 分钟内 3 次没有回应（最近一次：' + a.label + '）；请检查网络或游戏服务器后重新开始'
+            ? '服务器 10 分钟内 3 次没有回应（最近一次：' + a.label + '）'
             : null;
           if (timedOut && a.readOnly && a.key !== 'reconcile-role') {
             this.log(a.label + '：服务器没有及时回应，稍后重试', 'warning');
@@ -9965,6 +9967,7 @@
         return false;
       }
       async tick() {
+        if (this.reloading) return;
         if (this.adaptiveUntil) this.responseTimeout();
         const character = this.bridge?.character?.(), statsRole = character?.role;
         const id = P.num(statsRole?.id);
@@ -10364,15 +10367,22 @@
           now - this.bridge.lastClose < this.prefs.reconnect.reloadAfterSeconds * 1000
         )
           return;
-        this.reloads = arraySafe(this.reloads).filter((t) => now - t < 3600000);
-        if (this.reloads.length >= this.prefs.reconnect.maxReloadsPerHour) {
+        if (!this.reloadWithinLimit(now, '连接中断超过 ' + this.prefs.reconnect.reloadAfterSeconds + ' 秒，刷新页面后继续托管'))
           this.reason = '刷新次数已达上限，等待游戏恢复';
-          return;
-        }
+      }
+      // Reloads and keeps the autopilot running, within the hourly allowance; false once it is spent.
+      reloadWithinLimit(now, message) {
+        // Unloading fires visibilitychange, whose tick must not reload, or count, a second time.
+        if (this.reloading) return true;
+        this.reloads = arraySafe(this.reloads).filter((t) => now - t < 3600000);
+        if (this.reloads.length >= this.prefs.reconnect.maxReloadsPerHour) return false;
         this.reloads.push(now);
         writeStorage(taggedKey('reloads', roleTag(this)), this.reloads);
         saveRunning(this, true);
+        this.log(message, 'warning');
+        this.reloading = true;
         location.reload();
+        return true;
       }
     }
     class WarehouseShortcuts {
@@ -12715,7 +12725,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             f('页面刷新后恢复托管', 'resumeAfterReload') +
             f('托管时持有 Web Lock', 'keepAwake', { help: '防标签页睡眠' }) +
             f('连接恢复后继续托管', 'reconnect.enabled') +
-            f('长时间断线时刷新页面', 'reconnect.autoReload') +
+            f('断线或服务器无回应时刷新页面', 'reconnect.autoReload', { help: '连接中断超过下面的秒数，或服务器 10 分钟内 3 次没有回应时，刷新页面并继续托管。本小时次数用完后，断线时等待恢复，没有回应时暂停托管' }) +
             f('断线多久后刷新', 'reconnect.reloadAfterSeconds', { unit: '秒', dependsOn: 'reconnect.autoReload' }) +
             f('每小时最多自动刷新', 'reconnect.maxReloadsPerHour', { unit: '次', dependsOn: 'reconnect.autoReload' }) +
             f('策略检查间隔', 'tickMs', { min: 700, unit: '毫秒' }) +
