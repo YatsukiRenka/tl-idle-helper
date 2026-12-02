@@ -8202,6 +8202,7 @@
         controller.bridge.holdTargets = false;
       }
       if (!next.disguise.enabled && controller.panel?.cover) controller.panel.toggleDisguise();
+      controller.panel?.paintDisguiseButton?.();
       if (previous.storage.indexedDB !== next.storage.indexedDB) controller.logReady = controller.syncLogStorage(controller.logs, preserveData);
       if (!preserveData && previous.logs.keepDays !== next.logs.keepDays) controller.pruneLogs();
       controller.filler?.schedule();
@@ -11537,6 +11538,16 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
           this.hud?.classList.toggle('compact', true);
           try { sessionStorage.setItem(disguiseSession, '1'); } catch {}
         }
+        this.paintDisguiseButton();
+      }
+      /** 同步悬浮窗伪装开关：已保存「开启伪装」或正处于伪装时才显示，提示文字随伪装状态切换。 */
+      paintDisguiseButton() {
+        const button = this.hud?.querySelector('[data-action="toggleDisguise"]');
+        if (!button) return;
+        button.hidden = !(this.cover || this.controller.prefs.disguise.enabled);
+        button.title = this.cover ? '退出伪装' : '开启伪装';
+        button.setAttribute('aria-label', button.title);
+        button.setAttribute('aria-pressed', String(!!this.cover));
       }
       mount() {
         if (!document.documentElement) {
@@ -11568,11 +11579,12 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         this.root = this.host.attachShadow({ mode: 'open' });
         const light = this.uiState().theme === 'light';
         const icon = (action, glyph, label) => `<button type="button" class="icon-button" data-action="${action}" aria-label="${label}" title="${label}">${glyph}</button>`;
-        this.root.innerHTML = `<style>${CSS}</style><div class="hud"><span class="dot"></span><span class="hud-reason" role="button" tabindex="0"></span><button type="button" class="chip hud-update" data-action="showUpdates" hidden></button><span class="sep income-sep" hidden></span><span class="hud-income" hidden></span><span class="sep"></span>${icon('toggleRun','▶','开始托管')}${icon('stopBattle','■','停止战斗')}${icon('settingsWindow','⚙','打开设置')}</div>
+        this.root.innerHTML = `<style>${CSS}</style><div class="hud"><span class="dot"></span><span class="hud-reason" role="button" tabindex="0"></span><button type="button" class="chip hud-update" data-action="showUpdates" hidden></button><span class="sep income-sep" hidden></span><span class="hud-income" hidden></span><span class="sep"></span>${icon('toggleRun','▶','开始托管')}${icon('stopBattle','■','停止战斗')}${icon('toggleDisguise','◐','开启伪装')}${icon('settingsWindow','⚙','打开设置')}</div>
           <section class="shell" role="dialog" tabindex="-1" aria-label="TL挂机助手设置" hidden><header class="head"><div class="head-title"><strong>TL挂机助手</strong><button type="button" class="version" data-action="showUpdates" disabled>v1.6.8</button></div><button type="button" class="icon-button" data-action="theme" aria-label="切换浅色 / 深色主题" title="${light ? '切换深色主题' : '切换浅色主题'}">${light ? '☀' : '☾'}</button>${icon('close','✕','关闭设置')}</header>
           <div class="main"><aside class="side"><div class="search-box"><input class="search control-input" aria-label="搜索设置" placeholder="搜索设置…">${icon('clearSearch','✕','清除搜索')}</div>${this.navigationHTML()}</aside><div class="content"><header class="page-header"><strong class="page-title"></strong><span class="dirty"></span></header><div class="body"></div><footer class="footer"><button type="button" class="btn subtle" data-action="revert" hidden>撤销</button><button type="button" class="btn" data-action="save">保存策略</button></footer></div></div></section>`;
         this.hud = this.root.querySelector('.hud');
         if (this.cover) this.hud.classList.toggle('compact', true);
+        this.paintDisguiseButton();
         this.shell = this.root.querySelector('.shell');
         this.root.addEventListener('pointerdown', (event) => {
           if (event.target.closest('.shell') !== this.shell) return;
@@ -11623,6 +11635,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             return;
           }
           if (action === 'tryDisguise') { this.toggleDisguise(this.pending.disguise); return; }
+          if (action === 'toggleDisguise') { this.toggleDisguise(); return; }
           if (action === 'theme') {
             const state = this.uiState(), light = state.theme !== 'light';
             state.theme = light ? 'light' : 'dark';
