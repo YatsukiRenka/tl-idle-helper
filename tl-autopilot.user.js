@@ -2306,11 +2306,14 @@
           (s.gearProfile?.worn !== 'rings' || array(s.gearProfile?.pending).length || hasGearAction?.())) return null;
       return next;
     }
-    const FARM_MAP_EXCLUDED_IDS = [20050, 20051, 20052, 20060, 20061, 20070, ...RINGS_MAP_IDS];
+    // 20055 秦皇地宫二层 (client of 2026-12-02) is entered only with a party, which the script does not lead there.
+    const FARM_MAP_EXCLUDED_IDS = [20050, 20051, 20052, 20055, 20060, 20061, 20070, ...RINGS_MAP_IDS];
     // 秦皇地宫 parties (client of 2026-11-30, probed live on 2026-12-01). QINHUANG_COMMAND BROWSE lists the open parties
     // {id, leaderName, memberCount, capacity: 6}. JOIN {partyId} moves a role from any map into the party and its
     // battle, but only out of battle (「请先退出当前战斗或副本」). CREATE works on the map and starts the party's battle
     // at once. COMBAT_STOP leaves a party and the next member leads. Every member gets the whole exp of each kill.
+    // Since the client of 2026-12-02 the list holds the parties of both floors with `mapId` and `started`: a party made
+    // with CREATE {mapId, enterImmediately: false} waits (待命) until its leader sends START.
     const PARTY_MAP_IDS = [20054];
     const PARTY_BROWSE_IDLE_MS = 5000, PARTY_BROWSE_ALONE_MS = 30000;
     const partyCommand = (name, extra, label, options = {}) => action('QINHUANG_COMMAND', { action: name, ...extra },
@@ -2318,21 +2321,23 @@
     const partyText = (x) => '「' + x.leaderName + '」的队伍（' + num(x.memberCount) + '/' + num(x.capacity) + '）';
     // The next party step on the map with 自动组队: out of battle, join the fullest open party, else open one. In battle
     // without a party, or alone in an own party, leave for an open party; two lone leaders meet in the one with the
-    // smaller id. A lone battle also stops to open a party, so that the next role can join. `blocked(key)` tells the
-    // steps refused lately.
+    // smaller id. A lone battle also stops to open a party, so that the next role can join. Only fighting parties of
+    // this floor count: a waiting one may never start. `blocked(key)` tells the steps refused lately.
     function partyPlan(s, p, now, { stage = 'idle', members = 0, blocked = () => false } = {}) {
-      if (!p.battle.party || !PARTY_MAP_IDS.includes(num(s.role?.mapId)) || (stage !== 'idle' && members > 1)) return null;
+      const mapId = num(s.role?.mapId);
+      if (!p.battle.party || !PARTY_MAP_IDS.includes(mapId) || (stage !== 'idle' && members > 1)) return null;
       const list = s.qinhuang;
       if (!list || !(now - num(list.at) < (stage === 'idle' ? PARTY_BROWSE_IDLE_MS : PARTY_BROWSE_ALONE_MS)))
         return partyCommand('BROWSE', {}, '查看队伍', { readOnly: true, inBattle: true, quiet: true });
-      const nick = s.role.nickname, parties = array(list.parties).filter((x) => x?.id != null);
+      const nick = s.role.nickname, parties = array(list.parties).filter((x) => x?.id != null &&
+        (x.mapId == null || num(x.mapId) === mapId) && x.started !== false);
       const own = members === 1 ? parties.find((x) => x.leaderName === nick) : null;
       const join = (x) => partyCommand('JOIN', { partyId: x.id }, '加入' + partyText(x));
       const open = parties.filter((x) => x.leaderName !== nick && num(x.memberCount) > 0 &&
           num(x.memberCount) < num(x.capacity) && !blocked(join(x).key) &&
           (members !== 1 || num(x.memberCount) > 1 || (own && String(x.id) < String(own.id))))
         .sort((a, b) => num(b.memberCount) - num(a.memberCount) || String(a.id).localeCompare(String(b.id)));
-      const create = partyCommand('CREATE', {}, '建立队伍');
+      const create = partyCommand('CREATE', { mapId, enterImmediately: true }, '建立队伍');
       if (stage === 'idle') return open.length ? join(open[0]) : blocked(create.key) ? null : create;
       const leave = (label) => ({ kind: 'partyLeave', family: 'party', key: 'party:leave', label: '秦皇地宫：' + label });
       if (open.length) return leave('停止战斗，去加入' + partyText(open[0]));
@@ -12536,7 +12541,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             g('挂机与恢复',
             f('自动开始战斗', 'battle.enabled') +
             f('挂机地图', 'battle.mapId', { choices: TLPolicy.mapChoices(s?.maps) }) +
-            f('秦皇地宫自动组队', 'battle.party', { dependsOn: { path: 'battle.mapId', value: 20054 }, help: '挂机地图选“秦皇地宫一层”时生效：先查看队伍列表，加入人数最多、还没满的队伍（队伍里每人都拿到每只怪的全部经验）；没有就自己建队，让别的角色来加入。队里只有自己时每 30 秒查看一次，有人数更多的队伍（或另一支也只有一人的队伍）就停战并过去；单人战斗也会停下来组队。全员阵亡后自动离队重新组队。关闭后不建队，单人挂机' }) +
+            f('秦皇地宫自动组队', 'battle.party', { dependsOn: { path: 'battle.mapId', value: 20054 }, help: '挂机地图选“秦皇地宫一层”时生效：先查看队伍列表，加入一层正在战斗、人数最多、还没满的队伍（队伍里每人都拿到每只怪的全部经验；二层和待命的预组队不加入）；没有就自己建队，让别的角色来加入。队里只有自己时每 30 秒查看一次，有人数更多的队伍（或另一支也只有一人的队伍）就停战并过去；单人战斗也会停下来组队。全员阵亡后自动离队重新组队。关闭后不建队，单人挂机' }) +
             f('选图等级差', 'battle.levelOffset', { unit: '级', help: '比角色低多少级选图', dependsOn: { path: 'battle.mapId', value: 0 } }) +
             f('智能选图', 'battle.smart', { dependsOn: { path: 'battle.mapId', value: 0 }, help: '在能进入的最高几张野外挂机地图中各试打一段时间，按实测收益选图，并定时复查。只在“挂机地图”为自动时生效；没有可用候选时按选图等级差选图' }) +
             f('智能选图目标', 'battle.smartGoal', { dependsOn: 'battle.smart', choices: [['exp', '经验最高（按单倍经验比较）'], ['gold', '净金币最高（击杀金币 + 出售 − 药费）']] }) +
