@@ -198,6 +198,7 @@
         maxHoles: 1,
         inlay: true,
         synth: true,
+        synthCharm: false,
         maxLevel: 3,
         minSynthSuccess: 80,
         polish: true,
@@ -4207,7 +4208,7 @@
             const t = bags[0].itemTmpl,
               level = num(t.gemLevel),
               units = bags.reduce((n, b) => n + integer(b.count), 0);
-            const charm = gemCharm(s, 'synth', bags[0]), need = synthUnits(level, !!charm);
+            const charm = p.gems.synthCharm ? gemCharm(s, 'synth', bags[0]) : null, need = synthUnits(level, !!charm);
             if (units < need) continue;
             const rate = synthRate(level, need, !!charm);
             if (rate < p.gems.minSynthSuccess) continue;
@@ -12697,7 +12698,8 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             f('自动打孔', 'gems.drill') +
             f('每件装备目标孔数', 'gems.maxHoles', { max: 3, unit: '孔', dependsOn: 'gems.drill' }) +
             f('自动镶嵌', 'gems.inlay') +
-            f('自动合成', 'gems.synth', { help: '每次5颗\n\n1级宝石有合成符时只用4颗加1张符（100%）' }) +
+            f('自动合成', 'gems.synth', { help: '每次5颗\n\n开启“使用合成符”后，1级宝石有合成符时只用4颗加1张符（100%）' }) +
+            f('使用合成符', 'gems.synthCharm', { dependsOn: 'gems.synth', help: '开启后自动合成会放入背包里匹配的合成符；关闭则只用宝石合成，不消耗合成符' }) +
             f('宝石目标等级', 'gems.maxLevel', { max: 6, unit: '级' }) +
             f('最低合成成功率', 'gems.minSynthSuccess', { max: 100, unit: '%', dependsOn: 'gems.synth' }) +
             f('智慧/魅力宝石雕琢', 'gems.polish') +
