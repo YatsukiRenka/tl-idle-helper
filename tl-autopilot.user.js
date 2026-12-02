@@ -198,7 +198,7 @@
         maxHoles: 1,
         inlay: true,
         synth: true,
-        synthCharm: false,
+        synthCharm: true,
         maxLevel: 3,
         minSynthSuccess: 80,
         polish: true,
@@ -12712,7 +12712,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             f('每件装备目标孔数', 'gems.maxHoles', { max: 3, unit: '孔', dependsOn: 'gems.drill' }) +
             f('自动镶嵌', 'gems.inlay') +
             f('自动合成', 'gems.synth', { help: '每次5颗\n\n开启“使用合成符”后，1级宝石有合成符时只用4颗加1张符（100%）' }) +
-            f('使用合成符', 'gems.synthCharm', { dependsOn: 'gems.synth', help: '开启后自动合成会放入背包里匹配的合成符；关闭则只用宝石合成，不消耗合成符' }) +
+            f('使用合成符', 'gems.synthCharm', { dependsOn: 'gems.synth', help: '开启后自动合成会放入背包里匹配的合成符；关闭则只用宝石合成，不消耗合成符。不放符时2级及以上宝石成功率较低，低于“最低合成成功率”就不合成' }) +
             f('宝石目标等级', 'gems.maxLevel', { max: 6, unit: '级' }) +
             f('最低合成成功率', 'gems.minSynthSuccess', { max: 100, unit: '%', dependsOn: 'gems.synth' }) +
             f('智慧/魅力宝石雕琢', 'gems.polish') +
