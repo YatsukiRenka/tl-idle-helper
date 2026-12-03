@@ -9,15 +9,18 @@ export const SITE_HOSTS = Object.freeze({
 
 const DEFAULT_TIMINGS = Object.freeze({
   primaryRetry: 3000,
+  primaryExtendedRetry: 60_000,
   updateRetry: 10_000,
   primaryLimit: 100,
   primaryOpenTimeout: 15_000,
+  stageResponseTimeout: 15_000,
   laneTicketTimeout: 15_000,
   laneReadyTimeout: 15_000,
   laneRetryBase: 500,
   laneRetryLimit: 10_000,
   recoverySyncInterval: 5000,
   recoveryWatchdog: 20_000,
+  noticeAckTimeout: 10_000,
 });
 
 function mainUrl(account, suppliedUrl) {
@@ -102,11 +105,14 @@ class PrimaryFacade extends EventTarget {
   }
 
   get readyState() {
+    if (this.socket.readyState === this.connection.WebSocketImpl.OPEN && this.connection.state !== 'online')
+      return this.connection.WebSocketImpl.CONNECTING;
     return this.socket.readyState;
   }
 
   send(text) {
     if (this.socket.readyState !== this.connection.WebSocketImpl.OPEN) throw new Error('WebSocket is not open');
+    if (this.connection.state !== 'online') throw new Error('角色连接尚未恢复');
     this.connection.sendText(text, this.socket);
   }
 }
@@ -137,13 +143,21 @@ export class GameConnection extends EventTarget {
     this.terminal = false;
     this.recoveryPending = false;
     this.recoveryRoleLoaded = false;
+    this.recoveryAccepted = false;
+    this.recoveryCombatData = null;
     this.entryPending = null;
+    this.entryDispatchMode = null;
+    this.entrySnapshotError = '';
     this.primaryTimer = null;
     this.primaryDeadline = null;
+    this.responseTimer = null;
     this.recoveryPulse = null;
     this.recoveryTimer = null;
     this.primaryGeneration = 0;
-    this.reconnectLoginFallbackUsed = false;
+    this.notice = null;
+    this.noticeAcknowledging = false;
+    this.noticeError = '';
+    this.noticeTimer = null;
   }
 
   get state() {
@@ -164,16 +178,95 @@ export class GameConnection extends EventTarget {
     return this;
   }
 
+  relogin() {
+    this._clearPrimaryTimers();
+    this._clearRecoveryTimers();
+    this._clearNotice();
+    this._closeChannels();
+    const socket = this.primary;
+    this.primary = null;
+    this.facade = null;
+    this.primaryGeneration += 1;
+    if (socket && socket.readyState < this.WebSocketImpl.CLOSING) socket.close(1000, 'relogin');
+    this.stopped = false;
+    this.terminal = false;
+    this.retryAttempts = 0;
+    this.sessionToken = null;
+    this.localRoleId = null;
+    this.receivedRoleVersion = 0;
+    this.battleReady = false;
+    this.recoveryPending = false;
+    this.recoveryRoleLoaded = false;
+    this.recoveryAccepted = false;
+    this.recoveryCombatData = null;
+    this.entryPending = null;
+    this.entryDispatchMode = null;
+    this.entrySnapshotError = '';
+    this._setState('connecting', '正在重新登录');
+    this._openPrimary('login');
+    return this;
+  }
+
+  restoreRevoked(message = '登录已失效，请重新登录', closeCode = null) {
+    this._clearPrimaryTimers();
+    this._clearRecoveryTimers();
+    this._clearNotice();
+    this._closeChannels();
+    const socket = this.primary;
+    this.primary = null;
+    this.facade = null;
+    this.primaryGeneration += 1;
+    if (socket && socket.readyState < this.WebSocketImpl.CLOSING) socket.close(1000, 'revoked');
+    this.stopped = false;
+    this.terminal = true;
+    this.sessionToken = null;
+    this._setState('revoked', this._safeMessage(message), undefined, {
+      revoked: true, reasonCode: 'ACCOUNT_REVOKED', ...(closeCode == null ? {} : { closeCode }),
+    });
+    return this;
+  }
+
+  fail(message) {
+    this._fail(message);
+  }
+
+  rejectEntrySnapshot(message) {
+    if (this.entryDispatchMode)
+      this.entrySnapshotError = this._safeMessage(message, '角色快照异常，正在重新读取');
+  }
+
+  acknowledgeNotice() {
+    if (!this.notice?.noticeId || this.noticeAcknowledging || this.primary?.readyState !== this.WebSocketImpl.OPEN ||
+        !this._sendOn(this.primary, 'PLAYER_NOTICE_SYNC', { ackId: this.notice.noticeId })) return false;
+    this.noticeAcknowledging = true;
+    this.noticeError = '';
+    clearTimeout(this.noticeTimer);
+    this.noticeTimer = setTimeout(() => {
+      this.noticeTimer = null;
+      this.noticeAcknowledging = false;
+      this.noticeError = '确认超时，请重试';
+      this._publishNotice();
+    }, this.timings.noticeAckTimeout);
+    this._publishNotice();
+    return true;
+  }
+
   send(type, payload = {}) {
     if (typeof type !== 'string' || !type) throw new TypeError('type must be a non-empty string');
     const packet = this._prepareOutbound(type, payload);
     if (!this.primary || this.primary.readyState !== this.WebSocketImpl.OPEN)
       throw new Error('WebSocket is not open');
+    if (this.connectionState !== 'online') throw new Error('角色连接尚未恢复');
     this.primary.send(JSON.stringify(packet));
+  }
+
+  requestRoleSync() {
+    return this._sendOn(this.primary, 'ROLE_SYNC', {});
   }
 
   sendText(text, socket = this.primary) {
     const raw = String(text);
+    if (this.connectionState !== 'online') throw new Error('角色连接尚未恢复');
     let packet;
     try {
       packet = JSON.parse(raw);
@@ -203,6 +296,7 @@ export class GameConnection extends EventTarget {
     this.terminal = true;
     this._clearPrimaryTimers();
     this._clearRecoveryTimers();
+    this._clearNotice();
     this._closeChannels();
     const socket = this.primary;
     this.primary = null;
@@ -210,12 +304,79 @@ export class GameConnection extends EventTarget {
     this._setState('stopped', '已停止');
   }
 
-  _setState(state, message, level) {
+  _setState(state, message, level, extra = {}) {
     this.connectionState = state;
     this.message = message;
-    const detail = { state, message };
+    const detail = { state, message, ...extra };
     if (level) detail.level = level;
     this.dispatchEvent(event('state', detail));
+  }
+
+  _safeMessage(value, fallback = '服务器返回错误') {
+    let message = typeof value === 'string' && value ? value : fallback;
+    const password = this.account.password;
+    if (password) message = message.split(password).join('[已隐藏]');
+    return message;
+  }
+
+  _authenticationMessage(value, fallback = '登录失败') {
+    let message = this._safeMessage(value, fallback);
+    if (this.account.linuxdo && /密码|password/i.test(String(value ?? fallback)))
+      message += '。linux.do 账号的密码可能已变化，请重新运行 tl accounts add --linuxdo';
+    return message;
+  }
+
+  _isAuthenticationError(packet) {
+    const code = String(packet.code ?? packet.data?.code ?? packet.data?.status ?? '').toUpperCase();
+    if (['AUTH_FAILED', 'INVALID_CREDENTIALS', 'INVALID_PASSWORD', 'WRONG_PASSWORD', 'PASSWORD_ERROR', 'UNAUTHORIZED']
+      .includes(code) || Number(packet.code ?? packet.data?.code) === 401) return true;
+    const message = String(packet.message ?? packet.data?.message ?? '');
+    return /密码.{0,8}(?:错误|不正确|无效)|(?:错误|不正确|无效).{0,8}密码|账号密码错误|用户名和密码错误|wrong\s+password|incorrect\s+password|invalid\s+(?:password|credentials)|unauthori[sz]ed/i
+      .test(message);
+  }
+
+  _publishNotice() {
+    this.dispatchEvent(event('notice', {
+      notice: this.notice,
+      acknowledging: this.noticeAcknowledging,
+      error: this.noticeError,
+    }));
+  }
+
+  _setNotice(notice) {
+    clearTimeout(this.noticeTimer);
+    this.noticeTimer = null;
+    this.noticeAcknowledging = false;
+    this.noticeError = '';
+    this.notice = notice || null;
+    this._publishNotice();
+  }
+
+  _clearNotice() {
+    clearTimeout(this.noticeTimer);
+    this.noticeTimer = null;
+    this.noticeAcknowledging = false;
+    this.noticeError = '';
+    if (this.notice) {
+      this.notice = null;
+      this._publishNotice();
+    }
+  }
+
+  _receiveNotice(packet) {
+    const data = packet.data;
+    if (packet.type === 'PLAYER_NOTICE_CHANGED') {
+      if (this.primary?.readyState === this.WebSocketImpl.OPEN && this.localRoleId != null &&
+          String(data?.roleId) === this.localRoleId && !this.notice)
+        this._sendOn(this.primary, 'PLAYER_NOTICE_SYNC', {});
+      return;
+    }
+    if (packet.type !== 'PLAYER_NOTICE_STATE' || !packet.success ||
+        this.primary?.readyState !== this.WebSocketImpl.OPEN || this.localRoleId == null ||
+        String(data?.roleId) !== this.localRoleId) return;
+    const notice = data.notice || null;
+    if (this.noticeAcknowledging && notice?.noticeId === this.notice?.noticeId) return;
+    this._setNotice(notice);
   }
 
   _openPrimary(mode) {
@@ -226,12 +387,14 @@ export class GameConnection extends EventTarget {
     this.receivedRoleVersion = 0;
     this._closeChannels();
 
-    if (!(mode === 'login' && this.retryAttempts === 0 && this.connectionState === 'connecting'))
+    if (this.retryAttempts >= this.timings.primaryLimit)
+      this._setState('recovering', '服务器暂时无法连接，每分钟重试', 'warning');
+    else if (!(mode === 'login' && this.retryAttempts === 0 && this.connectionState === 'connecting'))
       this._setState('recovering', mode === 'login' ? '正在重新登录' : '正在恢复连接');
 
     let socket;
     try {
-      socket = new this.WebSocketImpl(this.url, { origin: this.origin });
+      socket = new this.WebSocketImpl(this.url, { origin: this.origin, agent: false });
     } catch (error) {
       this._retryAfterSocketFailure(error);
       return;
@@ -256,6 +419,8 @@ export class GameConnection extends EventTarget {
         this._setState('recovering', '正在使用会话恢复连接');
         this.recoveryPending = true;
         this.recoveryRoleLoaded = false;
+        this.recoveryAccepted = false;
+        this.recoveryCombatData = null;
         this._sendOn(socket, 'RECONNECT', {
           username: this.account.username.trim(),
           password: '',
@@ -268,6 +433,7 @@ export class GameConnection extends EventTarget {
           username: this.account.username.trim(),
           password: this.account.password,
         });
+        this._startResponseDeadline(socket, '登录响应超时，正在重试');
       }
       facade.dispatchEvent(new Event('open'));
     });
@@ -291,13 +457,18 @@ export class GameConnection extends EventTarget {
       this.facade = null;
       this._clearPrimaryTimers();
       this._clearRecoveryTimers();
+      this._clearNotice();
       this._closeChannels();
       this.battleReady = false;
       this.localRoleId = null;
       this.receivedRoleVersion = 0;
       this.recoveryPending = false;
       this.recoveryRoleLoaded = false;
+      this.recoveryAccepted = false;
+      this.recoveryCombatData = null;
       this.entryPending = null;
+      this.entryDispatchMode = null;
+      this.entrySnapshotError = '';
       if (this.stopped || this.terminal) return;
       this._handlePrimaryClose(code);
     });
@@ -309,10 +480,16 @@ export class GameConnection extends EventTarget {
   }
 
   _receive(packet, socket, source) {
+    const owningPrimary = this.primary;
+    if (source === 'primary' && socket !== owningPrimary) return;
+    if (typeof packet.message === 'string') packet = { ...packet, message: this._safeMessage(packet.message) };
+    if (packet.data && typeof packet.data === 'object' && typeof packet.data.message === 'string')
+      packet = { ...packet, data: { ...packet.data, message: this._safeMessage(packet.data.message) } };
+
     if (packet.type === 'ACCOUNT_REVOKED') {
       this._observeRoleVersion(packet);
       this._dispatchPacket(packet);
-      this._revoke(packet.message || '登录已失效，请重新登录');
+      this._revoke(packet.message || '登录已失效，请重新登录', 'ACCOUNT_REVOKED');
       return;
     }
     if (source === 'primary') {
@@ -345,13 +522,30 @@ export class GameConnection extends EventTarget {
       });
     }
 
+    if (this.recoveryPending && this.recoveryAccepted && packet.type === 'COMBAT_STATE' &&
+        packet.success && packet.data?.player)
+      this.recoveryCombatData = packet.data;
+
+    this._receiveNotice(packet);
+    const entryMode = packet.type === 'ENTER_GAME_RESPONSE' && this.entryPending ? this.entryPending : null;
+    if (entryMode && packet.success)
+      this.entrySnapshotError = packet.data?.role?.id == null ? '进入游戏响应缺少角色信息，正在重试' : '';
     const afterDispatch = this._prepareSessionPacket(packet);
+    if (packet.type === 'ENTER_GAME_RESPONSE' && packet.success && packet.data?.role?.id != null && entryMode === 'login')
+      this.dispatchEvent(event('fresh-login', { roleId: packet.data?.role?.id ?? null }));
     const delivered = this._forLocalRole(packet);
-    if (delivered) {
-      this._observeRoleVersion(delivered);
-      this._dispatchPacket(delivered);
+    this.entryDispatchMode = entryMode;
+    try {
+      if (delivered) {
+        this._observeRoleVersion(delivered);
+        this._dispatchPacket(delivered, () => !!entryMode && !!this.entrySnapshotError);
+      }
+    } finally {
+      this.entryDispatchMode = null;
     }
+    if (this.stopped || this.terminal || this.primary !== owningPrimary) return;
     afterDispatch?.();
+    if (this.stopped || this.terminal || this.primary !== owningPrimary) return;
 
     if (delivered?.type === 'COMBAT_STATE' && delivered.success && delivered.data?.player)
       this._maybeCompleteRecovery(delivered.data);
@@ -359,48 +553,50 @@ export class GameConnection extends EventTarget {
 
   _prepareSessionPacket(packet) {
     if (packet.type === 'LOGIN_RESPONSE') {
-      if (packet.data?.status === 'NO_ROLE') return () => this._fail('该账号尚未创建角色');
-      if (!packet.success) {
-        return () => this._fail(packet.message || '登录失败');
-      }
-      if (packet.data?.status !== 'HAS_ROLE') {
-        return () => this._fail(packet.message || '登录失败');
-      }
+      this._clearResponseDeadline();
+      if (packet.data?.status === 'NO_ROLE') return () => this._authenticationFailure('该账号尚未创建角色');
+      if (!packet.success) return () => this._authenticationFailure(packet.message);
+      if (packet.data?.status !== 'HAS_ROLE')
+        return () => this._retryCurrentPrimary(this._safeMessage(packet.message, '登录响应无法识别，正在重试'));
       if (packet.data.sessionToken) this.sessionToken = packet.data.sessionToken;
       return () => {
         this._setState('entering', '正在进入游戏');
         this.entryPending = 'login';
         this._sendOn(this.primary, 'ENTER_GAME', {});
+        this._startResponseDeadline(this.primary, '进入游戏响应超时，正在重试');
       };
     }
 
     if (packet.type === 'LOGIN_FAILED') {
-      return () => this._fail(packet.message || '登录失败');
+      this._clearResponseDeadline();
+      return () => this._authenticationFailure(packet.message);
     }
 
     if (packet.type === 'RECONNECT_RESPONSE') {
+      this._clearResponseDeadline();
       if (packet.data?.status === 'NO_ROLE') {
-        return () => this._fail('该账号尚未创建角色');
+        return () => this._authenticationFailure('该账号尚未创建角色');
       }
       if (!packet.success) {
-        if (this.reconnectLoginFallbackUsed) {
-          return () => this._fail(packet.message || '登录失败');
-        }
-        this.reconnectLoginFallbackUsed = true;
         return () => {
           this.sessionToken = null;
           this.recoveryPending = false;
           this.recoveryRoleLoaded = false;
+          this.recoveryAccepted = false;
+          this.recoveryCombatData = null;
           this._clearRecoveryTimers();
-          this._setState('login', packet.message || '会话恢复失败，正在重新登录');
+          this._setState('login', this._safeMessage(packet.message, '会话恢复失败，正在重新登录'));
           this._sendOn(this.primary, 'LOGIN', {
             username: this.account.username.trim(),
             password: this.account.password,
           });
+          this._startResponseDeadline(this.primary, '登录响应超时，正在重试');
         };
       }
       if (packet.data?.sessionToken) this.sessionToken = packet.data.sessionToken;
       return () => {
+        this.recoveryAccepted = true;
+        this._startRecoveryWatchdog();
         this.entryPending = 'reconnect';
         this._setState('recovering', '正在恢复角色');
         this._sendOn(this.primary, 'ENTER_GAME', { isReconnect: true });
@@ -408,30 +604,66 @@ export class GameConnection extends EventTarget {
     }
 
     if (packet.type === 'ENTER_GAME_RESPONSE') {
-      if (packet.success && packet.data?.role?.id != null) this.localRoleId = String(packet.data.role.id);
-      if (!this.entryPending) return null;
+      this._clearResponseDeadline();
+      if (packet.success && packet.data?.role?.id != null) {
+        const roleId = String(packet.data.role.id);
+        if (this.localRoleId !== roleId) this._clearNotice();
+        this.localRoleId = roleId;
+      }
       if (!packet.success) {
-        return () => this._fail(packet.message || '进入游戏失败');
+        if (!this.entryPending) return null;
+        return () => this._retryCurrentPrimary(this._safeMessage(packet.message, '进入游戏失败，正在重试'));
       }
       const entryMode = this.entryPending;
-      this.entryPending = null;
+      if (entryMode) this.entryPending = null;
       return () => {
+        if (entryMode && this.entrySnapshotError) {
+          const error = this.entrySnapshotError;
+          this.entrySnapshotError = '';
+          this._retryCurrentPrimary(error);
+          return;
+        }
         this._sendOn(this.primary, 'COMBAT_SYNC', {});
         this._sendOn(this.primary, 'PLAYER_NOTICE_SYNC', {});
         this._sendOn(this.primary, 'GET_ARTIFACT_SKILLS', {});
+        if (!entryMode) return;
         if (entryMode === 'reconnect') {
           this.recoveryRoleLoaded = true;
+          this._startRecoveryWatchdog();
           this._beginRecoveryWait();
+          if (this.recoveryCombatData) {
+            const recoveryCombatData = this.recoveryCombatData;
+            const own = ownCombat(recoveryCombatData, this.localRoleId);
+            if (own?.player) {
+              if (own !== recoveryCombatData) {
+                const replay = { type: 'COMBAT_STATE', success: true, data: own };
+                this._observeRoleVersion(replay);
+                this._dispatchPacket(replay);
+              }
+              this._maybeCompleteRecovery(own);
+            }
+          }
         }
         else {
           this.retryAttempts = 0;
           this.recoveryPending = false;
           this.recoveryRoleLoaded = false;
+          this.recoveryAccepted = false;
+          this.recoveryCombatData = null;
           this._clearRecoveryTimers();
-          this.reconnectLoginFallbackUsed = false;
           this._setState('online', '已连接');
         }
       };
+    }
+
+    if (packet.type === 'ERROR' && this.connectionState === 'login' && this._isAuthenticationError(packet)) {
+      this._clearResponseDeadline();
+      return () => this._authenticationFailure(packet.message || packet.data?.message);
+    }
+
+    if (packet.type === 'ERROR' && ['login', 'entering'].includes(this.connectionState)) {
+      this._clearResponseDeadline();
+      return () => this._retryCurrentPrimary(this._safeMessage(packet.message, '登录或进入游戏失败，正在重试'));
     }
 
     return null;
@@ -445,9 +677,9 @@ export class GameConnection extends EventTarget {
     return { ...packet, data };
   }
 
-  _dispatchPacket(packet) {
+  _dispatchPacket(packet, skipFacade = () => false) {
     this.dispatchEvent(event('packet', packet));
-    this.facade?.dispatchEvent(messageEvent(JSON.stringify(packet)));
+    if (!skipFacade()) this.facade?.dispatchEvent(messageEvent(JSON.stringify(packet)));
   }
 
   _observeRoleVersion(packet) {
@@ -477,16 +709,9 @@ export class GameConnection extends EventTarget {
 
   _handlePrimaryClose(code) {
     if (code === 4001) {
-      this.terminal = true;
-      this.sessionToken = null;
-      const packet = {
-        type: 'ACCOUNT_REVOKED',
-        success: false,
-        message: '登录已失效，请重新登录',
-        data: null,
-      };
-      this._setState('revoked', packet.message);
-      this._dispatchPacket(packet);
+      const message = '登录已失效，请重新登录';
+      this._dispatchPacket({ type: 'ACCOUNT_REVOKED', success: false, message, data: null });
+      this._revoke(message, 'ACCOUNT_REVOKED', 4001);
       return;
     }
 
@@ -501,22 +726,67 @@ export class GameConnection extends EventTarget {
 
   _schedulePrimary(delay, mode, message = '连接中断，正在重试', level) {
     if (this.stopped || this.terminal) return;
-    if (this.retryAttempts >= this.timings.primaryLimit) {
-      this._fail('重连次数已达上限');
-      return;
-    }
-    this.retryAttempts += 1;
-    this._setState('recovering', message, level);
+    const exhausted = this.retryAttempts >= this.timings.primaryLimit;
+    const retryDelay = exhausted ? this.timings.primaryExtendedRetry : delay;
+    if (!exhausted) this.retryAttempts += 1;
+    this._setState('recovering', exhausted ? '服务器暂时无法连接，每分钟重试' : message,
+      exhausted ? 'warning' : level);
     clearTimeout(this.primaryTimer);
     this.primaryTimer = setTimeout(() => {
       this.primaryTimer = null;
       this._openPrimary(mode);
-    }, delay);
+    }, retryDelay);
   }
 
   _retryAfterSocketFailure(error) {
     this.dispatchEvent(event('error', { error }));
     this._schedulePrimary(this.timings.primaryRetry, this.sessionToken ? 'reconnect' : 'login');
+  }
+
+  _authenticationFailure(message) {
+    this._fail(this._authenticationMessage(message));
+  }
+
+  _startResponseDeadline(socket, message) {
+    this._clearResponseDeadline();
+    if (!socket) return;
+    this.responseTimer = setTimeout(() => {
+      this.responseTimer = null;
+      if (this.primary !== socket || this.stopped || this.terminal) return;
+      this._retryCurrentPrimary(message);
+    }, this.timings.stageResponseTimeout);
+  }
+
+  _clearResponseDeadline() {
+    clearTimeout(this.responseTimer);
+    this.responseTimer = null;
+  }
+
+  _retryCurrentPrimary(message) {
+    if (this.stopped || this.terminal) return;
+    const retryMessage = this._safeMessage(message, '连接中断，正在重试');
+    const socket = this.primary;
+    this.primary = null;
+    this.facade = null;
+    this.primaryGeneration += 1;
+    this._clearPrimaryTimers();
+    this._clearRecoveryTimers();
+    this._closeChannels();
+    this.battleReady = false;
+    this.localRoleId = null;
+    this.receivedRoleVersion = 0;
+    this.recoveryPending = false;
+    this.recoveryRoleLoaded = false;
+    this.recoveryAccepted = false;
+    this.recoveryCombatData = null;
+    this.entryPending = null;
+    this.entryDispatchMode = null;
+    this.entrySnapshotError = '';
+    if (socket && socket.readyState < this.WebSocketImpl.CLOSING) {
+      if (socket.terminate) socket.terminate();
+      else socket.close(1011, 'retry');
+    }
+    this._schedulePrimary(this.timings.primaryRetry, this.sessionToken ? 'reconnect' : 'login', retryMessage);
   }
 
   _fail(message) {
@@ -530,11 +800,13 @@ export class GameConnection extends EventTarget {
     const socket = this.primary;
     this.primary = null;
     this.facade = null;
+    this.sessionToken = null;
+    this._clearNotice();
     if (socket && socket.readyState < this.WebSocketImpl.CLOSING) socket.close(1000, 'failed');
-    this._setState('failed', message);
+    this._setState('failed', this._safeMessage(message));
   }
 
-  _revoke(message) {
+  _revoke(message, reasonCode = 'ACCOUNT_REVOKED', closeCode = null) {
     this.terminal = true;
     this.sessionToken = null;
     this.recoveryPending = false;
@@ -545,25 +817,37 @@ export class GameConnection extends EventTarget {
     const socket = this.primary;
     this.primary = null;
     this.facade = null;
+    this._clearNotice();
     if (socket && socket.readyState < this.WebSocketImpl.CLOSING) socket.close(1000, 'revoked');
-    this._setState('revoked', message);
+    this._setState('revoked', this._safeMessage(message), undefined, {
+      revoked: true, reasonCode, ...(closeCode == null ? {} : { closeCode }),
+    });
   }
 
   _openAvailableChannels() {
+    const primary = this.primary;
+    if (!primary || primary.readyState !== this.WebSocketImpl.OPEN) return;
     for (const lane of ['battle', 'messages']) {
       if (this.channels.has(lane)) continue;
-      const channel = { lane, attempts: 0, socket: null, frame: null };
+      const channel = { lane, primary, attempts: 0, socket: null, frame: null };
       this.channels.set(lane, channel);
       this._requestChannel(channel);
     }
   }
 
+  _ownsChannel(channel, socket = null) {
+    return !!channel && this.channels.get(channel.lane) === channel && channel.primary === this.primary &&
+      (!socket || channel.socket === socket);
+  }
+
   _requestChannel(channel) {
-    if (this.stopped || this.terminal || !channel || channel.socket || this.primary?.readyState !== this.WebSocketImpl.OPEN)
+    if (this.stopped || this.terminal || !this._ownsChannel(channel) || channel.socket ||
+        this.primary?.readyState !== this.WebSocketImpl.OPEN)
       return;
     clearTimeout(channel.requestTimer);
     this._sendOn(this.primary, 'CHANNEL_TICKET', { lane: channel.lane });
     channel.requestTimer = setTimeout(() => {
+      if (!this._ownsChannel(channel)) return;
       channel.requestTimer = null;
       this._requestChannel(channel);
     }, this.timings.laneTicketTimeout);
@@ -571,7 +855,7 @@ export class GameConnection extends EventTarget {
 
   _bindChannel(data) {
     const channel = this.channels.get(data?.lane);
-    if (!channel || channel.socket || data.primary == null || data.key == null) return;
+    if (!this._ownsChannel(channel) || channel.socket || data.primary == null || data.key == null) return;
     clearTimeout(channel.requestTimer);
     channel.requestTimer = null;
     channel.frame = null;
@@ -579,7 +863,7 @@ export class GameConnection extends EventTarget {
 
     let socket;
     try {
-      socket = new this.WebSocketImpl(laneUrl(this.url, channel.lane), { origin: this.origin });
+      socket = new this.WebSocketImpl(laneUrl(this.url, channel.lane), { origin: this.origin, agent: false });
     } catch {
       this._scheduleLaneRetry(channel);
       return;
@@ -587,16 +871,16 @@ export class GameConnection extends EventTarget {
     channel.socket = socket;
     channel.ready = false;
     channel.readyTimer = setTimeout(() => {
-      if (channel.socket === socket) socket.close();
+      if (this._ownsChannel(channel, socket)) socket.close();
     }, this.timings.laneReadyTimeout);
 
     socket.on('open', () => {
-      if (channel.socket !== socket || this.stopped) return;
+      if (!this._ownsChannel(channel, socket) || this.stopped) return;
       socket.send(JSON.stringify({ type: 'CHANNEL_BIND', payload: channel.ticket }));
     });
 
     socket.on('message', (raw, isBinary) => {
-      if (channel.socket !== socket || this.stopped || isBinary) return;
+      if (!this._ownsChannel(channel, socket) || this.stopped || isBinary) return;
       let packet;
       try {
         packet = decodePacket(raw);
@@ -605,26 +889,27 @@ export class GameConnection extends EventTarget {
         return;
       }
       if (channel.lane === 'battle') this._receiveBattle(packet, socket);
-      else if (packet.type === 'CHANNEL_READY') this._laneReady('messages', socket);
-      else if (channel.ready) this._receive(packet, socket, 'messages');
+      else this._receive(packet, socket, 'messages');
     });
 
     socket.on('close', () => {
+      if (!this._ownsChannel(channel, socket)) return;
       clearTimeout(channel.readyTimer);
       channel.readyTimer = null;
-      if (channel.socket !== socket) return;
       channel.socket = null;
       channel.ready = false;
       channel.frame = null;
       if (!this.stopped && !this.terminal) this._scheduleLaneRetry(channel);
     });
 
-    socket.on('error', () => socket.close());
+    socket.on('error', () => {
+      if (this._ownsChannel(channel, socket)) socket.close();
+    });
   }
 
   _laneReady(lane, socket) {
     const channel = this.channels.get(lane);
-    if (!channel || channel.socket !== socket || channel.ready) return;
+    if (!this._ownsChannel(channel, socket) || channel.ready) return;
     clearTimeout(channel.readyTimer);
     channel.readyTimer = null;
     clearTimeout(channel.requestTimer);
@@ -638,7 +923,7 @@ export class GameConnection extends EventTarget {
 
   _receiveBattle(packet, socket) {
     const channel = this.channels.get('battle');
-    if (!channel || channel.socket !== socket) return;
+    if (!this._ownsChannel(channel, socket)) return;
     if (packet.type === 'CHANNEL_READY') {
       this._laneReady('battle', socket);
       return;
@@ -662,6 +947,8 @@ export class GameConnection extends EventTarget {
     } else return;
 
     const rebuilt = { ...packet, type: 'COMBAT_STATE', data: frame };
+    if (this.recoveryPending && this.recoveryAccepted && rebuilt.success && frame.player)
+      this.recoveryCombatData = frame;
     const delivered = this._forLocalRole(rebuilt);
     if (delivered) {
       this._observeRoleVersion(delivered);
@@ -672,12 +959,14 @@ export class GameConnection extends EventTarget {
   }
 
   _scheduleLaneRetry(channel) {
-    if (this.stopped || this.terminal || this.primary?.readyState !== this.WebSocketImpl.OPEN) return;
+    if (this.stopped || this.terminal || !this._ownsChannel(channel) ||
+        this.primary?.readyState !== this.WebSocketImpl.OPEN) return;
     clearTimeout(channel.retryTimer);
     const delay = Math.min(this.timings.laneRetryLimit,
       this.timings.laneRetryBase * 2 ** Math.min(5, channel.attempts));
     channel.attempts += 1;
     channel.retryTimer = setTimeout(() => {
+      if (!this._ownsChannel(channel)) return;
       channel.retryTimer = null;
       this._requestChannel(channel);
     }, delay);
@@ -706,22 +995,24 @@ export class GameConnection extends EventTarget {
   }
 
   _maybeCompleteRecovery(frame) {
-    if (!this.recoveryPending || !this.recoveryRoleLoaded || !frame?.player) return;
+    if (!this.recoveryPending || !this.recoveryAccepted || !this.recoveryRoleLoaded || !frame?.player) return;
     this._completeRecovery();
   }
 
   _completeRecovery() {
     this.recoveryPending = false;
     this.recoveryRoleLoaded = false;
+    this.recoveryAccepted = false;
+    this.recoveryCombatData = null;
     this._clearRecoveryTimers();
     this.retryAttempts = 0;
-    this.reconnectLoginFallbackUsed = false;
     this._setState('online', '已连接');
   }
 
   _clearPrimaryTimers() {
     clearTimeout(this.primaryTimer);
     clearTimeout(this.primaryDeadline);
+    this._clearResponseDeadline();
     this.primaryTimer = null;
     this.primaryDeadline = null;
   }

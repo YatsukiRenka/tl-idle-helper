@@ -1,7 +1,7 @@
-import { randomBytes, randomUUID } from 'node:crypto';
-import { chmod, mkdir, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import { mkdir, open, readFile, realpath, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
+import { acquireLocalLock } from './lock.mjs';
 
 const SITES = new Set(['tl', 'tl2', 'tl3']);
 const ACCOUNT_ID = /^[A-Za-z0-9_-]{1,48}$/;
@@ -10,49 +10,29 @@ function accountsFile(home) {
   return path.join(home, 'accounts.json');
 }
 
-function accountsLockFile(home) {
-  return `${accountsFile(home)}.lock`;
+async function lockIdentity(home, scope) {
+  await mkdir(home, { recursive: true });
+  const directory = await realpath(home);
+  const identity = `${directory}\0${scope}`;
+  return process.platform === 'win32' ? identity.toLowerCase() : identity;
 }
 
 async function acquireAccountsLock(home) {
-  await mkdir(home, { recursive: true });
-  const lockPath = accountsLockFile(home);
-  const token = randomUUID();
-  const startedAt = Date.now();
-  let wait = 25;
+  try {
+    return await acquireLocalLock(await lockIdentity(home, 'registry'), 15000);
+  } catch (error) {
+    if (error.code !== 'EADDRINUSE') throw error;
+    throw new Error('账号文件正在被另一个进程更新，请稍后重试', { cause: error });
+  }
+}
 
-  while (true) {
-    let handle;
-    try {
-      handle = await open(lockPath, 'wx', 0o600);
-      await handle.writeFile(JSON.stringify({ pid: process.pid, token, createdAt: Date.now() }));
-      return async () => {
-        await handle.close();
-        let owner;
-        try {
-          owner = JSON.parse(await readFile(lockPath, 'utf8'));
-        } catch (error) {
-          if (error.code !== 'ENOENT') throw error;
-        }
-        if (owner?.token === token) await rm(lockPath, { force: true });
-      };
-    } catch (error) {
-      if (handle) {
-        await handle.close().catch(() => {});
-        try {
-          const owner = JSON.parse(await readFile(lockPath, 'utf8'));
-          if (owner.token === token) await rm(lockPath, { force: true });
-        } catch {
-          // Keep an unreadable lock in place rather than removing another process's file.
-        }
-      }
-      if (error.code !== 'EEXIST') {
-        throw error;
-      }
-      if (Date.now() - startedAt >= 15000) throw new Error('账号文件正在被另一个进程更新，请稍后重试');
-      await delay(wait);
-      wait = Math.min(wait * 2, 250);
-    }
+export async function acquireAccountLock(home, id) {
+  accountPaths(home, id);
+  try {
+    return await acquireLocalLock(await lockIdentity(home, `account:${id}`));
+  } catch (error) {
+    if (error.code !== 'EADDRINUSE') throw error;
+    throw Object.assign(new Error('此账号已由另一个工作线程接管', { cause: error }), { code: 'ACCOUNT_LOCKED' });
   }
 }
 
@@ -63,6 +43,7 @@ export function accountPaths(home, id) {
     directory,
     storage: path.join(directory, 'storage.json'),
     logs: path.join(directory, 'logs.jsonl'),
+    revocation: path.join(directory, 'revocation.json'),
   };
 }
 
@@ -90,26 +71,44 @@ export async function writeAccounts(home, accounts) {
   const target = accountsFile(home);
   const temp = path.join(home, `.accounts-${process.pid}-${randomBytes(6).toString('hex')}.tmp`);
   try {
-    await writeFile(temp, `${JSON.stringify(accounts, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-    if (process.platform !== 'win32') await chmod(temp, 0o600);
+    const handle = await open(temp, 'wx', 0o600);
+    try {
+      await handle.writeFile(`${JSON.stringify(accounts, null, 2)}\n`, 'utf8');
+      if (process.platform !== 'win32') await handle.chmod(0o600);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
     await rename(temp, target);
+    await syncDirectory(home);
   } finally {
     await rm(temp, { force: true });
   }
 }
 
-function updateAccounts(home, update) {
-  return (async () => {
-    const release = await acquireAccountsLock(home);
-    try {
-      const accounts = await readAccounts(home);
-      const result = await update(accounts);
-      await writeAccounts(home, result.accounts);
-      return result.value;
-    } finally {
-      await release();
-    }
-  })();
+async function syncDirectory(home) {
+  if (process.platform === 'win32') return;
+  let handle;
+  try {
+    handle = await open(home, 'r');
+    await handle.sync();
+  } catch (error) {
+    if (!['EINVAL', 'ENOTSUP', 'EOPNOTSUPP'].includes(error.code)) throw error;
+  } finally {
+    await handle?.close();
+  }
+}
+
+async function updateAccounts(home, update) {
+  const release = await acquireAccountsLock(home);
+  try {
+    const accounts = await readAccounts(home);
+    const result = await update(accounts);
+    if (result.accounts !== accounts) await writeAccounts(home, result.accounts);
+    return result.value;
+  } finally {
+    await release();
+  }
 }
 
 function validateAccount({ site, username, password, name }) {
@@ -127,17 +126,61 @@ function newId(existingIds) {
   return id;
 }
 
+function validateReloginMinutes(minutes) {
+  if (!Number.isInteger(minutes) || minutes < 0 || minutes > 1440) {
+    throw new Error('--relogin-after 必须是 0 到 1440 的整数');
+  }
+}
+
+function applyAccountOptions(account, { name, autostart, reloginAfterRevokeMinutes }) {
+  if (name !== undefined) {
+    if (/[\r\n]/.test(name)) throw new Error('显示名不能包含换行');
+    if (name.trim()) account.name = name.trim();
+    else delete account.name;
+  }
+  if (autostart !== undefined) account.autostart = autostart;
+  if (reloginAfterRevokeMinutes !== undefined) {
+    validateReloginMinutes(reloginAfterRevokeMinutes);
+    account.reloginAfterRevokeMinutes = reloginAfterRevokeMinutes;
+  }
+}
+
+function accountKey({ site, username }) {
+  return JSON.stringify([site, username]);
+}
+
+function duplicateAccountError({ site, username }) {
+  return new Error(`重复账号：${site} ${username}，请按 id 移除重复项`);
+}
+
+export function assertUniqueAccounts(accounts) {
+  const seen = new Set();
+  for (const account of accounts) {
+    const key = accountKey(account);
+    if (seen.has(key)) throw duplicateAccountError(account);
+    seen.add(key);
+  }
+}
+
 export async function addAccount(home, input) {
+  validateAccount(input);
   const account = {
     site: input.site,
     username: input.username.trim(),
     password: input.password,
+    reloginAfterRevokeMinutes: 0,
   };
-  if (input.name?.trim()) account.name = input.name.trim();
-  if (input.autostart !== undefined) account.autostart = input.autostart;
-  validateAccount(account);
+  applyAccountOptions(account, input);
+  if (input.linuxdo === true) account.linuxdo = true;
 
   return updateAccounts(home, (accounts) => {
+    assertUniqueAccounts(accounts);
+    const existing = accounts.find((entry) => accountKey(entry) === accountKey(account));
+    if (existing) {
+      if (!account.linuxdo) throw new Error(`账号已存在：${account.site} ${account.username}`);
+      const updated = { ...existing, password: account.password, linuxdo: true };
+      return { accounts: accounts.map((entry) => entry === existing ? updated : entry), value: updated };
+    }
     account.id = newId(new Set(accounts.map((entry) => String(entry.id))));
     return { accounts: [...accounts, account], value: account };
   });
@@ -159,15 +202,30 @@ export async function findAccount(home, selector) {
   return selectAccount(await readAccounts(home), selector);
 }
 
-export async function removeAccount(home, selector, { purge = false } = {}) {
-  const account = await updateAccounts(home, (accounts) => {
+export function setAccount(home, selector, options) {
+  return updateAccounts(home, (accounts) => {
     const selected = selectAccount(accounts, selector);
     if (!selected) return { accounts, value: null };
-    return {
-      accounts: accounts.filter((entry) => entry.id !== selected.id),
-      value: selected,
-    };
+    const updated = { ...selected };
+    applyAccountOptions(updated, options);
+    return { accounts: accounts.map((entry) => entry === selected ? updated : entry), value: updated };
   });
-  if (account && purge) await rm(accountPaths(home, account.id).directory, { recursive: true, force: true });
-  return account;
+}
+
+export async function removeAccount(home, selector, { purge = false } = {}) {
+  let release;
+  try {
+    return await updateAccounts(home, async (accounts) => {
+      const selected = selectAccount(accounts, selector);
+      if (!selected) return { accounts, value: null };
+      if (purge) {
+        release = await acquireAccountLock(home, selected.id);
+        const { directory } = accountPaths(home, selected.id);
+        await rm(directory, { recursive: true, force: true });
+      }
+      return { accounts: accounts.filter((entry) => entry.id !== selected.id), value: selected };
+    });
+  } finally {
+    await release?.();
+  }
 }

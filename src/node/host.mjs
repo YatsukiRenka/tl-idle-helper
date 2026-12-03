@@ -5,6 +5,7 @@ import { TLPolicy } from '../core/policy.mjs';
 import { TLRuntime } from '../core/runtime.mjs';
 
 const visibleLog = (entry, role) => !role || !entry.role || entry.role === role;
+const validLogEntry = (entry) => entry && typeof entry === 'object' && !Array.isArray(entry) && Number.isFinite(entry.at);
 
 const fileReasons = {
   EACCES: '权限不足',
@@ -25,7 +26,11 @@ function fileOperationError(action, filePath, error) {
 
 class FileOperationError extends Error {}
 
-function atomicWriteSync(filePath, contents) {
+function warn(onWarning, message) {
+  try { onWarning(message); } catch {}
+}
+
+export function atomicWriteSync(filePath, contents) {
   const directory = path.dirname(filePath);
   fs.mkdirSync(directory, { recursive: true });
 
@@ -47,21 +52,38 @@ function atomicWriteSync(filePath, contents) {
   }
 }
 
-export function fileStorage(filePath, { debounceMs = 1000 } = {}) {
+export function fileStorage(filePath, { debounceMs = 1000, onWarning = (message) => console.warn(message) } = {}) {
   const target = path.resolve(filePath);
   const values = new Map();
+  let loaded;
   try {
-    const loaded = JSON.parse(fs.readFileSync(target, 'utf8'));
-    if (!loaded || typeof loaded !== 'object' || Array.isArray(loaded)) {
-      throw new TypeError('存储文件必须是 JSON 对象');
-    }
-    for (const [key, value] of Object.entries(loaded)) values.set(key, String(value));
+    loaded = JSON.parse(fs.readFileSync(target, 'utf8'));
   } catch (error) {
-    if (error.code !== 'ENOENT') throw fileOperationError('读取存储文件', target, error);
+    if (error.code !== 'ENOENT') {
+      if (!(error instanceof SyntaxError)) throw fileOperationError('读取存储文件', target, error);
+      loaded = null;
+    }
+  }
+  if (loaded !== undefined) {
+    if (!loaded || typeof loaded !== 'object' || Array.isArray(loaded)) loaded = null;
+    if (loaded === null) {
+      let suffix = Date.now();
+      let quarantine = `${target}.corrupt-${suffix}`;
+      while (fs.existsSync(quarantine)) quarantine = `${target}.corrupt-${++suffix}`;
+      try {
+        fs.renameSync(target, quarantine);
+      } catch (error) {
+        throw fileOperationError('隔离损坏的存储文件', target, error);
+      }
+      warn(onWarning, `存储文件无法读取，已重命名为 ${quarantine}，使用空存储启动`);
+    } else {
+      for (const [key, value] of Object.entries(loaded)) values.set(key, String(value));
+    }
   }
 
   let dirty = false;
   let timer = null;
+  let writeError = null;
   const delay = Math.max(0, Number(debounceMs) || 0);
 
   function flush() {
@@ -71,9 +93,12 @@ export function fileStorage(filePath, { debounceMs = 1000 } = {}) {
     try {
       atomicWriteSync(target, JSON.stringify(Object.fromEntries(values)) + '\n');
     } catch (error) {
-      throw fileOperationError('写入存储文件', target, error);
+      writeError = fileOperationError('写入存储文件', target, error);
+      scheduleWrite();
+      throw writeError;
     }
     dirty = false;
+    writeError = null;
   }
 
   function scheduleWrite() {
@@ -105,6 +130,7 @@ export function fileStorage(filePath, { debounceMs = 1000 } = {}) {
     },
     key(index) { return [...values.keys()][index] ?? null; },
     get length() { return values.size; },
+    get error() { return writeError?.message ?? null; },
     flush,
   };
 }
@@ -131,7 +157,7 @@ async function atomicWrite(filePath, contents) {
   }
 }
 
-export function fileLogStore(filePath) {
+export function fileLogStore(filePath, { onWarning = (message) => console.warn(message) } = {}) {
   const target = path.resolve(filePath);
   let entries = [];
   let nextOrder = 0;
@@ -159,28 +185,24 @@ export function fileLogStore(filePath) {
         const lines = contents.split('\n');
         if (hasTrailingNewline) lines.pop();
         const loaded = [];
-        let truncatedTail = false;
+        let malformedLines = 0;
         for (let index = 0; index < lines.length; index++) {
           if (!lines[index]) continue;
           try {
-            loaded.push({ entry: JSON.parse(lines[index]), order: nextOrder++ });
-          } catch (error) {
-            if (!hasTrailingNewline && index === lines.length - 1) {
-              truncatedTail = true;
-              break;
+            const entry = JSON.parse(lines[index]);
+            if (!validLogEntry(entry)) {
+              malformedLines++;
+              continue;
             }
-            throw fileOperationError('读取日志文件', target, error);
+            loaded.push({ entry, order: nextOrder++ });
+          } catch {
+            malformedLines++;
           }
         }
         entries = loaded;
-        if (truncatedTail) {
-          const repaired = entries.map((item) => JSON.stringify(item.entry)).join('\n');
-          try { await atomicWrite(target, repaired ? repaired + '\n' : ''); } catch (error) {
-            throw fileOperationError('修复日志文件', target, error);
-          }
-          needsNewline = false;
-        } else {
-          needsNewline = contents.length > 0 && !hasTrailingNewline;
+        needsNewline = contents.length > 0 && !hasTrailingNewline;
+        if (malformedLines) {
+          warn(onWarning, `日志文件 ${target} 有 ${malformedLines} 行无法解析，已跳过`);
         }
         if (missing) {
           try { await fs.promises.writeFile(target, '', { flag: 'wx', mode: 0o600 }); } catch (error) {
@@ -188,8 +210,10 @@ export function fileLogStore(filePath) {
           }
         }
         opened = true;
+        writeError = null;
       } catch (error) {
-        throw fileOperationError('打开日志文件', target, error);
+        writeError = fileOperationError('打开日志文件', target, error);
+        throw writeError;
       }
     })().finally(() => { opening = null; });
     return opening;
@@ -229,7 +253,9 @@ export function fileLogStore(filePath) {
       const additions = Array.from(batch, (entry) => {
         const line = JSON.stringify(entry);
         if (line === undefined) throw new TypeError('日志条目必须能转换为 JSON');
-        return { entry: JSON.parse(line), line };
+        const savedEntry = JSON.parse(line);
+        if (!validLogEntry(savedEntry)) throw new TypeError('日志条目必须是包含有效时间戳的 JSON 对象');
+        return { entry: savedEntry, line };
       });
       if (!additions.length) return waitForWrites();
       return enqueueWrite(async () => {
@@ -239,7 +265,7 @@ export function fileLogStore(filePath) {
         } catch (error) {
           throw fileOperationError('写入日志文件', target, error);
         }
-        entries.push(...additions.map(({ entry }) => ({ entry, order: nextOrder++ })));
+        for (const { entry } of additions) entries.push({ entry, order: nextOrder++ });
         needsNewline = false;
       });
     },
@@ -275,6 +301,7 @@ export function fileLogStore(filePath) {
       await open();
       await waitForWrites();
     },
+    get error() { return writeError?.message ?? null; },
   };
 }
 

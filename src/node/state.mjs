@@ -2,6 +2,38 @@ import { deriveAttributes } from './attributes.mjs';
 
 const DEFAULT_CAPACITY = Object.freeze({ equip: 72, prop: 72, mat: 72 });
 const EQUIPMENT_SLOT_ORDER = new Map([[1, 1], [2, 2], [3, 3], [10, 4], [4, 5], [9, 6], [11, 7], [5, 8], [6, 9], [7, 10], [8, 11]]);
+const AUTO_SELL_DEFAULTS = Object.freeze({
+  enabled: false,
+  byLevelEnabled: true,
+  maxLevel: 20,
+  byPowerEnabled: false,
+  maxPower: 200,
+  sellCondition: 'or',
+  protectPotentialUpgrades: true,
+  protectBlueOrHigher: true,
+  protectAppraised: false,
+  protectEnhancedOrGemmed: true,
+  autoSellOnDrop: true,
+});
+const ENHANCEMENT_RATES = Object.freeze({ 1: 10, 2: 20, 3: 30, 4: 45, 5: 65, 6: 90, 7: 120, 8: 155, 9: 195 });
+const BLOOD_JADE_EQUIPMENT = new Set([
+  10401002, 10403002, 10404002, 10405001, 10410001, 10420004, 10422013, 10423021,
+]);
+const GEM_ATTRIBUTES = Object.freeze({
+  1: 'hp', 2: 'mp', 3: 'ext_atk', 4: 'int_atk', 5: 'ext_def', 6: 'int_def',
+  7: 'precision', 8: 'avoidance', 9: 'crit_rate', 10: 'crit_def', 11: 'ice_atk',
+  12: 'fire_atk', 13: 'poison_atk', 14: 'holy_atk', 15: 'ice_def', 16: 'fire_def',
+  17: 'poison_def', 18: 'holy_def',
+});
+const SALE_ATTRIBUTES = Object.freeze([
+  'hp', 'mp', 'extAtk', 'intAtk', 'extDef', 'intDef', 'critRate', 'critDef', 'avoidance', 'precision',
+  'iceAtk', 'fireAtk', 'poisonAtk', 'holyAtk', 'iceDef', 'fireDef', 'poisonDef', 'holyDef',
+  'iceIgnoreDef', 'fireIgnoreDef', 'poisonIgnoreDef', 'holyIgnoreDef',
+]);
+const PROTECTED_UPGRADE_ATTRIBUTES = Object.freeze([
+  'hp', 'extAtk', 'intAtk', 'extDef', 'intDef', 'precision', 'avoidance', 'critRate', 'critDef',
+  'iceAtk', 'fireAtk', 'poisonAtk', 'holyAtk',
+]);
 const MAP_CONFIG_FIELDS = Object.freeze([
   ['monsterConfig', 'monsters'],
   ['leaderConfig', 'leaders'],
@@ -17,7 +49,6 @@ const SNAPSHOT_RESPONSE_TYPES = new Set([
   'LEVEL_UP_RESPONSE',
   'UPGRADE_SKILL_RESPONSE',
   'SHOP_BUY_RESPONSE',
-  'ARTIFACT_ADVANCE_RESPONSE',
   'WAREHOUSE_DEPOSIT_RESPONSE',
   'WAREHOUSE_WITHDRAW_RESPONSE',
   'SMITHY_APPRAISAL_RESPONSE',
@@ -36,7 +67,29 @@ const SNAPSHOT_RESPONSE_TYPES = new Set([
   'WUSHUANG_CLAIM_RESPONSE',
 ]);
 
-const ROLE_INFO_ALWAYS_TYPES = new Set(['PET_RESPONSE']);
+const DATA_SNAPSHOT_RESPONSE_TYPES = new Set([
+  'ARTIFACT_ADVANCE_RESPONSE',
+  'SYNTHESIZE_COTTON_RESPONSE',
+  'YANHOU_EXCHANGE_RESPONSE',
+  'YANHOU_REROLL_RESPONSE',
+]);
+
+const ROLE_INFO_ALWAYS_TYPES = new Set(['PET_RESPONSE', 'CREDIT_WITHDRAW_RESPONSE']);
+const ROLE_INFO_SUCCESS_TYPES = new Set([
+  'ARENA_RESPONSE',
+  'CREDIT_QUERY_ORDER_RESPONSE',
+  'CREDIT_REDEEM_RESPONSE',
+  'MARKET_RESPONSE',
+  'MATERIAL_FAIR_RESPONSE',
+  'NPC_CHAT_RESPONSE',
+  'ONLINE_LOTTERY_RESPONSE',
+  'RINGS_RESPONSE',
+  'TRIAL_RESPONSE',
+  'USE_ITEM_RESPONSE',
+  'WELFARE_LOTTERY_RESPONSE',
+  'XIAOXIAO_RESPONSE',
+  'XIAOXIAO_STATE',
+]);
 
 function initialCharacter() {
   return {
@@ -291,6 +344,207 @@ function normalizeWarehouseItem(item) {
   return { ...item, itemTmpl: item.itemTmpl || {} };
 }
 
+function emptySaleAttributes() {
+  return Object.fromEntries(SALE_ATTRIBUTES.map((name) => [name, 0]));
+}
+
+function normalizeSaleAttribute(name) {
+  return name.includes('_') ? name.toLowerCase().replace(/_([a-z])/g, (_, letter) => letter.toUpperCase()) : name;
+}
+
+function addSaleAttribute(attributes, name, value) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return;
+  const attribute = normalizeSaleAttribute(name);
+  if (attribute === 'allAtk' || attribute === 'allDef') {
+    const suffix = attribute === 'allAtk' ? 'Atk' : 'Def';
+    for (const element of ['ice', 'fire', 'poison', 'holy']) attributes[`${element}${suffix}`] += value;
+  } else if (Object.hasOwn(attributes, attribute)) {
+    attributes[attribute] += value;
+  }
+}
+
+function bloodJadeLevel(equipment, name) {
+  const templateId = Number(equipment.tmplId ?? equipment.equipTmpl?.id);
+  if (!BLOOD_JADE_EQUIPMENT.has(templateId)) return 0;
+  const level = equipment.bloodJade?.[name];
+  return Number.isInteger(level) && level >= 1 && level <= 3 ? level : 0;
+}
+
+function appraisalScores(value) {
+  if (!value) return { extScore: 0, intScore: 0 };
+  try {
+    const parsed = typeof value === 'string' ? JSON.parse(value) : value;
+    return {
+      extScore: Number(parsed.extScore || parsed.ext_score || 0),
+      intScore: Number(parsed.intScore || parsed.int_score || 0),
+    };
+  } catch {
+    return { extScore: 0, intScore: 0 };
+  }
+}
+
+function addSaleEquipmentAttributes(attributes, equipment, gemInfos) {
+  if (!equipment?.equipTmpl) return;
+  try {
+    const baseStats = typeof equipment.equipTmpl.baseStats === 'string'
+      ? JSON.parse(equipment.equipTmpl.baseStats || '{}')
+      : equipment.equipTmpl.baseStats || {};
+    const enhancementRate = ENHANCEMENT_RATES[equipment.enhanceLevel || 0] || 0;
+
+    for (const [name, value] of Object.entries(baseStats)) {
+      const numericValue = typeof value === 'number' ? value : Number(value) || 0;
+      const enhancedValue = Math.round(numericValue * (1 + enhancementRate / 100 + (equipment.inscribed ? 0.1 : 0)));
+      const templateId = Number(equipment.tmplId ?? equipment.equipTmpl.id);
+      const finalValue = templateId === 11200001 && ['critRate', 'crit_rate'].includes(name)
+        ? Math.min(15, enhancedValue)
+        : enhancedValue;
+      addSaleAttribute(attributes, name, finalValue);
+    }
+
+    if (equipment.extraStats) {
+      const extraStats = typeof equipment.extraStats === 'string'
+        ? JSON.parse(equipment.extraStats)
+        : equipment.extraStats;
+      for (const [name, value] of Object.entries(extraStats)) {
+        if (typeof value === 'number') {
+          addSaleAttribute(attributes, name, Math.round(value * (1 + bloodJadeLevel(equipment, name) * 0.1)));
+        }
+      }
+    }
+
+    if (equipment.gemSlots && gemInfos) {
+      const gemSlots = typeof equipment.gemSlots === 'string'
+        ? JSON.parse(equipment.gemSlots)
+        : equipment.gemSlots;
+      if (Array.isArray(gemSlots)) {
+        for (const gemId of gemSlots) {
+          if (gemId <= 0) continue;
+          const gem = gemInfos.get(gemId);
+          const name = gem && GEM_ATTRIBUTES[gem.subType];
+          if (!name) continue;
+          const attribute = normalizeSaleAttribute(name);
+          if (Object.hasOwn(attributes, attribute)) attributes[attribute] += gem.value || 0;
+        }
+      }
+    }
+
+    const appraisal = appraisalScores(equipment.appraisalStats);
+    const requiredLevel = equipment.equipTmpl.reqLevel ?? 1;
+    if (equipment.isAppraisal && [1, 12].includes(equipment.equipTmpl.slotType) && requiredLevel >= 50) {
+      const baseExternalAttack = Number(baseStats.ext_atk ?? baseStats.extAtk ?? 0);
+      const baseInternalAttack = Number(baseStats.int_atk ?? baseStats.intAtk ?? 0);
+      attributes.extAtk += Math.round(baseExternalAttack * (appraisal.extScore || 0) / 10000);
+      attributes.intAtk += Math.round(baseInternalAttack * (appraisal.intScore || 0) / 10000);
+    }
+  } catch {
+    // The bundle skips remaining stats for one malformed equipment row.
+  }
+}
+
+function equipmentSalePower(equipment, gemInfos) {
+  if (!equipment?.equipTmpl) return 0;
+  const attributes = emptySaleAttributes();
+  addSaleEquipmentAttributes(attributes, equipment, gemInfos);
+  return Math.floor(attributes.hp * 0.3 + attributes.mp * 0.2 + (attributes.extAtk + attributes.intAtk) * 4 +
+    (attributes.extDef + attributes.intDef) * 3 + (attributes.critRate + attributes.precision) * 5 +
+    (attributes.critDef + attributes.avoidance) * 3 +
+    (attributes.iceAtk + attributes.fireAtk + attributes.poisonAtk + attributes.holyAtk) * 2 +
+    (attributes.iceDef + attributes.fireDef + attributes.poisonDef + attributes.holyDef) * 1.5);
+}
+
+function hasEnhancedOrGemmed(equipment) {
+  if (equipment.enhanceLevel && equipment.enhanceLevel > 0) return true;
+  if (!equipment.gemSlots) return false;
+  try {
+    const gemSlots = typeof equipment.gemSlots === 'string' ? JSON.parse(equipment.gemSlots) : equipment.gemSlots;
+    return Array.isArray(gemSlots) && gemSlots.some((gemId) => Number(gemId) > 0);
+  } catch {
+    return false;
+  }
+}
+
+function protectsPotentialUpgrade(equipment, settings, gemInfos, equipped) {
+  if (settings.protectPotentialUpgrades === false) return false;
+  const worn = equipped.find((item) => item.equipTmpl?.slotType === equipment.equipTmpl?.slotType);
+  if (!worn) return true;
+  const candidateAttributes = emptySaleAttributes();
+  const wornAttributes = emptySaleAttributes();
+  addSaleEquipmentAttributes(candidateAttributes, equipment, gemInfos);
+  addSaleEquipmentAttributes(wornAttributes, worn, gemInfos);
+  return PROTECTED_UPGRADE_ATTRIBUTES.some((name) => candidateAttributes[name] > wornAttributes[name] * 1.1);
+}
+
+function qualifiesForAutoSale(equipment, settings, gemInfos, equipped) {
+  if (!settings.enabled || equipment.isEquipped || (equipment.equipTmpl?.price ?? 0) <= 0 ||
+      settings.protectEnhancedOrGemmed && hasEnhancedOrGemmed(equipment)) return false;
+
+  const quality = equipment.quality ?? equipment.equipTmpl?.qualityBase ?? 1;
+  if (quality >= 4 || (equipment.starLevel ?? 0) > 0 ||
+      settings.protectBlueOrHigher && quality >= 3 || settings.protectAppraised && equipment.isAppraisal) return false;
+  if (protectsPotentialUpgrade(equipment, settings, gemInfos, equipped)) return false;
+
+  const levelEnabled = settings.byLevelEnabled, powerEnabled = settings.byPowerEnabled;
+  if (!levelEnabled && !powerEnabled) return false;
+  const levelEligible = levelEnabled ? (equipment.equipTmpl?.reqLevel ?? 0) <= settings.maxLevel : false;
+  const powerEligible = powerEnabled ? equipmentSalePower(equipment, gemInfos) <= settings.maxPower : false;
+  if (levelEnabled && powerEnabled) {
+    return settings.sellCondition === 'and' ? levelEligible && powerEligible : levelEligible || powerEligible;
+  }
+  return levelEnabled ? levelEligible : powerEligible;
+}
+
+function autoSaleSettings(role) {
+  if (!role?.settings) return { ...AUTO_SELL_DEFAULTS };
+  try {
+    const saved = JSON.parse(role.settings);
+    return { ...AUTO_SELL_DEFAULTS, ...(saved.autoSell || {}) };
+  } catch {
+    return { ...AUTO_SELL_DEFAULTS };
+  }
+}
+
+function snapshotMutableState(state, data) {
+  const character = { ...state.character };
+  if (data.maps) {
+    character.allEquipTemplates = new Map(state.character.allEquipTemplates);
+    character.equipSets = [...state.character.equipSets];
+  } else {
+    if (data.allEquipTemplates?.length) character.allEquipTemplates = new Map(state.character.allEquipTemplates);
+    if (data.equipSets?.length) character.equipSets = [...state.character.equipSets];
+  }
+  if (data.artifactSkills?.length) {
+    character.artifactSkillConfigs = new Map(state.character.artifactSkillConfigs);
+  }
+
+  return {
+    character,
+    shop: { ...state.shop },
+    latestBattleFrame: state.latestBattleFrame,
+    battleSessionId: state.battleSessionId,
+    battleSequence: state.battleSequence,
+    isLoaded: state.isLoaded,
+    potionServerTime: state.potionServerTime,
+    pendingPotionUses: { ...state.pendingPotionUses },
+  };
+}
+
+function restoreMutableState(state, snapshot) {
+  const character = state.character;
+  Object.assign(character, snapshot.character);
+  state.character = character;
+
+  const shop = state.shop;
+  Object.assign(shop, snapshot.shop);
+  state.shop = shop;
+
+  state.latestBattleFrame = snapshot.latestBattleFrame;
+  state.battleSessionId = snapshot.battleSessionId;
+  state.battleSequence = snapshot.battleSequence;
+  state.isLoaded = snapshot.isLoaded;
+  state.potionServerTime = snapshot.potionServerTime;
+  state.pendingPotionUses = snapshot.pendingPotionUses;
+}
+
 export class GameState {
   constructor({ autoSort = true } = {}) {
     this.character = initialCharacter();
@@ -302,6 +556,7 @@ export class GameState {
     this.autoSort = autoSort;
     this.potionServerTime = 0;
     this.pendingPotionUses = {};
+    this.autoSaleGuardUntil = 0;
     this.recomputeAttributes();
   }
 
@@ -328,6 +583,11 @@ export class GameState {
     this.potionServerTime = 0;
     this.pendingPotionUses = {};
     this.recomputeAttributes();
+  }
+
+  resetForLogin() {
+    this.clearCharacterData();
+    this.autoSaleGuardUntil = 0;
   }
 
   updatePotionCooldowns(snapshot) {
@@ -376,6 +636,18 @@ export class GameState {
   }
 
   setCharacterData(data) {
+    if (!data) return false;
+
+    const snapshot = snapshotMutableState(this, data);
+    try {
+      return this.applyCharacterData(data);
+    } catch (error) {
+      restoreMutableState(this, snapshot);
+      throw error;
+    }
+  }
+
+  applyCharacterData(data) {
     if (!data) return false;
 
     if (this.character.role?.id !== data.role?.id) this.clearCharacterData();
@@ -470,6 +742,20 @@ export class GameState {
     );
   }
 
+  autoSellAfterReward() {
+    const settings = autoSaleSettings(this.character.role);
+    const now = Date.now();
+    if (!settings.enabled || !settings.autoSellOnDrop || now < this.autoSaleGuardUntil) return undefined;
+
+    const equipments = this.character.equipments;
+    const equipped = equipments.filter((item) => item.isEquipped);
+    const candidates = equipments.filter((item) => qualifiesForAutoSale(item, settings, this.character.gemInfos, equipped));
+    if (!candidates.length) return undefined;
+
+    this.autoSaleGuardUntil = now + 600;
+    return { type: 'SHOP_SELL_BATCH', payload: { roleEquipIds: candidates.map((item) => item.id) } };
+  }
+
   receive(packet) {
     if (!packet || typeof packet !== 'object') return undefined;
     const { type, data } = packet;
@@ -491,8 +777,9 @@ export class GameState {
       return undefined;
     }
     if (type === 'COMBAT_REWARD') {
-      if (packet.success && data?.roleInfo) this.setCharacterData(data.roleInfo);
-      return undefined;
+      if (!packet.success) return undefined;
+      if (data?.roleInfo) this.setCharacterData(data.roleInfo);
+      return this.autoSellAfterReward();
     }
     if (type === 'INVENTORY_UPDATED') {
       if (packet.success && data?.role?.id === this.character.role?.id) this.setCharacterData(data);
@@ -533,12 +820,37 @@ export class GameState {
       return undefined;
     }
 
+    if (type === 'FASHION_RESPONSE') {
+      const roleInfo = data?.roleInfo;
+      const incomingRoleId = roleInfo?.role?.id;
+      const currentRoleId = this.character.role?.id;
+      if (incomingRoleId != null && currentRoleId != null && incomingRoleId === currentRoleId) {
+        this.setCharacterData(roleInfo);
+      }
+      return undefined;
+    }
+
+    if (type === 'MOUNT_RESPONSE') {
+      const role = data?.roleInfo?.role;
+      if (packet.success && role?.id != null && this.character.role && role.id === this.character.role.id) {
+        Object.assign(this.character.role, role);
+      }
+      return undefined;
+    }
+
     const snapshotResponse = SNAPSHOT_RESPONSE_TYPES.has(type) && packet.success && data;
-    const unconditionalSnapshot = /^(GEM_DRILL|GEM_INLAY|GEM_SYNTH|GEM_REMOVE|GEM_POLISH)_RESPONSE$/.test(type) ||
+    const unconditionalSnapshot = DATA_SNAPSHOT_RESPONSE_TYPES.has(type) ||
+      /^(GEM_DRILL|GEM_INLAY|GEM_SYNTH|GEM_REMOVE|GEM_POLISH)_RESPONSE$/.test(type) ||
       /^SMITHY_.*_RESPONSE$/.test(type) && type !== 'SMITHY_FORGE_PREVIEW_RESPONSE' ||
       type === 'CRAFT_EQUIP_RESPONSE' || type === 'YUCI_EXCHANGE_RESPONSE';
     if (snapshotResponse || unconditionalSnapshot && data) this.setCharacterData(data);
-    else if (data?.roleInfo && (ROLE_INFO_ALWAYS_TYPES.has(type) || packet.success)) this.setCharacterData(data.roleInfo);
+    else if (data?.roleInfo && (ROLE_INFO_ALWAYS_TYPES.has(type) || ROLE_INFO_SUCCESS_TYPES.has(type) && packet.success)) {
+      const incomingRoleId = data.roleInfo.role?.id;
+      const currentRoleId = this.character.role?.id;
+      if (incomingRoleId != null && (currentRoleId == null || incomingRoleId === currentRoleId)) {
+        this.setCharacterData(data.roleInfo);
+      }
+    }
     return undefined;
   }
 }
