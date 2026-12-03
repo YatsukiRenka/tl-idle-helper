@@ -123,6 +123,10 @@ import { TLRuntime } from '../core/runtime.mjs';
           TLRuntime.writeStorage(KEY, { ...cache, dialogVersion: cache.version });
         this.onChange();
       }
+      // Whether a reload is due to start a newer installed version.
+      applyDue(now) {
+        return shouldApply(TLRuntime.readStorage(KEY, {}), this.currentVersion, now);
+      }
       markApply(now) {
         const cache = TLRuntime.readStorage(KEY, {});
         cache.applyTries = cache.applyVersion === cache.version ? cache.applyTries + 1 : 1;

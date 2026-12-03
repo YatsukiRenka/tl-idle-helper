@@ -1,5 +1,6 @@
 import { TLPolicy } from '../core/policy.mjs';
 import { TLRuntime } from '../core/runtime.mjs';
+import './page-host.mjs';
 import { TLUpdates } from './updates.mjs';
 import { TLPanel } from './panel.mjs';
 

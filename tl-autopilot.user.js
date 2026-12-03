@@ -4927,6 +4927,32 @@
       PREFIX = 'tl-autopilot-v1',
       CONFIG = PREFIX + ':config',
       RUNNING = PREFIX + ':running';
+    // Storage that lives as long as the process.
+    function memoryStorage() {
+      const data = new Map();
+      return {
+        getItem: (key) => (data.has(String(key)) ? data.get(String(key)) : null),
+        setItem: (key, value) => void data.set(String(key), String(value)),
+        removeItem: (key) => void data.delete(String(key)),
+        key: (index) => [...data.keys()][index] ?? null,
+        get length() { return data.size; },
+      };
+    }
+    // What the core needs from the place it runs in. The game page installs its own (src/browser/page-host.mjs);
+    // without it, storage is kept in memory and nothing outside the script is touched.
+    let host = {
+      storage: memoryStorage(), // the site's storage, in the shape of localStorage
+      session: memoryStorage(), // storage of this tab only, in the shape of sessionStorage
+      indexedDB: null, // an IDBFactory for the full log history, with its IDBKeyRange
+      IDBKeyRange: null,
+      locks: null, // a LockManager, to keep the tab from sleeping
+      site: '', // host:port of the game site, written into exports
+      reload() {}, // reloads the game
+      onExit() {}, // onExit(fn): fn runs when the page or the process goes away
+      watch() {}, // watch(controller): user input and visibility of the page
+      market() { return null; }, // market(controller): the market and bag scoring of the page
+    };
+    const useHost = (next) => { host = next; };
     const conflictDocuments = new WeakSet();
     function showConflictNotice(win, doc) {
       const id = 'tl-idle-helper-conflict';
@@ -4993,7 +5019,7 @@
     ]);
     const readStorage = (key, fallback) => {
       try {
-        return P.parse(localStorage.getItem(key), fallback);
+        return P.parse(host.storage.getItem(key), fallback);
       } catch {
         return fallback;
       }
@@ -5003,12 +5029,12 @@
       // While a full import runs, in-memory data and settings must not overwrite the merged keys.
       if (storageBlocked || restoringData && P.transferKey(key.slice(PREFIX.length + 1))) return;
       try {
-        localStorage.setItem(key, JSON.stringify(value));
+        host.storage.setItem(key, JSON.stringify(value));
       } catch {}
     };
     function tabRoleHint() {
       try {
-        const id = Number(sessionStorage.getItem(PREFIX + ':role'));
+        const id = Number(host.session.getItem(PREFIX + ':role'));
         return Number.isSafeInteger(id) && id > 0 ? id : 0;
       } catch { return 0; }
     }
@@ -5049,10 +5075,10 @@
     }
     function clearRoleConfigs() {
       if (storageBlocked) return;
-      for (let index = localStorage.length - 1; index >= 0; index--) {
-        const key = localStorage.key(index);
+      for (let index = host.storage.length - 1; index >= 0; index--) {
+        const key = host.storage.key(index);
         if (key?.startsWith(CONFIG + ':') && /^\d+$/.test(key.slice(CONFIG.length + 1)))
-          localStorage.removeItem(key);
+          host.storage.removeItem(key);
       }
     }
     function shouldResume(prefs, id) {
@@ -5087,7 +5113,7 @@
         )
         .replace(/\bBearer\s+[A-Za-z0-9_.\/+\-=]+/gi, 'Bearer [redacted]')
         .slice(0, 260);
-    function createLogStore(factory = typeof indexedDB === 'undefined' ? null : indexedDB) {
+    function createLogStore(factory = host.indexedDB, KeyRange = host.IDBKeyRange) {
       let database = null, opening = null;
       const transaction = (mode, run) => new Promise((resolve, reject) => {
         if (storageBlocked && mode === 'readwrite') return resolve();
@@ -5148,7 +5174,7 @@
         },
         prune(cutoff) {
           return transaction('readwrite', (store) => {
-            const request = store.index('at').openCursor(IDBKeyRange.upperBound(cutoff, true));
+            const request = store.index('at').openCursor(KeyRange.upperBound(cutoff, true));
             request.onsuccess = () => {
               const cursor = request.result;
               if (cursor) { cursor.delete(); cursor.continue(); }
@@ -5178,7 +5204,7 @@
               // Released as soon as it is granted if it was turned off before that.
               const { promise, resolve } = Promise.withResolvers();
               release = resolve;
-              navigator.locks.request(name, { mode: 'shared' }, () => promise).catch(() => {
+              host.locks.request(name, { mode: 'shared' }, () => promise).catch(() => {
                 held = false;
               });
               held = true;
@@ -5195,7 +5221,7 @@
           return held;
         },
         get supported() {
-          return typeof navigator !== 'undefined' && typeof navigator.locks?.request === 'function';
+          return typeof host.locks?.request === 'function';
         },
       };
     }
@@ -8310,7 +8336,7 @@
       const previous = controller.roleHint;
       controller.roleHint = id;
       if (previous !== id) controller.loadRoleData?.(id, previous);
-      try { sessionStorage.setItem(PREFIX + ':role', String(id)); } catch {}
+      try { host.session.setItem(PREFIX + ':role', String(id)); } catch {}
       if (controller.prefs?.roleConfig === 'per-role' && controller.configRole !== id) loadRoleConfig(controller, id);
       if (!controller.provisionalResume) return;
       controller.provisionalResume = false;
@@ -8414,7 +8440,7 @@
         this.bridge.pressure = (maps) => this.stats?.pressure((id) => P.farmMap(P.array(maps).find((m) => P.num(m.id) === id)));
         this.bridge.petShare = (maps) => this.stats?.petShare((id) => P.farmMap(P.array(maps).find((m) => P.num(m.id) === id)));
         this.bridge.channelTicks = (maps) => this.stats?.channelTicks((id) => P.farmMap(P.array(maps).find((m) => P.num(m.id) === id)));
-        window.addEventListener('pagehide', () => {
+        host.onExit(() => {
           if (storageBlocked) return;
           this.stats?.flush();
           this.mapRates?.flush();
@@ -8442,7 +8468,7 @@
             : '计时器：主线程（Worker 不可用，后台会降频）',
         );
         this.installInteractionPause();
-        this.market = new MarketScore(this);
+        this.market = host.market(this);
       }
       ensureStats(id) {
         this.ensureGearState(id);
@@ -8691,21 +8717,9 @@
         this.saveGearState();
         this.updateGearCheck(after, now);
       }
+      // The host sets manualUntil while the player works the game, and ticks when the page shows again.
       installInteractionPause() {
-        this.warehouseShortcuts ||= new WarehouseShortcuts(this);
-        this.warehouseShortcuts.start();
-        for (const type of ['pointerdown', 'keydown'])
-          document.addEventListener(
-            type,
-            (e) => {
-              if (e.isTrusted && !e.composedPath().some((el) => el?.id === 'tl-autopilot-host' || el?.id === 'tl-disguise-host'))
-                this.manualUntil = Math.max(this.manualUntil, Date.now() + 5000);
-            },
-            true,
-          );
-        document.addEventListener('visibilitychange', () => {
-          if (this.enabled) this.tick().catch(() => {});
-        });
+        host.watch(this);
       }
       log(text, level = 'info') {
         const at = Date.now(), entry = {
@@ -8853,13 +8867,13 @@
         const queued = this.logQueue.toReversed();
         const logs = this.logDatabaseOn ? P.logPrune([...queued, ...await this.logStore.read()], this.prefs.logs.keepDays) : [];
         return { format: 'tl-autopilot-full', formatVersion: 1, script: this.status().version,
-          exportedAt: Date.now(), host: location.host, roleId: roleTag(this), config, data: this.storageSnapshot(), logs };
+          exportedAt: Date.now(), host: host.site, roleId: roleTag(this), config, data: this.storageSnapshot(), logs };
       }
       // The stored keys a full export carries, without the prefix.
       storageSnapshot() {
         const data = Object.create(null), prefix = PREFIX + ':';
-        for (let index = 0; index < localStorage.length; index++) {
-          const key = localStorage.key(index);
+        for (let index = 0; index < host.storage.length; index++) {
+          const key = host.storage.key(index);
           if (!key?.startsWith(prefix) || !P.transferKey(key.slice(prefix.length))) continue;
           const value = readStorage(key, undefined);
           if (value !== undefined) data[key.slice(prefix.length)] = value;
@@ -8882,7 +8896,7 @@
         restoringData = true;
         try {
           for (const [key, value] of Object.entries(data)) {
-            if (P.transferKey(key)) localStorage.setItem(PREFIX + ':' + key, JSON.stringify(value));
+            if (P.transferKey(key)) host.storage.setItem(PREFIX + ':' + key, JSON.stringify(value));
           }
           await this.mergeTransferLogs(logs);
           this.log('已导入全量配置');
@@ -8893,7 +8907,7 @@
         } finally { restoringData = false; }
       }
       reloadPage() {
-        location.reload();
+        host.reload();
       }
       async exportLogs() {
         await this.logReady;
@@ -9113,7 +9127,7 @@
         const lease = readStorage(this.leaseKey(), null);
         if (lease?.id === this.id)
           try {
-            localStorage.removeItem(this.leaseKey());
+            host.storage.removeItem(this.leaseKey());
           } catch {}
       }
       async start() {
@@ -10507,15 +10521,14 @@
       maybeApplyUpdate(now) {
         // The state snapshot is costly, so the tower check comes last: only when an update is due.
         if (P.arenaRush(this.prefs, now) || !this.prefs.updates.autoApply || !this.enabled || !this.prefs.resumeAfterReload ||
-          this.activity || this.arenaPending || !this.updates || !TLUpdates.shouldApply(
-            readStorage(TLUpdates.KEY, {}), this.updates.currentVersion, now) ||
+          this.activity || this.arenaPending || !this.updates?.applyDue(now) ||
           P.num(this.bridge.state()?.role.mapId) === 20070) return false;
         // Whether Tampermonkey has installed the new version is not visible from here, so a reload is
         // tried once at once, then every 6 hours, 5 times per version.
         this.updates.markApply(now);
         saveRunning(this, true);
         this.log('发现新版本 v' + this.updates.status().latestVersion + '，刷新页面以启用');
-        location.reload();
+        host.reload();
         return true;
       }
       maybeReload(now) {
@@ -10540,7 +10553,7 @@
         saveRunning(this, true);
         this.log(message, 'warning');
         this.reloading = true;
-        location.reload();
+        host.reload();
         return true;
       }
     }
@@ -11038,9 +11051,40 @@
     const arraySafe = (v) => (Array.isArray(v) ? v : []);
     return {
       petRootRank, PetLevelButton, MarketSellTools, WarehouseShortcuts, Filler, Stats, MapRates, statsNumber, statsDuration, requestAllowed, matchesResponse, mergeTargets, Controller, Bridge, MarketScore, ALLOWED, PREFIX, readStorage, writeStorage, taggedKey, readTagged, saveConfigField, day, safeMessage, createTicker, createKeepAwake, createLogStore, showConflictNotice, createPaintScheduler, scoringState, copy,
+      useHost, memoryStorage,
     };
   })();
   if (typeof module !== 'undefined' && module.exports) module.exports.TLRuntime = TLRuntime;
+
+  // The game page as the core's host. The getters read the page's objects on every use.
+  TLRuntime.useHost({
+    get storage() { return localStorage; },
+    get session() { return sessionStorage; },
+    get indexedDB() { return typeof indexedDB === 'undefined' ? null : indexedDB; },
+    get IDBKeyRange() { return typeof IDBKeyRange === 'undefined' ? null : IDBKeyRange; },
+    get locks() { return typeof navigator === 'undefined' ? undefined : navigator.locks; },
+    get site() { return location.host; },
+    reload() { location.reload(); },
+    onExit(fn) { window.addEventListener('pagehide', fn); },
+    // The player's own clicks and keys hold the autopilot back for 5 seconds; a page shown again ticks at once.
+    watch(controller) {
+      controller.warehouseShortcuts ||= new TLRuntime.WarehouseShortcuts(controller);
+      controller.warehouseShortcuts.start();
+      for (const type of ['pointerdown', 'keydown'])
+        document.addEventListener(
+          type,
+          (e) => {
+            if (e.isTrusted && !e.composedPath().some((el) => el?.id === 'tl-autopilot-host' || el?.id === 'tl-disguise-host'))
+              controller.manualUntil = Math.max(controller.manualUntil, Date.now() + 5000);
+          },
+          true,
+        );
+      document.addEventListener('visibilitychange', () => {
+        if (controller.enabled) controller.tick().catch(() => {});
+      });
+    },
+    market(controller) { return new TLRuntime.MarketScore(controller); },
+  });
 
   ('use strict');
   const TLUpdates = (() => {
@@ -11164,6 +11208,10 @@
         if (valid(cache.version) && (version === undefined || version === cache.version))
           TLRuntime.writeStorage(KEY, { ...cache, dialogVersion: cache.version });
         this.onChange();
+      }
+      // Whether a reload is due to start a newer installed version.
+      applyDue(now) {
+        return shouldApply(TLRuntime.readStorage(KEY, {}), this.currentVersion, now);
       }
       markApply(now) {
         const cache = TLRuntime.readStorage(KEY, {});
