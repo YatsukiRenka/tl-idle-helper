@@ -1,12 +1,13 @@
 // Builds tl-autopilot.user.js from src/: the userscript header, then every module inside one function scope.
 // Usage: node build.js          writes tl-autopilot.user.js
 //        node build.js --check  exits with 1 when tl-autopilot.user.js is out of date
-'use strict';
-const fs = require('node:fs');
-const path = require('node:path');
-const vm = require('node:vm');
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
 
-const ROOT = __dirname;
+const FILE = fileURLToPath(import.meta.url);
+const ROOT = path.dirname(FILE);
 const OUTPUT = path.join(ROOT, 'tl-autopilot.user.js');
 const HEADER = 'src/header.js';
 // Load order. While it is being evaluated, a module may only use the modules above it.
@@ -46,7 +47,7 @@ function bundle(root = ROOT) {
   return text;
 }
 
-if (require.main === module) {
+if (import.meta.main ?? (process.argv[1] && path.resolve(process.argv[1]) === FILE)) {
   const text = bundle();
   if (process.argv.includes('--check')) {
     if (fs.readFileSync(OUTPUT, 'utf8') !== text) {
@@ -60,4 +61,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { bundle, MODULES };
+export { bundle, MODULES };

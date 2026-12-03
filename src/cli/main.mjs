@@ -4,18 +4,19 @@ import { readFileSync, realpathSync } from 'node:fs';
 import { createInterface } from 'node:readline/promises';
 import { StringDecoder } from 'node:string_decoder';
 import { parseArgs } from 'node:util';
-import { Worker } from 'node:worker_threads';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pathToFileURL } from 'node:url';
 import { addAccount, assertUniqueAccounts, findAccount, readAccounts, removeAccount, selectAccount, setAccount } from '../node/accounts.mjs';
 import { resolveHome } from '../node/home.mjs';
 import { LINUXDO_USERSCRIPT_URL, receiveLinuxDoLogin } from './linuxdo.mjs';
 import { createSupervisor, workerError } from './supervisor.mjs';
 import { normalizeConfigImportPath } from './config-import.mjs';
+import { spawnAccountWorker } from './worker-entry.mjs';
+import { runClient } from './client.mjs';
 
-const packageFile = fileURLToPath(new URL('../../package.json', import.meta.url));
-const cliVersion = JSON.parse(readFileSync(packageFile, 'utf8')).version || '0.0.0';
-const workerUrl = new URL('../node/worker.mjs', import.meta.url);
+const cliVersion = typeof __TL_CLI_VERSION__ === 'undefined'
+  ? JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')).version || '0.0.0'
+  : __TL_CLI_VERSION__;
 const sites = new Set(['tl', 'tl2', 'tl3']);
 const optionNames = ['help', 'version', 'site', 'username', 'name', 'yes', 'purge', 'autostart', 'relogin-after', 'linuxdo', 'no-browser'];
 
@@ -462,7 +463,7 @@ export async function main(args = process.argv.slice(2), io = {
   process,
   env: process.env,
 }, { linuxDoLogin = receiveLinuxDoLogin, spawnWorker,
-  spawnImportWorker = (options) => new Worker(workerUrl, options), renderClient } = {}) {
+  spawnImportWorker = spawnAccountWorker, renderClient } = {}) {
   try {
     const { values, positionals } = parseCommandLine(args);
     if (values.help) {
@@ -482,7 +483,6 @@ export async function main(args = process.argv.slice(2), io = {
       const home = resolveHome(io.env);
       const accounts = await readAccounts(home);
       assertUniqueAccounts(accounts);
-      const { runClient } = await import('./client.mjs');
       return await runClient(accounts, home, io, { linuxDoLogin, spawnWorker, renderClient });
     }
 

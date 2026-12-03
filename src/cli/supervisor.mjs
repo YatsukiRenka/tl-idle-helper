@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { Worker } from 'node:worker_threads';
+import { spawnAccountWorker } from './worker-entry.mjs';
 
-const workerUrl = new URL('../node/worker.mjs', import.meta.url);
 const stableOnlineMs = 10 * 60 * 1000;
 
 export function workerError(account, value) {
@@ -10,7 +9,7 @@ export function workerError(account, value) {
 }
 
 export function createSupervisor(home, {
-  spawnWorker = (options) => new Worker(workerUrl, options),
+  spawnWorker = spawnAccountWorker,
   keepOpen = false,
   onSpawn = () => {},
   onMessage = () => {},

@@ -1,0 +1,167 @@
+name: CLI Release
+
+on:
+  push:
+    tags:
+      - 'cli-v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.platform }} ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            platform: win32
+            arch: x64
+            asset: tl-win32-x64.exe
+          - runner: ubuntu-latest
+            platform: linux
+            arch: x64
+            asset: tl-linux-x64
+            bundle: true
+          - runner: ubuntu-24.04-arm
+            platform: linux
+            arch: arm64
+            asset: tl-linux-arm64
+          - runner: macos-latest
+            platform: darwin
+            arch: arm64
+            asset: tl-darwin-arm64
+          - runner: macos-15-intel
+            platform: darwin
+            arch: x64
+            asset: tl-darwin-x64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Build Node bundle
+        run: npm run bundle:cli
+
+      - name: Smoke test Node bundle
+        run: npm run smoke:cli
+
+      - name: Build single executable
+        run: npm run sea:cli
+
+      - name: Smoke test single executable
+        run: npm run smoke:cli -- --sea
+
+      - name: Upload single executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error
+
+      - name: Upload Node bundle
+        if: matrix.bundle == true
+        uses: actions/upload-artifact@v4
+        with:
+          name: cli-tl.mjs
+          path: dist/tl.mjs
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cli-v') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create release and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          version="${tag#cli-v}"
+          notes="docs/cli-release-notes/${version}.md"
+          (cd release-assets && sha256sum tl* > SHA256SUMS)
+
+          if [[ -f "$notes" ]]; then
+            gh release create "$tag" release-assets/* \
+              --verify-tag \
+              --latest=false \
+              --title "命令行版 ${version}" \
+              --notes-file "$notes"
+          else
+            gh release create "$tag" release-assets/* \
+              --verify-tag \
+              --latest=false \
+              --title "命令行版 ${version}" \
+              --notes ""
+          fi
+
+  npm:
+    needs: build
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cli-v') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check npm token
+        id: npm-token
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        shell: bash
+        run: |
+          if [[ -z "$NPM_TOKEN" ]]; then
+            echo 'available=false' >> "$GITHUB_OUTPUT"
+            echo '::notice::NPM_TOKEN is absent. Skipping npm publish.'
+          else
+            echo 'available=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.npm-token.outputs.available == 'true'
+
+      - uses: actions/setup-node@v4
+        if: steps.npm-token.outputs.available == 'true'
+        with:
+          node-version: '22'
+          registry-url: https://registry.npmjs.org
+
+      - name: Install dependencies
+        if: steps.npm-token.outputs.available == 'true'
+        run: npm ci --ignore-scripts
+
+      - name: Verify package version matches tag
+        if: steps.npm-token.outputs.available == 'true'
+        shell: bash
+        run: |
+          tag_version="${GITHUB_REF_NAME#cli-v}"
+          package_version="$(node -p "JSON.parse(require('node:fs').readFileSync('package.json', 'utf8')).version")"
+          if [[ "$tag_version" != "$package_version" ]]; then
+            echo "Tag version ${tag_version} does not match package version ${package_version}." >&2
+            exit 1
+          fi
+
+      - name: Publish package
+        if: steps.npm-token.outputs.available == 'true'
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --provenance --access public
