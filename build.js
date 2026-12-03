@@ -12,7 +12,7 @@ const HEADER = 'src/header.js';
 // Load order. While it is being evaluated, a module may only use the modules above it.
 const MODULES = [
   'src/core/policy.mjs', 'src/core/runtime.mjs',
-  'src/browser/page-host.mjs', 'src/browser/updates.mjs', 'src/browser/panel.mjs', 'src/browser/main.mjs',
+  'src/browser/page.mjs', 'src/browser/page-host.mjs', 'src/browser/updates.mjs', 'src/browser/panel.mjs', 'src/browser/main.mjs',
 ];
 
 const IMPORT = /^import (\{[\w, ]+\} from )?'\.{1,2}\/[\w./-]+\.mjs';$/;

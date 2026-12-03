@@ -1,5 +1,6 @@
 import { TLPolicy } from '../core/policy.mjs';
 import { TLRuntime } from '../core/runtime.mjs';
+import { TLPage } from './page.mjs';
 import './page-host.mjs';
 import { TLUpdates } from './updates.mjs';
 import { TLPanel } from './panel.mjs';
@@ -12,14 +13,14 @@ import { TLPanel } from './panel.mjs';
     window.top === window
   ) {
     if (window.__TL_AUTOPILOT_INSTALLED__) {
-      TLRuntime.showConflictNotice(window, document);
+      TLPage.showConflictNotice(window, document);
       return;
     }
     window.__TL_AUTOPILOT_INSTALLED__ = true;
     const controller = new TLRuntime.Controller();
     controller.updates = new TLUpdates.Checker(controller);
     const panel = new TLPanel.Panel(controller);
-    controller.filler = new TLRuntime.Filler(controller);
+    controller.filler = new TLPage.Filler(controller);
     controller.filler.start();
     controller.updates.onChange = () => controller.paint();
     controller.updates.start();

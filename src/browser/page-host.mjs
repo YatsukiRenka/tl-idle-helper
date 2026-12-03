@@ -1,4 +1,5 @@
 import { TLRuntime } from '../core/runtime.mjs';
+import { TLPage } from './page.mjs';
 
   // The game page as the core's host. The getters read the page's objects on every use.
   TLRuntime.useHost({
@@ -12,7 +13,7 @@ import { TLRuntime } from '../core/runtime.mjs';
     onExit(fn) { window.addEventListener('pagehide', fn); },
     // The player's own clicks and keys hold the autopilot back for 5 seconds; a page shown again ticks at once.
     watch(controller) {
-      controller.warehouseShortcuts ||= new TLRuntime.WarehouseShortcuts(controller);
+      controller.warehouseShortcuts ||= new TLPage.WarehouseShortcuts(controller);
       controller.warehouseShortcuts.start();
       for (const type of ['pointerdown', 'keydown'])
         document.addEventListener(
@@ -27,5 +28,6 @@ import { TLRuntime } from '../core/runtime.mjs';
         if (controller.enabled) controller.tick().catch(() => {});
       });
     },
-    market(controller) { return new TLRuntime.MarketScore(controller); },
+    market(controller) { return new TLPage.MarketScore(controller); },
+    page: TLPage.page,
   });
