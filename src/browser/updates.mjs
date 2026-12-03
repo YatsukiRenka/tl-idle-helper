@@ -1,6 +1,5 @@
 import { TLRuntime } from '../core/runtime.mjs';
 
-  ('use strict');
   const TLUpdates = (() => {
     const HOUR = 60 * 60 * 1000,
       IMPORTANT = '【重要】',

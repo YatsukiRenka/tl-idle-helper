@@ -2,7 +2,6 @@ import { TLPolicy } from '../core/policy.mjs';
 import { TLRuntime } from '../core/runtime.mjs';
 import { TLUpdates } from './updates.mjs';
 
-  ('use strict');
   const TLPanel = (() => {
     const esc = (v) =>
       String(v ?? '').replace(

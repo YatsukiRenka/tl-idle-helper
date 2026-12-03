@@ -1,6 +1,5 @@
 import { TLPolicy } from './policy.mjs';
 
-  ('use strict');
   const TLRuntime = (() => {
     const P = TLPolicy,
       PREFIX = 'tl-autopilot-v1',

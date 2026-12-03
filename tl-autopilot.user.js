@@ -4921,7 +4921,6 @@
   })();
   if (typeof module !== 'undefined' && module.exports) module.exports = TLPolicy;
 
-  ('use strict');
   const TLRuntime = (() => {
     const P = TLPolicy,
       PREFIX = 'tl-autopilot-v1',
@@ -11133,7 +11132,6 @@
     page: TLPage.page,
   });
 
-  ('use strict');
   const TLUpdates = (() => {
     const HOUR = 60 * 60 * 1000,
       IMPORTANT = '【重要】',
@@ -11330,7 +11328,6 @@
     return { Checker, compare, parseNotes, importantItems, noteItem, shouldApply, installSource, greasyForkPage, IMPORTANT, HOUR, KEY, PAGE, INSTALL, GREASYFORK_ID };
   })();
 
-  ('use strict');
   const TLPanel = (() => {
     const esc = (v) =>
       String(v ?? '').replace(
