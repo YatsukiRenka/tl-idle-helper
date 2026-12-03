@@ -238,6 +238,7 @@ async function runLocked() {
   controller.bridge.sendManual = (type, payload) => {
     monitorPersistence();
     if (persistenceError || connection.state !== 'online') return false;
+    if (type === 'COMBAT_QUEUE_SKILL' && Date.now() < Number(controller.manualUntil || 0)) return false;
     return sendManual(type, payload);
   };
   const controllerTick = controller.tick.bind(controller);
@@ -339,10 +340,22 @@ async function runLocked() {
 
   function releaseReducerSaleResponse(packet) {
     const requestId = packet?.data?.requestId ?? packet?.requestId;
-    if (packet?.type === 'SHOP_SELL_RESPONSE' && requestId == null) {
+    if (!['SHOP_SELL_RESPONSE', 'ERROR'].includes(packet?.type)) return;
+    const matches = [...reducerSaleReservations.keys()].filter((entry) =>
+      requestId != null && entry.requestId != null && String(entry.requestId) === String(requestId));
+    if (matches.length) {
+      for (const entry of matches) releaseReducerSaleReservation(entry);
+      return;
+    }
+    if (requestId != null) return;
+    if (packet.type === 'ERROR' && responseRegistry.entries.size === 1) {
       for (const entry of [...reducerSaleReservations.keys()]) releaseReducerSaleReservation(entry);
-    } else if (packet?.type === 'ERROR' && requestId == null && responseRegistry.entries.size === 1) {
-      for (const entry of [...reducerSaleReservations.keys()]) releaseReducerSaleReservation(entry);
+      return;
+    }
+    if (packet.type === 'SHOP_SELL_RESPONSE') {
+      const owned = [...reducerSaleReservations.keys()].filter((entry) =>
+        responseRegistry.soleOwner('SHOP_SELL_RESPONSE', entry));
+      if (owned.length === 1) releaseReducerSaleReservation(owned[0]);
     }
   }
 
@@ -368,8 +381,11 @@ async function runLocked() {
         .filter((item) => !item.isEquipped && !item.isLocked).map((item) => String(item.id)));
       const roleEquipIds = originalIds.filter((id) => currentCandidates.has(String(id)) && available.has(String(id)));
       if (!roleEquipIds.length) return false;
-      connection.send('SHOP_SELL_BATCH', { ...response.payload, roleEquipIds });
+      const requestId = connection.channels.size ? randomUUID() : null;
       const entry = reservation.entry;
+      entry.requestId = requestId;
+      connection.send('SHOP_SELL_BATCH', { ...response.payload, roleEquipIds,
+        ...(requestId == null ? {} : { requestId }) });
       entry.reducerAutoSale = true;
       const timeoutMs = Math.max(1, Number(connection.timings?.stageResponseTimeout) || 15_000);
       const timer = setTimeout(() => releaseReducerSaleReservation(entry), timeoutMs);
@@ -712,6 +728,7 @@ async function runLocked() {
     const noticeId = String(notice.noticeId);
     if (!noticeId || loggedNoticeIds.has(noticeId)) return;
     loggedNoticeIds.add(noticeId);
+    if (loggedNoticeIds.size > 1024) loggedNoticeIds.delete(loggedNoticeIds.values().next().value);
     const text = [notice.title, notice.body]
       .filter((part) => typeof part === 'string' || typeof part === 'number')
       .map((part) => String(part).trim()).filter(Boolean).join(' ');

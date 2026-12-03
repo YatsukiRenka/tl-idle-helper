@@ -6,6 +6,7 @@ import { displayWidth, truncateDisplay } from './ui-format.mjs';
 const html = htm.bind(React.createElement);
 
 export const ScreenActionsContext = React.createContext(null);
+export const ActionBarDividersContext = React.createContext(null);
 export const FocusContext = React.createContext(null);
 export const MouseContext = React.createContext(null);
 export const MouseLayer = React.createContext('screen');
@@ -13,17 +14,28 @@ export const HoverContext = React.createContext(null);
 const HoveredTarget = React.createContext(false);
 
 export function Panel({ title, zone, columns, rows, joinTop = false, joinBottom = false,
-  joinLeft = false, joinRight = false, omitRight = false, topLeftGlyph, bottomLeftGlyph, active, children }) {
+  joinLeft = false, joinRight = false, omitRight = false, topLeftGlyph, bottomLeftGlyph,
+  dividerAbove = false, topDividers = [], active, children }) {
   const focus = React.useContext(FocusContext);
   const zones = Array.isArray(zone) ? zone : [zone];
   const focused = active ?? Boolean(focus?.focused && !focus.overlay && zones.includes(focus.focused));
   const borderColor = focused ? 'green' : undefined;
   const width = Math.max(2, columns);
-  const innerWidth = width - Number(!joinLeft) - Number(!omitRight);
-  const heading = title && innerWidth > 2 ? ` ${truncateDisplay(title, innerWidth - 2)} ` : '';
+  const leftWidth = Number(!joinLeft);
+  const innerWidth = width - leftWidth - Number(!omitRight);
+  const dividers = [...new Set(topDividers)].map((column) => column - leftWidth)
+    .filter((column) => column >= 0 && column < innerWidth).sort((a, b) => a - b);
+  const titleWidth = dividers[0] ?? innerWidth;
+  const heading = title && titleWidth > 2 ? ` ${truncateDisplay(title, titleWidth - 2)} ` : '';
   const topLeft = joinLeft ? '' : topLeftGlyph ?? (joinTop ? '├' : '┌');
-  const topRight = omitRight ? '' : joinRight ? '┬' : joinTop ? '┤' : '┐';
-  const top = `${topLeft}${heading}${'─'.repeat(innerWidth - displayWidth(heading))}${topRight}`;
+  const topRight = omitRight ? '' : joinRight ? (dividerAbove ? '┼' : '┬') : joinTop ? '┤' : '┐';
+  let line = heading;
+  let column = displayWidth(heading);
+  for (const divider of dividers) {
+    line += `${'─'.repeat(divider - column)}┴`;
+    column = divider + 1;
+  }
+  const top = `${topLeft}${line}${'─'.repeat(innerWidth - column)}${topRight}`;
   const bottom = `${joinLeft ? '' : bottomLeftGlyph ?? '└'}${'─'.repeat(innerWidth)}${omitRight ? '' : joinRight ? '┴' : '┘'}`;
   const bodyRows = rows == null ? undefined : Math.max(0, rows - (joinBottom ? 1 : 2));
   return html`<${Box} flexDirection="column" width=${width} flexShrink=${0} overflow="hidden">
@@ -39,17 +51,25 @@ export function Panel({ title, zone, columns, rows, joinTop = false, joinBottom 
   </${Box}>`;
 }
 
-export function ScreenHeader({ title, context }) {
-  return html`<${Box} width="100%" flexShrink=${0} borderStyle="single" borderTop=${false} borderBottom=${false}>
-    <${Text} bold wrap="truncate-end">${title}${context ? ` · ${context}` : ''}</${Text}>
-  </${Box}>`;
+// Zero-based columns of the vertical dividers immediately above the action bar.
+export function useActionBarDividers(...columns) {
+  const register = React.useContext(ActionBarDividersContext);
+  const signature = columns.join(',');
+  React.useLayoutEffect(() => {
+    register?.(signature ? signature.split(',').map(Number) : []);
+  }, [register, signature]);
 }
 
-export function useScreenActions(actions) {
+export function useScreenActions(actions, target = null) {
   const register = React.useContext(ScreenActionsContext);
-  const current = React.useRef(actions);
-  current.current = actions;
-  const signature = JSON.stringify(actions.map(({ key, label, reason }) => ({ key, label, reason })));
+  const bound = actions.map((action) => {
+    const { key, label, kind, name, args } = action;
+    return { ...action, binding: JSON.stringify([key, label, kind, name, args,
+      action.target === undefined ? target : action.target]) };
+  });
+  const current = React.useRef(bound);
+  current.current = bound;
+  const signature = JSON.stringify(bound.map(({ key, label, reason, binding }) => ({ key, label, reason, binding })));
   React.useLayoutEffect(() => {
     register?.(JSON.parse(signature), current);
   }, [register, signature]);
@@ -114,7 +134,7 @@ export function useListWindow(length, selected, capacity) {
 }
 
 export function MouseTarget({ onClick, onWheel, onRightClick, hint, zone, children, ...boxProps }) {
-  const register = React.useContext(MouseContext);
+  const { register, refresh } = React.useContext(MouseContext) || {};
   const layer = React.useContext(MouseLayer);
   const hovered = React.useContext(HoverContext);
   const requestFocus = useRequestFocus();
@@ -124,8 +144,13 @@ export function MouseTarget({ onClick, onWheel, onRightClick, hint, zone, childr
   actions.current = { onClick, onRightClick, onWheel, hint, focus: zone ? () => requestFocus(zone) : null };
   React.useLayoutEffect(() => {
     if (!register) return undefined;
-    return register({ id, node, actions, layer });
-  }, [id, register, layer]);
+    const unregister = register({ id, node, actions, layer });
+    return () => {
+      unregister();
+      refresh?.();
+    };
+  }, [id, register, refresh, layer]);
+  React.useLayoutEffect(() => { refresh?.(); });
   return html`<${Box} ...${boxProps} ref=${node}>
     <${HoveredTarget.Provider} value=${hovered === id}>${children}</${HoveredTarget.Provider}>
   </${Box}>`;

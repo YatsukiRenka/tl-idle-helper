@@ -160,6 +160,9 @@ async function atomicWrite(filePath, contents) {
 export function fileLogStore(filePath, { onWarning = (message) => console.warn(message) } = {}) {
   const target = path.resolve(filePath);
   let entries = [];
+  let orderedEntries = [];
+  let orderedUnknown = [];
+  let orderedByRole = new Map();
   let nextOrder = 0;
   let revision = 0;
   let opened = false;
@@ -167,6 +170,64 @@ export function fileLogStore(filePath, { onWarning = (message) => console.warn(m
   let needsNewline = false;
   let writes = Promise.resolve();
   let writeError = null;
+
+  const compareRecords = (left, right) => left.entry.at - right.entry.at || left.order - right.order;
+  function insertOrdered(records, record) {
+    if (!records.length || compareRecords(records.at(-1), record) <= 0) {
+      records.push(record);
+      return;
+    }
+    let low = 0, high = records.length;
+    while (low < high) {
+      const middle = Math.floor((low + high) / 2);
+      if (compareRecords(record, records[middle]) < 0) high = middle;
+      else low = middle + 1;
+    }
+    records.splice(low, 0, record);
+  }
+
+  function rebuildIndexes() {
+    orderedEntries = entries.toSorted(compareRecords);
+    orderedUnknown = [];
+    orderedByRole = new Map();
+    for (const record of entries) {
+      const role = record.entry.role;
+      if (!role) {
+        orderedUnknown.push(record);
+        continue;
+      }
+      const records = orderedByRole.get(role) || [];
+      records.push(record);
+      orderedByRole.set(role, records);
+    }
+    orderedUnknown.sort(compareRecords);
+    for (const records of orderedByRole.values()) records.sort(compareRecords);
+  }
+
+  function startBefore(records, cursor) {
+    if (!cursor) return records.length - 1;
+    let low = 0, high = records.length;
+    while (low < high) {
+      const middle = Math.floor((low + high) / 2);
+      const record = records[middle];
+      if (record.entry.at < cursor.at || (record.entry.at === cursor.at && record.order < cursor.order)) low = middle + 1;
+      else high = middle;
+    }
+    return low - 1;
+  }
+
+  function pageSources(role) {
+    if (!role) return [orderedEntries];
+    return [orderedByRole.get(role) || [], orderedUnknown];
+  }
+
+  function parsePageCursor(value) {
+    if (typeof value !== 'string') return null;
+    const match = /^v1:(-?\d+(?:\.\d+)?):(\d+)$/.exec(value);
+    if (!match) return null;
+    const at = Number(match[1]), order = Number(match[2]);
+    return Number.isFinite(at) && Number.isSafeInteger(order) ? { at, order } : null;
+  }
 
   async function open() {
     if (opened) return;
@@ -201,6 +262,7 @@ export function fileLogStore(filePath, { onWarning = (message) => console.warn(m
           }
         }
         entries = loaded;
+        rebuildIndexes();
         revision++;
         needsNewline = contents.length > 0 && !hasTrailingNewline;
         if (malformedLines) {
@@ -244,6 +306,7 @@ export function fileLogStore(filePath, { onWarning = (message) => console.warn(m
       throw fileOperationError('写入日志文件', target, error);
     }
     entries = nextEntries;
+    rebuildIndexes();
     revision++;
     needsNewline = false;
   }
@@ -268,7 +331,18 @@ export function fileLogStore(filePath, { onWarning = (message) => console.warn(m
         } catch (error) {
           throw fileOperationError('写入日志文件', target, error);
         }
-        for (const { entry } of additions) entries.push({ entry, order: nextOrder++ });
+        for (const { entry } of additions) {
+          const record = { entry, order: nextOrder++ };
+          entries.push(record);
+          insertOrdered(orderedEntries, record);
+          const role = record.entry.role;
+          if (!role) insertOrdered(orderedUnknown, record);
+          else {
+            const records = orderedByRole.get(role) || [];
+            insertOrdered(records, record);
+            orderedByRole.set(role, records);
+          }
+        }
         revision++;
         needsNewline = false;
       });
@@ -277,11 +351,48 @@ export function fileLogStore(filePath, { onWarning = (message) => console.warn(m
       await open();
       await waitForWrites();
       const maximum = limit === Infinity ? Infinity : Math.max(0, Math.floor(Number(limit) || 0));
-      return entries
-        .filter((item) => visibleLog(item.entry, role) && Number.isFinite(item.entry?.at))
-        .toSorted((left, right) => right.entry.at - left.entry.at || right.order - left.order)
-        .slice(0, maximum)
-        .map((item) => ({ ...item.entry }));
+      if (maximum === 0) return [];
+      const rows = [];
+      for (let index = orderedEntries.length - 1; index >= 0; index--) {
+        const record = orderedEntries[index];
+        if (!visibleLog(record.entry, role)) continue;
+        rows.push({ ...record.entry });
+        if (rows.length >= maximum) break;
+      }
+      return rows;
+    },
+    async readPage(limit = 50, role = 0, cursor = null, predicate = null) {
+      await open();
+      await waitForWrites();
+      const maximum = Math.max(0, Math.floor(Number(limit) || 0));
+      const boundary = parsePageCursor(cursor);
+      const sources = pageSources(role);
+      const positions = sources.map((records) => startBefore(records, boundary));
+      const rows = [];
+
+      while (rows.length <= maximum) {
+        let sourceIndex = -1;
+        for (let index = 0; index < sources.length; index++) {
+          const record = sources[index][positions[index]];
+          if (!record) continue;
+          if (sourceIndex < 0 || compareRecords(record, sources[sourceIndex][positions[sourceIndex]]) > 0) {
+            sourceIndex = index;
+          }
+        }
+        if (sourceIndex < 0) break;
+        const record = sources[sourceIndex][positions[sourceIndex]--];
+        if (!predicate || predicate(record.entry)) rows.push(record);
+      }
+
+      const hasMore = rows.length > maximum;
+      if (hasMore) rows.pop();
+      const last = rows.at(-1);
+      const position = last ? `v1:${last.entry.at}:${last.order}` : cursor || null;
+      return {
+        entries: rows.map(({ entry }) => ({ ...entry })),
+        cursor: hasMore && last ? position : null,
+        position,
+      };
     },
     async summary() {
       await open();

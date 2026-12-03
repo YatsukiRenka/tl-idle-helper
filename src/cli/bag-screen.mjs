@@ -4,8 +4,8 @@ import htm from 'htm';
 import { TLPolicy } from '../core/policy.mjs';
 import { useScreenInput } from './ui.mjs';
 import { MouseTarget, Panel, Selectable, SubTabs, listMove, useFocusZone, useListWindow,
-  useRequestFocus, useRowMenu, useScreenActions, useScreenCursor } from './ui-layout.mjs';
-import { displayWidth, truncateDisplay } from './ui-format.mjs';
+  useActionBarDividers, useRequestFocus, useRowMenu, useScreenActions, useScreenCursor } from './ui-layout.mjs';
+import { displayWidth, truncateDisplay, wrapDisplay } from './ui-format.mjs';
 
 const html = htm.bind(React.createElement);
 
@@ -51,9 +51,37 @@ function occupiedGemCount(item) {
   return parseGemSlots(item).filter((hole) => hole?.present === true || Number(hole?.state ?? hole) > 0).length;
 }
 
+function hasGemSockets(item) {
+  if (item.hasGemSockets === true) return true;
+  if (Array.isArray(item.gemSlots)) return item.gemSlots.length > 0;
+  if (typeof item.gemSlots === 'string') {
+    try { return JSON.parse(item.gemSlots).length > 0; } catch { return false; }
+  }
+  return Array.isArray(item.gems) && item.gems.length > 0;
+}
+
 function isEnhancedOrGemmed(item) {
   return Boolean(item.gemmedOrEnhanced || item.hasGems || item.hasEnhancement ||
-    Number(item.enhance ?? item.enhanceLevel) > 0 || occupiedGemCount(item) > 0);
+    hasGemSockets(item) || Number(item.enhance ?? item.enhanceLevel) > 0 || occupiedGemCount(item) > 0);
+}
+
+function lockedActionReason(item, action) {
+  if (!item?.locked) return null;
+  const args = action.args || {};
+  const affectsLockedGear = ['equip', 'takeOff'].includes(action.name) ||
+    action.name === 'sellItem' && args.kind === 'gear' ||
+    action.name === 'deposit' && args.kind === 'gear' ||
+    action.name === 'withdraw' && args.kind === 'gear';
+  return affectsLockedGear ? '装备已锁定，请先按住 Shift 左键点击装备解锁' : null;
+}
+
+function itemActionReason(item, action) {
+  return action.reason || lockedActionReason(item, action) ||
+    (action.name === 'deposit' && item?.worn ? '已穿戴的装备无法存入仓库' : null);
+}
+
+function isPrintablePaste(input) {
+  return Boolean(input) && !/[\u0000-\u001f\u007f]/u.test(input);
 }
 
 function attributeText(value) {
@@ -92,26 +120,6 @@ function summaryText(value) {
   if (value.tiers) parts.push(value.tiers.map((tier) => attributeText(tier.effects || tier)).filter(Boolean).join('；'));
   if (!parts.length) parts.push(attributeText(value));
   return parts.filter(Boolean).join(' · ');
-}
-
-function wrapText(value, maxWidth) {
-  const lines = [];
-  let line = '';
-  for (const character of Array.from(String(value ?? ''))) {
-    if (character === '\n') {
-      lines.push(line);
-      line = '';
-      continue;
-    }
-    if (line && displayWidth(line + character) > maxWidth) {
-      lines.push(line);
-      line = character === ' ' ? '' : character;
-    } else {
-      line += character;
-    }
-  }
-  if (line || !lines.length) lines.push(line);
-  return lines;
 }
 
 function tooltipLines(item) {
@@ -349,17 +357,28 @@ export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onActio
   const activeIndex = Math.min(selectedIndex, Math.max(0, items.length - 1));
   const selected = items[activeIndex] || null;
   const detailExpanded = detailId !== null;
-  const listPanelWidth = Math.floor(columns * 0.56);
-  const detailPanelWidth = columns - listPanelWidth;
+  const headerRows = 3;
+  const splitLeftWidth = tab === 'settings' ? Math.floor(columns / 2) : Math.floor(columns * 0.56);
+  const listPanelWidth = splitLeftWidth;
+  const detailPanelWidth = columns - splitLeftWidth;
+  const contentPanelRows = Math.max(2, rows - headerRows);
+  useActionBarDividers(splitLeftWidth - 1);
   const detailWidth = Math.max(8, detailPanelWidth - 4);
-  const fullDetailLines = selected ? tooltipLines(selected).flatMap((line) => wrapText(line, detailWidth)) : [];
-  const detailLines = detailExpanded ? fullDetailLines : fullDetailLines.slice(0, 4);
-  const detailCapacity = Math.max(1, rows - 5);
-  const maxDetailScroll = Math.max(0, detailLines.length - detailCapacity);
+  const fullDetailLines = selected ? tooltipLines(selected).flatMap((line) => wrapDisplay(line, detailWidth)) : [];
+  const detailCapacity = Math.max(1, contentPanelRows - 1);
+  const showDetailPageStatus = detailExpanded && fullDetailLines.length > detailCapacity;
+  const detailTextCapacity = Math.max(1, detailCapacity - Number(showDetailPageStatus));
+  const maxDetailScroll = Math.max(0, fullDetailLines.length - detailTextCapacity);
   const detailPageStart = Math.min(detailScrollOffset, maxDetailScroll);
-  const visibleDetailLines = detailLines.slice(detailPageStart, detailPageStart + detailCapacity);
+  const visibleDetailLines = fullDetailLines.slice(detailPageStart, detailPageStart + detailTextCapacity);
+  const detailHasMore = detailPageStart + visibleDetailLines.length < fullDetailLines.length;
+  const renderedDetailLines = visibleDetailLines.map((line, index) =>
+    detailHasMore && index === visibleDetailLines.length - 1
+      ? truncateDisplay(`${line}…`, detailWidth)
+      : truncateDisplay(line, detailWidth));
+  const detailStatus = `详情 ${detailPageStart + 1}-${Math.min(detailPageStart + detailTextCapacity, fullDetailLines.length)}/${fullDetailLines.length}`;
   useEffect(() => { setDetailScrollOffset(0); }, [selected?.id, detailExpanded]);
-  const pageSize = Math.max(1, rows - 5);
+  const pageSize = Math.max(1, contentPanelRows - 1);
   const { start: firstVisible, end: visibleEnd } = useListWindow(items.length, activeIndex, pageSize);
   const visibleRows = items.slice(firstVisible, visibleEnd);
 
@@ -541,18 +560,31 @@ export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onActio
   const recoveryCount = Math.min(16, settingRows.length);
   const recoveryRows = settingRows.slice(0, recoveryCount);
   const autoSellRows = settingRows.slice(recoveryCount);
-  const recoveryWindow = useListWindow(recoveryRows.length, recoveryIndex, Math.max(1, rows - 3));
-  const autoSellWindow = useListWindow(autoSellRows.length, autoSellCursor, Math.max(1, rows - 3));
+  const settingsListCapacity = Math.max(1, contentPanelRows - 1);
+  const recoveryWindow = useListWindow(recoveryRows.length, recoveryIndex, settingsListCapacity);
+  const autoSellWindow = useListWindow(autoSellRows.length, autoSellCursor, settingsListCapacity);
   const tabActions = selected ? actionForItem(selected, tab) : [];
   const selectedActionButtons = tabActions.map((action) => ({
     key: action.key,
+    name: action.name,
+    kind: action.args?.kind,
+    args: action.args,
+    confirmTitle: action.confirmTitle || null,
+    inputLabel: action.input?.label || null,
+    inputKind: action.input?.kind || null,
+    target: {
+      tab,
+      itemId: selected?.id ?? null,
+      confirmation: typeof action.confirm === 'function' ? action.confirm(action.args) : action.confirm ?? null,
+      inputLabel: action.input?.label || null,
+    },
     label: action.key === 'e' ? selected?.worn ? '卸下' : '装备'
       : action.key === 'u' ? '使用'
         : action.key === 's' ? '出售'
           : action.key === 'l' ? selected?.locked ? '解锁' : '锁定'
             : action.key === 'd' ? '存仓'
               : action.key === 'w' ? '取出' : action.label,
-    reason: action.reason || (selected?.locked &&
+    reason: itemActionReason(selected, action) || action.reason || (selected?.locked &&
       (action.name === 'takeOff' || action.name === 'sellItem' && action.args?.kind === 'gear' ||
         action.name === 'deposit' && action.args?.kind === 'gear' || action.name === 'withdraw' && action.args?.kind === 'warehouse')
       ? '装备已锁定，请先按住 Shift 左键点击装备解锁'
@@ -601,7 +633,38 @@ export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onActio
       requestFocus('bag-list');
     } },
   ];
-  useScreenActions(actionButtons);
+  const paletteSettings = settingsDraft || model.settings || {};
+  const palettePreview = draftAutoSalePreview || model.autoSalePreview || {};
+  const paletteActionButtons = actionButtons.map((button) => {
+    if (button.target !== undefined) return button;
+    if (tab === 'settings' && button.key === 's') {
+      const args = { hp: paletteSettings.hp || {}, mp: paletteSettings.mp || {}, autoSell: paletteSettings.autoSell || {} };
+      return { ...button, name: 'saveSettings', args, target: { settings: args } };
+    }
+    if (tab === 'settings' && button.key === 'i') {
+      const args = { roleEquipIds: palettePreview.roleEquipIds || [] };
+      return { ...button, name: 'sellBatch', args, target: { autoSell: paletteSettings.autoSell || {}, ...args } };
+    }
+    if (button.key === 'Enter') {
+      return { ...button, name: 'toggleDetail', args: { id: selected?.id ?? null },
+        target: { tab, itemId: selected?.id ?? null } };
+    }
+    if (button.key === 'x') {
+      return { ...button, name: 'toggleMarked', args: { id: selected?.id ?? null },
+        target: { tab, itemId: selected?.id ?? null } };
+    }
+    if (button.key === 'S') {
+      const roleEquipIds = [...marked].sort();
+      return { ...button, name: 'sellBatch', args: { roleEquipIds }, target: { tab, markedIds: roleEquipIds } };
+    }
+    const names = { g: 'openSettings', f: 'toggleBoundFilter', o: 'cycleSort', '/': 'startFilter' };
+    return { ...button, name: names[button.key] || button.name || null, target: null };
+  });
+  const paletteTarget = tab === 'settings'
+    ? { tab, recoveryPath: recoveryRows[recoveryIndex]?.[0] ?? null,
+      autoSellPath: autoSellRows[autoSellCursor]?.[0] ?? null, settings: paletteSettings }
+    : { tab, itemId: selected?.id ?? null, markedIds: [...marked].sort() };
+  useScreenActions(paletteActionButtons, paletteTarget);
 
   const moveList = (input, key) => {
     const next = listMove(activeIndex, items.length, key, 10);
@@ -653,7 +716,8 @@ export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onActio
       requestFocus('bag-list');
       return true;
     }
-    const amount = key.upArrow ? -1 : key.downArrow ? 1 : key.pageUp ? -5 : key.pageDown ? 5 : 0;
+    const page = Math.max(1, detailTextCapacity - 1);
+    const amount = key.upArrow ? -1 : key.downArrow ? 1 : key.pageUp ? -page : key.pageDown ? page : 0;
     if (!amount) return false;
     moveDetailScroll(amount);
     return true;
@@ -662,7 +726,7 @@ export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onActio
     onKey: filtering ? (input, key) => {
       if (key.escape || key.return) { setFiltering(false); return true; }
       if (key.backspace || key.delete) { setQuery((value) => value.slice(0, -1)); return true; }
-      if (input && input.length === 1 && !key.ctrl && !key.meta) setQuery((value) => value + input);
+      if (isPrintablePaste(input) && !key.ctrl && !key.meta) setQuery((value) => value + input);
       return true;
     } : moveList, editing: filtering });
   const recoveryFocused = useFocusZone('bag-recovery', { main: tab === 'settings', enabled: tab === 'settings', order: 0,
@@ -719,7 +783,7 @@ export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onActio
     if (filtering) {
       if (key.escape || key.return) { setFiltering(false); return true; }
       if (key.backspace || key.delete) { setQuery((value) => value.slice(0, -1)); return true; }
-      if (input && input.length === 1 && !key.ctrl && !key.meta) setQuery((value) => value + input);
+      if (isPrintablePaste(input) && !key.ctrl && !key.meta) setQuery((value) => value + input);
       return true;
     }
     if (input === '/') { setFiltering(true); setQuery(''); requestFocus('bag-list'); return true; }
@@ -763,15 +827,22 @@ export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onActio
 
   if (tab === 'settings') {
     const preview = typeof previewHandler.current === 'function' ? draftAutoSalePreview : model.autoSalePreview;
-    const recoveryTitle = `自动回复 ${recoveryIndex + 1}/${Math.max(1, recoveryRows.length)}`;
-    const autoSellTitle = `自动售卖 ${autoSellCursor + 1}/${Math.max(1, autoSellRows.length)}`;
+    const previewStatus = previewPending ? '正在计算预览…' : preview
+      ? `候选 ${preview.count ?? 0} 件 · 预计 ${money(preview.proceeds)}` : '暂无售卖预览';
+    const settingsStatus = `自动回复 ${recoveryIndex + 1}/${Math.max(1, recoveryRows.length)} · ` +
+      `自动售卖 ${autoSellCursor + 1}/${Math.max(1, autoSellRows.length)} · ${previewStatus}`;
+    const recoveryTitle = '自动回复';
+    const autoSellTitle = '自动售卖';
     return html`<${Box} flexDirection="column" flexGrow=${1}>
-      <${Box} flexDirection="row" flexGrow=${1}>
-      <${Panel} title=${`背包 · ${recoveryTitle}`} zone=${['bag-recovery', 'bag-tabs']} columns=${Math.floor(columns / 2)} rows=${rows}
-        joinTop joinRight joinBottom>
+      <${Panel} title="背包 · 设置" zone="bag-tabs" columns=${columns} rows=${headerRows} joinTop joinBottom>
         <${SubTabs} labels=${BAG_VIEWS.map(([name, label, key], index) => ({ label, key: key || index + 1 }))}
-          active=${BAG_VIEWS.findIndex(([name]) => name === tab)} columns=${Math.floor(columns / 2) - 2} zone="bag-tabs"
+          active=${BAG_VIEWS.findIndex(([name]) => name === tab)} columns=${columns - 2} zone="bag-tabs"
           onSelect=${(index) => BAG_VIEWS[index][0] === 'settings' ? openSettings() : changeTab(BAG_VIEWS[index][0])} />
+        <${Text} dimColor wrap="truncate-end">${truncateDisplay(settingsStatus, columns - 2)}</${Text}>
+      </${Panel}>
+      <${Box} flexDirection="row" flexGrow=${1}>
+      <${Panel} title=${recoveryTitle} zone="bag-recovery" columns=${Math.floor(columns / 2)} rows=${contentPanelRows}
+        joinTop joinRight joinBottom>
         <${MouseTarget} flexDirection="column" flexGrow=${1} onWheel=${(delta) =>
           setRecoveryIndex((value) => Math.max(0, Math.min(recoveryRows.length - 1, value + delta * 3)))}>
           ${recoveryRows.slice(recoveryWindow.start, recoveryWindow.end).map(([path, label], offset) => {
@@ -785,10 +856,8 @@ export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onActio
           })}
         </${MouseTarget}>
       </${Panel}>
-      <${Panel} title=${autoSellTitle} zone="bag-auto-sell" columns=${columns - Math.floor(columns / 2)} rows=${rows}
+      <${Panel} title=${autoSellTitle} zone="bag-auto-sell" columns=${columns - Math.floor(columns / 2)} rows=${contentPanelRows}
         joinTop joinLeft joinBottom>
-        <${Text} dimColor wrap="truncate-end">${previewPending ? '正在计算预览…' : preview
-          ? `候选 ${preview.count ?? 0} 件 · 预计 ${money(preview.proceeds)}` : '暂无售卖预览'}</${Text}>
         <${MouseTarget} flexDirection="column" flexGrow=${1} onWheel=${(delta) =>
           setAutoSellCursor((value) => Math.max(0, Math.min(autoSellRows.length - 1, value + delta * 3)))}>
           ${autoSellRows.slice(autoSellWindow.start, autoSellWindow.end).map(([path, label], offset) => {
@@ -813,13 +882,17 @@ export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onActio
   const tabLabels = BAG_VIEWS.map(([name, label, key], index) => ({ label, key: key || index + 1 }));
   const rowActions = (item) => actionForItem(item, tab).map((action) => ({
     key: action.key,
+    name: action.name,
+    kind: action.args?.kind,
+    args: action.args,
+    target: { tab, itemId: item.id },
     label: action.key === 'e' ? item.worn ? '卸下' : '装备'
       : action.key === 'u' ? '使用'
         : action.key === 's' ? '出售'
           : action.key === 'l' ? item.locked ? '解锁' : '锁定'
             : action.key === 'd' ? '存仓'
               : action.key === 'w' ? '取出' : action.label,
-    reason: action.reason || (item.locked &&
+    reason: itemActionReason(item, action) || action.reason || (item.locked &&
       (action.name === 'takeOff' || action.name === 'sellItem' && action.args?.kind === 'gear' ||
         action.name === 'deposit' && action.args?.kind === 'gear' || action.name === 'withdraw' && action.args?.kind === 'warehouse')
       ? '装备已锁定，请先按住 Shift 左键点击装备解锁'
@@ -829,14 +902,17 @@ export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onActio
   const statusLine = `${tab.startsWith('warehouse') ? '仓库 200格' : `容量 装备 ${capacity.equip ?? 72} 道具 ${capacity.prop ?? 72} 材料 ${capacity.mat ?? 72}`}` +
     ` · ${filterLabel} · 排序 ${SORT_OPTIONS[sortIndex]}${filtering ? ` · 筛选 /${query}` : query ? ` · 筛选 ${query}` : ''} · ${items.length ? `${activeIndex + 1}/${items.length}` : `0/${items.length}`}`;
   const tabRow = html`<${SubTabs} labels=${tabLabels} active=${BAG_VIEWS.findIndex(([name]) => name === tab)}
-    columns=${listPanelWidth - 2} zone="bag-tabs"
+    columns=${columns - 2} zone="bag-tabs"
     onSelect=${(index) => BAG_VIEWS[index][0] === 'settings' ? openSettings() : changeTab(BAG_VIEWS[index][0])} />`;
+  const screenHeader = html`<${Panel} title=${`背包 · ${context} · ${BAG_TABS.find((entry) => entry[0] === tab)?.[1] || '物品'}`}
+    zone="bag-tabs" columns=${columns} rows=${headerRows} joinTop joinBottom>
+    ${tabRow}
+    <${Text} dimColor wrap="truncate-end">${truncateDisplay(statusLine, columns - 2)}</${Text}>
+  </${Panel}>`;
   return html`<${Box} flexDirection="column" flexGrow=${1}>
+    ${screenHeader}
     <${Box} flexDirection="row" flexGrow=${1}>
-      <${Panel} title=${`背包 · ${context} · ${BAG_TABS.find((entry) => entry[0] === tab)?.[1] || '物品'}`}
-        zone=${['bag-list', 'bag-tabs']} columns=${listPanelWidth} rows=${rows} joinTop joinRight joinBottom>
-        ${tabRow}
-        <${Text} dimColor wrap="truncate-end">${truncateDisplay(statusLine, listPanelWidth - 2)}</${Text}>
+      <${Panel} title="物品列表" zone="bag-list" columns=${listPanelWidth} rows=${contentPanelRows} joinTop joinRight joinBottom>
         <${MouseTarget} flexDirection="column" flexGrow=${1} onWheel=${(delta) => moveSelection(delta * 3)}>
         ${visibleRows.length ? visibleRows.map((item, offset) => {
           const index = firstVisible + offset;
@@ -866,14 +942,14 @@ export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onActio
         }) : html`<${Text} dimColor>暂无物品</${Text}>`}
         </${MouseTarget}>
       </${Panel}>
-      <${Panel} title="物品详情" zone="bag-detail" columns=${detailPanelWidth} rows=${rows} joinTop joinLeft joinBottom>
+      <${Panel} title="物品详情" zone="bag-detail" columns=${detailPanelWidth} rows=${contentPanelRows} joinTop joinLeft joinBottom>
       <${MouseTarget} flexDirection="column" flexGrow=${1}
-        onWheel=${(delta) => detailExpanded && moveDetailScroll(delta * 3)}>
+        onWheel=${(delta) => moveDetailScroll(delta * 3)}>
         ${selected ? html`<${Box} flexDirection="column">
-          ${detailExpanded && maxDetailScroll > 0
-            ? html`<${Text} dimColor>详情 ${detailPageStart + 1}-${Math.min(detailPageStart + detailCapacity, detailLines.length)}/${detailLines.length}</${Text}>`
+          ${showDetailPageStatus
+            ? html`<${Text} dimColor>${detailStatus}</${Text}>`
             : null}
-          ${visibleDetailLines.map((line, index) => html`<${Text} key=${index} wrap="wrap">${truncateDisplay(line, detailWidth)}</${Text}>`)}
+          ${renderedDetailLines.map((line, index) => html`<${Text} key=${index} wrap="truncate-end">${line}</${Text}>`)}
         </${Box}>`
           : html`<${Text} dimColor>无选中物品</${Text}>`}
       </${MouseTarget}>
@@ -884,5 +960,8 @@ export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onActio
 
 export function actions(model = {}) {
   return Object.entries(model.lists || {}).flatMap(([tab, rows]) =>
-    (rows || []).slice(0, 40).flatMap((item) => actionForItem(item, tab)));
+    (rows || []).slice(0, 40).flatMap((item) => actionForItem(item, tab).map((action) => ({
+      ...action,
+      reason: itemActionReason(item, action),
+    }))));
 }

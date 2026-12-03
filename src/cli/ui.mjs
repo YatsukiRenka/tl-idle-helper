@@ -1,5 +1,5 @@
 import React from 'react';
-import { Box, Text, useInput, usePaste, useStdout } from 'ink';
+import { Box, Text, useInput, usePaste, useWindowSize } from 'ink';
 import htm from 'htm';
 import { BattleScreen, MapScreen, PartyScreen } from './screens/battle.mjs';
 import { CharacterScreen } from './screens/role.mjs';
@@ -10,7 +10,7 @@ import { ShopScreen } from './shop-screen.mjs';
 import { AutopilotScreen } from './screens/autopilot.mjs';
 import { UiOverlay, helpRows } from './ui-overlays.mjs';
 import { displayWidth, formatLargeNumber, formatMoney, truncateDisplay } from './ui-format.mjs';
-import { findMouseTarget, FocusContext, HoverContext, MouseContext, MouseLayer, MouseTarget, Panel,
+import { ActionBarDividersContext, findMouseTarget, FocusContext, HoverContext, MouseContext, MouseLayer, MouseTarget, Panel,
   ScreenActionsContext, Selectable, SubTabs, listMove, useFocusZone, useListWindow, useScreenCursor } from './ui-layout.mjs';
 import { actionMatches, ActionBar, RowMenu, runButton, useClientFocus } from './ui-navigation.mjs';
 import { sectName } from '../node/names.mjs';
@@ -295,7 +295,7 @@ function RecentLog({ entries, columns, limit, show, wide }) {
 function ToastLine({ toast, columns }) {
   if (!toast) return null;
   return html`<${Box} width=${columns} justifyContent="flex-end">
-    <${Text} color=${toast.kind === 'warning' ? 'yellow' : 'green'}>${truncateDisplay(toast.text, columns - 2)}</${Text}>
+    <${Text} color=${toast.kind === 'warning' ? 'yellow' : 'green'} wrap="truncate-end">${truncateDisplay(normalizePaste(toast.text), columns - 2)}</${Text}>
   </${Box}>`;
 }
 
@@ -325,9 +325,9 @@ export function ClientApp({
   onQuit = () => {},
   mouse,
 }) {
-  const { stdout } = useStdout();
-  const columns = Math.max(20, Number(suppliedColumns || stdout?.columns || 80));
-  const rows = Math.max(10, Number(suppliedRows || stdout?.rows || 24));
+  const terminalSize = useWindowSize();
+  const columns = Math.max(20, Number(suppliedColumns || terminalSize.columns));
+  const rows = Math.max(10, Number(suppliedRows || terminalSize.rows));
   const roles = React.useMemo(() => orderedRoles(suppliedRoles), [suppliedRoles]);
   const [localLog, setLocalLog] = React.useState(showLog);
   const logVisible = onToggleLog ? showLog : localLog;
@@ -344,9 +344,12 @@ export function ClientApp({
   }, []);
   const [toasts, setToasts] = React.useState([]);
   const [hover, setHover] = React.useState(null);
+  const hoverRef = React.useRef(null);
+  const pointer = React.useRef(null);
   const [now, setNow] = React.useState(Date.now());
   const selectedRole = roles.find((role) => String(role.account?.id) === String(selectedRoleId)) || roles[0] || null;
   const roleId = selectedRole?.account?.id ?? null;
+  const characterId = selectedRole?.status?.role?.id ?? null;
   const activeTab = currentTab(screen, screenParams);
   const screenModel = selectedRole?.models?.[screen] ?? selectedRole?.models?.[activeTab] ?? null;
   const screenHandlers = React.useRef(new Set());
@@ -358,6 +361,15 @@ export function ClientApp({
   const { resetFocus } = focus;
   const scope = focus.context.cursorScope;
   const [actions, setActions] = React.useState(null);
+  const [dividers, setDividers] = React.useState({});
+  const registerDividers = React.useCallback((positions) => setDividers((current) => {
+    const previous = current[scope];
+    if (previous?.columns === columns && previous.positions.length === positions.length &&
+        previous.positions.every((position, index) => position === positions[index])) {
+      return current;
+    }
+    return { ...current, [scope]: { columns, positions } };
+  }), [scope, columns]);
   const [actionPositions, setActionPositions] = React.useState({});
   const buttonIndex = actionPositions[scope] || 0;
   const selectButton = (index) => setActionPositions((positions) => ({ ...positions, [scope]: index }));
@@ -366,7 +378,10 @@ export function ClientApp({
   }, [scope]);
   const screenButtons = React.useMemo(() => {
     if (actions?.scope !== scope) return [];
-    return actions.buttons.map((button, index) => ({ ...button, run: (key) => actions.current.current[index]?.run?.(key) }));
+    return actions.buttons.map((button) => {
+      const resolve = () => actions.current.current.find((entry) => entry.binding === button.binding);
+      return { ...button, resolve };
+    });
   }, [actions, scope]);
   const screenRef = React.useRef(screen);
   const paramsRef = React.useRef(screenParams);
@@ -412,17 +427,10 @@ export function ClientApp({
     try {
       if (onToggleLog) onToggleLog(visible);
       else setLocalLog(visible);
-      const active = overlayRef.current;
-      if (active?.type === 'palette') {
-        const allEntries = active.allEntries.map((entry) => entry.id === 'toggle-log'
-          ? { ...entry, label: visible ? '隐藏日志' : '显示日志' } : entry);
-        const entries = matchingEntries(allEntries, active.query);
-        setOverlay({ ...active, allEntries, entries, selected: Math.min(active.selected, Math.max(0, entries.length - 1)) });
-      }
     } catch (error) {
       toast(sanitizeError(error), 'warning');
     }
-  }, [logVisible, onToggleLog, setOverlay, toast]);
+  }, [logVisible, onToggleLog, toast]);
 
   const navigate = React.useCallback((nextScreen, params = {}) => {
     const next = String(nextScreen || 'battle');
@@ -488,6 +496,8 @@ export function ClientApp({
     confirmOrSend(action);
   }, [confirmOrSend]);
 
+  const previewAction = React.useCallback((name, args) => onAction(roleId, { name, args }), [onAction, roleId]);
+
   const requestCommand = React.useCallback((name, args = {}, options = {}) => {
     const descriptor = { kind: 'command', name, args, ...options };
     if (descriptor.confirm) confirmOrSend(descriptor);
@@ -495,31 +505,35 @@ export function ClientApp({
   }, [confirmOrSend, sendAction]);
 
   const connection = selectedRole?.status?.connection?.state;
-  const buttons = React.useMemo(() => ['revoked', 'failed'].includes(connection)
-    ? [{ key: 'r', label: '重新登录', run: () => requestCommand('relogin') }, ...screenButtons]
-    : screenButtons, [connection, requestCommand, screenButtons]);
+  const buttons = React.useMemo(() => {
+    if (!['revoked', 'failed'].includes(connection)) return screenButtons;
+    return [{ key: 'r', label: '重新登录', binding: 'relogin', run: () => requestCommand('relogin') }, ...screenButtons];
+  }, [connection, requestCommand, screenButtons]);
   const screenHints = React.useMemo(() => buttons.map(({ key, label }) => [key, label]), [buttons]);
 
   const allPaletteEntries = React.useCallback(() => {
     const pageEntries = SCREEN_TABS.map((tab) => ({
       id: `screen-${tab.id}`, kind: 'screen', label: tab.label, key: '', screen: tab.id,
     }));
-    const entries = buttons.map((button, index) => ({
-      id: `button-${index}`, kind: 'button', label: button.label, key: button.key || '', reason: button.reason,
-      run: () => runButton(button, toast),
-    }));
+    const entries = buttons.flatMap((button) => {
+      const captured = button.resolve ? button.resolve() : button;
+      if (!captured) return [];
+      return [{
+        id: captured.binding, kind: 'button', label: captured.label, key: captured.key || '', reason: captured.reason,
+      }];
+    });
     return [
       { id: 'toggle-log', kind: 'button', label: logVisible ? '隐藏日志' : '显示日志', key: 'Ctrl+L' },
       ...pageEntries, ...entries,
     ];
-  }, [buttons, toast, logVisible]);
+  }, [buttons, logVisible]);
 
   const openPalette = React.useCallback(() => {
     const allEntries = allPaletteEntries();
     closeOverlay();
     setOverlay({ type: 'palette', entries: matchingEntries(allEntries, ''), allEntries,
-      query: '', selected: 0, focus: 'query' });
-  }, [allPaletteEntries, closeOverlay]);
+      query: '', selected: 0, focus: 'query', roleId, characterId, screen, logVisible });
+  }, [allPaletteEntries, closeOverlay, setOverlay, roleId, characterId, screen, logVisible]);
 
   const openHelp = React.useCallback(() => {
     closeOverlay();
@@ -625,11 +639,21 @@ export function ClientApp({
     if (key.return) {
       const selected = active.entries[active.selected];
       if (!selected) return true;
-      if (selected.kind === 'screen') navigate(selected.screen);
-      else {
+      if (active.roleId !== roleId || active.characterId !== characterId || active.screen !== screen) {
         closeOverlay();
-        if (selected.id === 'toggle-log') toggleLog();
-        else selected.run();
+        toast('目标已变化，请重新选择', 'warning');
+      } else if (selected.kind === 'screen') {
+        navigate(selected.screen);
+      } else if (selected.id === 'toggle-log') {
+        closeOverlay();
+        if (active.logVisible === logVisible) toggleLog();
+        else toast('目标已变化，请重新选择', 'warning');
+      } else {
+        closeOverlay();
+        const latest = buttons.find((button) => button.binding === selected.id);
+        const current = latest?.resolve ? latest.resolve() : latest;
+        if (current) runButton(current, toast);
+        else toast('目标已变化，请重新选择', 'warning');
       }
       return true;
     }
@@ -948,28 +972,44 @@ export function ClientApp({
     mouseTargets.current.add(target);
     return () => mouseTargets.current.delete(target);
   }, []);
+  const updateHover = React.useCallback(() => {
+    if (!pointer.current) return;
+    const hit = findMouseTarget(mouseTargets.current, pointer.current, overlayRef.current ? 'overlay' : 'screen');
+    if (hoverRef.current?.id === hit?.id && hoverRef.current?.hint === hit?.hint) return;
+    hoverRef.current = hit;
+    setHover(hit);
+  }, []);
+  const hoverPending = React.useRef(false);
+  const refreshHover = React.useCallback(() => {
+    if (!pointer.current || hoverPending.current) return;
+    hoverPending.current = true;
+    queueMicrotask(() => {
+      hoverPending.current = false;
+      updateHover();
+    });
+  }, [updateHover]);
+  const mouseContext = React.useMemo(() => ({ register: registerMouseTarget, refresh: refreshHover }),
+    [registerMouseTarget, refreshHover]);
   const receiveMouse = React.useRef(null);
   receiveMouse.current = (event) => {
+    pointer.current = { x: event.x, y: event.y, motion: true, button: 32 };
+    updateHover();
     if (event.release) return;
     const hit = findMouseTarget(mouseTargets.current, event, overlayRef.current ? 'overlay' : 'screen');
-    if (event.motion || (event.button & 32)) {
-      setHover((current) => current?.id === hit?.id && current?.hint === hit?.hint
-        ? current : hit ? { id: hit.id, hint: hit.hint } : null);
-    }
     if (hit?.run) {
       notifyInput();
       hit.run();
     }
   };
   React.useLayoutEffect(() => mouse?.subscribe((event) => receiveMouse.current(event)), [mouse]);
+  React.useLayoutEffect(() => { refreshHover(); });
   const overlayOpen = Boolean(overlay);
-  React.useLayoutEffect(() => { setHover(null); }, [screen, roleId, overlayOpen]);
 
   const wide = columns >= 100;
   const screenColumns = columns - (wide ? ROSTER_WIDTH : 0);
   const logLimit = rows < 30 ? 3 : 5;
   const logRows = logVisible ? logLimit + 2 : 0;
-  const bodyRows = rows - 3 - (toasts.length ? 1 : 0);
+  const bodyRows = rows - 2 - (toasts.length ? 1 : 0);
   const actionRows = logVisible ? 2 : 3;
   const contentRows = Math.max(1, bodyRows - (wide ? 0 : 2) - 2 - logRows - actionRows);
   const overlayRows = contentRows + actionRows;
@@ -998,21 +1038,22 @@ export function ClientApp({
   };
   const clock = formatClock(now);
   const topWidth = Math.max(1, columns - displayWidth(clock) - 2);
-  const topLeft = truncateDisplay(topBarText(selectedRole, now, topWidth), topWidth);
-  const topPadding = Math.max(1, columns - displayWidth(topLeft) - displayWidth(clock));
   const refusal = rowMenu ? overlay.buttons[overlay.selected]?.reason
     : !overlay && focus.context.focused === 'actions' && buttons[Math.min(buttonIndex, buttons.length - 1)]?.reason;
-  const status = hover?.hint || refusal || ' ';
+  const status = truncateDisplay(normalizePaste(hover?.hint || refusal || ''), Math.max(1, topWidth - 12));
+  const roleWidth = Math.max(1, topWidth - (status ? displayWidth(status) + 2 : 0));
+  const topLeft = truncateDisplay(topBarText(selectedRole, now, roleWidth), roleWidth);
+  const topPadding = Math.max(1, columns - displayWidth(topLeft) - displayWidth(clock) - displayWidth(status));
   const footer = truncateDisplay(displayWidth(GLOBAL_KEYS) <= columns ? GLOBAL_KEYS : COMPACT_KEYS, columns);
 
   return html`<${ScreenInputContext.Provider} value=${registerScreenHandler}>
-    <${MouseContext.Provider} value=${registerMouseTarget}>
+    <${MouseContext.Provider} value=${mouseContext}>
     <${HoverContext.Provider} value=${hover?.id}>
     <${FocusContext.Provider} value=${focus.context}>
     <${ScreenActionsContext.Provider} value=${registerActions}>
     <${Box} flexDirection="column" width=${columns} height=${rows}>
       <${Box}>
-        <${Text}>${topLeft}${' '.repeat(topPadding)}${clock}</${Text}>
+        <${Text}>${topLeft}${status ? html`<${Text} dimColor>${' '.repeat(topPadding - 1)}${status} </${Text}>` : ' '.repeat(topPadding)}${clock}</${Text}>
       </${Box}>
       <${ToastLine} toast=${toasts.at(-1)} columns=${columns} />
       <${Box} flexDirection=${wide ? 'row' : 'column'} height=${bodyRows} flexShrink=${0}>
@@ -1022,14 +1063,17 @@ export function ClientApp({
           <${ScreenTabs} key=${`tabs:${scope}`} active=${activeTab} columns=${screenColumns} onNavigate=${navigate} joinTop=${!wide} />
           <${Box} flexDirection="column" height=${overlayRows} flexShrink=${0} overflow="hidden">
             <${Box} display=${overlay && !rowMenu ? 'none' : 'flex'} flexDirection="column" height=${contentRows} flexShrink=${0} overflow="hidden">
+              <${ActionBarDividersContext.Provider} value=${registerDividers}>
               <${ScreenContent} key=${scope} screen=${screen} model=${screenModel ?? {}}
                 status=${selectedRole?.status} params=${screenParams} roleId=${roleId}
                 overlayOpen=${overlayOpen} columns=${screenColumns} rows=${contentRows}
-                onAction=${requestAction} onPreview=${(name, args) => onAction(roleId, { name, args })}
+                onAction=${requestAction} onPreview=${previewAction}
                 onCommand=${requestCommand} onNavigate=${navigate} onToast=${toast} />
+              </${ActionBarDividersContext.Provider}>
             </${Box}>
             ${!overlay || rowMenu ? html`<${ActionBar} buttons=${buttons} buttonIndex=${buttonIndex}
-              onSelect=${selectButton} columns=${screenColumns} toast=${toast} joinBottom=${logVisible} wide=${wide} />` : null}
+              onSelect=${selectButton} columns=${screenColumns} toast=${toast} joinBottom=${logVisible} wide=${wide}
+              topDividers=${dividers[scope]?.columns === columns ? dividers[scope].positions : undefined} />` : null}
             ${overlay ? html`<${MouseLayer.Provider} value="overlay">
               ${rowMenu ? html`<${Box} position="absolute" marginLeft=${screenColumns - menuColumns - 1} marginTop=${1}>
                 <${RowMenu} overlay=${overlay} columns=${menuColumns} rows=${overlayRows} onChoose=${chooseRowAction} />
@@ -1043,7 +1087,6 @@ export function ClientApp({
             limit=${logLimit} show=${logVisible} wide=${wide} />
         </${Box}>
       </${Box}>
-      <${Text} dimColor wrap="truncate-end">${truncateDisplay(status, columns)}</${Text}>
       <${Text} dimColor wrap="truncate-end">${footer}</${Text}>
     </${Box}>
     </${ScreenActionsContext.Provider}>

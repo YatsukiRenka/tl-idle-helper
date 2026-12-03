@@ -49,12 +49,13 @@ export function actionMatches(action, input, key) {
 }
 
 export function runButton(button, toast, key) {
-  if (!button) return;
-  if (button.reason) return toast(button.reason, 'warning');
-  button.run?.(key);
+  const current = button?.resolve ? button.resolve() : button;
+  if (!current) return;
+  if (current.reason) return toast(current.reason, 'warning');
+  current.run?.(key);
 }
 
-export function ActionBar({ buttons, buttonIndex, onSelect, columns, toast, joinBottom, wide }) {
+export function ActionBar({ buttons, buttonIndex, onSelect, columns, toast, joinBottom, wide, topDividers }) {
   const cursor = Math.max(0, Math.min(buttonIndex, buttons.length - 1));
   useFocusZone('actions', { order: 1000, onKey: (_input, key) => {
     if (key.return) {
@@ -74,7 +75,7 @@ export function ActionBar({ buttons, buttonIndex, onSelect, columns, toast, join
   while (start < cursor && displayWidth(labels.slice(start, cursor + 1).join(' ')) > available - (start ? 2 : 0)) start++;
   let remaining = available - (start ? 2 : 0);
   return html`<${Panel} title="操作" zone="actions" columns=${columns} rows=${joinBottom ? 2 : 3}
-    joinTop joinBottom=${joinBottom} bottomLeftGlyph=${wide ? '┴' : undefined}>
+    joinTop joinBottom=${joinBottom} topDividers=${topDividers} bottomLeftGlyph=${wide ? '┴' : undefined}>
     <${Box} height=${1} flexShrink=${0} overflow="hidden">
     ${start ? html`<${Text} dimColor>‹ </${Text}>` : null}
     ${labels.slice(start).map((label, offset) => {

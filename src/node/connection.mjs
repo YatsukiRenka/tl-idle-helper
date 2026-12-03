@@ -74,12 +74,6 @@ function ownCombat(data, roleId) {
   return { ...data, player: own.player, pet: own.pet };
 }
 
-function withoutCombatLogs(data) {
-  if (!data || !Object.hasOwn(data, 'logs')) return data;
-  const { logs, ...frame } = data;
-  return frame;
-}
-
 function applyBattleDelta(frame, delta) {
   if (!frame || !delta || frame.sessionId !== delta.sessionId || frame.sequence !== delta.base) return null;
   const copied = new WeakSet();
@@ -96,9 +90,9 @@ function applyBattleDelta(frame, delta) {
 
   try {
     for (const [path, value] of delta.changes) {
-      if (path[0] !== 'logs') frame = replace(frame, path, 0, value);
+      frame = replace(frame, path, 0, value);
     }
-    return frame.sequence === delta.sequence ? withoutCombatLogs(frame) : null;
+    return frame.sequence === delta.sequence ? frame : null;
   } catch {
     return null;
   }
@@ -494,13 +488,10 @@ export class GameConnection extends EventTarget {
   _receive(packet, socket, source) {
     const owningPrimary = this.primary;
     if (source === 'primary' && socket !== owningPrimary) return;
+    const rawCombatPacket = packet.type === 'COMBAT_STATE' ? packet : null;
     if (typeof packet.message === 'string') packet = { ...packet, message: this._safeMessage(packet.message) };
     if (packet.data && typeof packet.data === 'object' && typeof packet.data.message === 'string')
       packet = { ...packet, data: { ...packet.data, message: this._safeMessage(packet.data.message) } };
-    if (packet.type === 'COMBAT_STATE') {
-      const data = withoutCombatLogs(packet.data);
-      if (data !== packet.data) packet = { ...packet, data };
-    }
 
     if (packet.type === 'ACCOUNT_REVOKED') {
       this._observeRoleVersion(packet);
@@ -529,8 +520,6 @@ export class GameConnection extends EventTarget {
       return;
     }
 
-    if (source === 'primary' && packet.type === 'COMBAT_STATE' && this.battleReady) return;
-
     if (packet.type === 'SYSTEM_MSG' && packet.data?.notificationId) {
       this._sendOn(this.primary, 'PET_COMMAND', {
         action: 'ackNotification',
@@ -550,11 +539,14 @@ export class GameConnection extends EventTarget {
     if (packet.type === 'ENTER_GAME_RESPONSE' && packet.success && packet.data?.role?.id != null && entryMode === 'login')
       this.dispatchEvent(event('fresh-login', { roleId: packet.data?.role?.id ?? null }));
     const delivered = this._forLocalRole(packet);
+    const workerIgnoresFrame = source === 'primary' && packet.type === 'COMBAT_STATE' && this.battleReady;
     this.entryDispatchMode = entryMode;
     try {
-      if (delivered) {
-        this._observeRoleVersion(delivered);
-        this._dispatchPacket(delivered, () => !!entryMode && !!this.entrySnapshotError);
+      if (delivered) this._observeRoleVersion(delivered);
+      if (workerIgnoresFrame || (!delivered && rawCombatPacket)) {
+        this._dispatchCorePacket(rawCombatPacket || packet);
+      } else if (delivered) {
+        this._dispatchPacket(delivered, () => !!entryMode && !!this.entrySnapshotError, rawCombatPacket || packet);
       }
     } finally {
       this.entryDispatchMode = null;
@@ -656,7 +648,7 @@ export class GameConnection extends EventTarget {
               if (own !== recoveryCombatData) {
                 const replay = { type: 'COMBAT_STATE', success: true, data: own };
                 this._observeRoleVersion(replay);
-                this._dispatchPacket(replay);
+                this._dispatchPacket(replay, () => true);
               }
               this._maybeCompleteRecovery(own);
             }
@@ -695,9 +687,15 @@ export class GameConnection extends EventTarget {
     return { ...packet, data };
   }
 
-  _dispatchPacket(packet, skipFacade = () => false) {
+  _dispatchCorePacket(packet) {
+    if (!this.facade) return;
+    this.facade.dispatchEvent(messageEvent(JSON.stringify(packet)));
+  }
+
+  _dispatchPacket(packet, skipFacade = () => false, corePacket = packet) {
+    const coreMessage = this.facade ? JSON.stringify(corePacket) : null;
     this.dispatchEvent(event('packet', packet));
-    if (!skipFacade()) this.facade?.dispatchEvent(messageEvent(JSON.stringify(packet)));
+    if (coreMessage != null && !skipFacade()) this.facade?.dispatchEvent(messageEvent(coreMessage));
   }
 
   _observeRoleVersion(packet) {
@@ -960,7 +958,7 @@ export class GameConnection extends EventTarget {
         socket.close();
         return;
       }
-      frame = withoutCombatLogs(packet.data);
+      frame = packet.data;
       channel.frame = frame;
     } else if (packet.type === 'BATTLE_DELTA') {
       frame = applyBattleDelta(channel.frame, packet.data);
@@ -977,8 +975,8 @@ export class GameConnection extends EventTarget {
     const delivered = this._forLocalRole(rebuilt);
     if (delivered) {
       this._observeRoleVersion(delivered);
-      this._dispatchPacket(delivered);
-    }
+      this._dispatchPacket(structuredClone(delivered), undefined, rebuilt);
+    } else this._dispatchCorePacket(rebuilt);
     if (delivered && delivered.success && delivered.data?.player) this._maybeCompleteRecovery(delivered.data);
     this._sendOn(socket, 'BATTLE_ACK', { sessionId: frame.sessionId, sequence: frame.sequence });
   }

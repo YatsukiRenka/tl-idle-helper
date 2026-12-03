@@ -12,7 +12,6 @@ export function gemAttributeEntries(gem) {
   if (!source || typeof source !== 'object' || Array.isArray(source)) return [];
   return Object.entries(source).flatMap(([id, rawValue]) => {
     const name = GEM_ATTRIBUTES[Number(id)];
-    const value = Number(rawValue);
-    return name && Number.isFinite(value) ? [{ name, value }] : [];
+    return name && Number.isFinite(rawValue) ? [{ name, value: rawValue }] : [];
   });
 }

@@ -11143,34 +11143,19 @@
   const maxAge = 10 * 60 * 1000;
   const search = typeof location.search === 'string' ? location.search : '';
   const hash = typeof location.hash === 'string' ? location.hash : '';
-  const source = search || (hash.includes('?') ? '?' + hash.split('?')[1] : '');
-  if (!source) return;
-  const params = new URLSearchParams(source);
+  const hashQuery = hash.indexOf('?');
+  if (!search && hashQuery < 0) return;
+  const searchParams = new URLSearchParams(search);
+  const hashParams = new URLSearchParams(hashQuery < 0 ? '' : hash.slice(hashQuery + 1));
 
-  function cleanAddress(parameter, fromHash) {
-    const pathname = location.pathname || '/';
-    if (!fromHash) {
-      const remaining = new URLSearchParams(search);
-      remaining.delete(parameter);
-      const query = remaining.toString();
-      return pathname + (query ? '?' + query : '') + hash;
-    }
-    const hashQuery = hash.indexOf('?');
-    const route = hashQuery < 0 ? hash : hash.slice(0, hashQuery);
-    const remaining = new URLSearchParams(hashQuery < 0 ? '' : hash.slice(hashQuery + 1));
-    remaining.delete(parameter);
-    const query = remaining.toString();
-    return pathname + (search || '') + route + (query ? '?' + query : '');
-  }
-
-  function replaceAddress(parameter, fromHash) {
-    history.replaceState({}, document.title, cleanAddress(parameter, fromHash));
+  function handoffParam(name) {
+    const queryValue = searchParams.get(name);
+    return queryValue === null || queryValue === '' ? hashParams.get(name) : queryValue;
   }
 
   function replaceAddressInSearchAndHash(parameter) {
     const searchParams = new URLSearchParams(search);
     searchParams.delete(parameter);
-    const hashQuery = hash.indexOf('?');
     const route = hashQuery < 0 ? hash : hash.slice(0, hashQuery);
     const hashParams = new URLSearchParams(hashQuery < 0 ? '' : hash.slice(hashQuery + 1));
     hashParams.delete(parameter);
@@ -11178,10 +11163,6 @@
     const hashParamsText = hashParams.toString();
     history.replaceState({}, document.title,
       (location.pathname || '/') + (query ? '?' + query : '') + route + (hashParamsText ? '?' + hashParamsText : ''));
-  }
-
-  function hashQueryIsSource() {
-    return !search && hash.includes('?');
   }
 
   function showLoginCode(code) {
@@ -11257,16 +11238,34 @@
     dialog.appendChild(footer);
     shadow.appendChild(style);
     shadow.appendChild(dialog);
-    (document.documentElement || document.body).appendChild(host);
+    let mounted = false;
+    let observer;
+    const mount = () => {
+      const root = document.documentElement || document.body;
+      if (!root || mounted) return;
+      mounted = true;
+      observer?.disconnect();
+      document.removeEventListener('DOMContentLoaded', mount);
+      root.appendChild(host);
+    };
+
+    mount();
+    if (!mounted) {
+      document.addEventListener('DOMContentLoaded', mount, { once: true });
+      if (typeof MutationObserver === 'function') {
+        observer = new MutationObserver(mount);
+        observer.observe(document, { childList: true, subtree: true });
+      }
+    }
   }
 
-  const rawCli = params.get('tl-cli');
+  const rawCli = handoffParam('tl-cli');
   if (rawCli === 'code') {
     if (confirm('命令行版 TL挂机助手 请求用 linux.do 登录，并在本页显示登录码。继续吗？')) {
       sessionStorage.setItem(storageKey, JSON.stringify({ mode: 'code', at: Date.now() }));
       location.replace('/api/auth/linuxdo');
     } else {
-      replaceAddress('tl-cli', hashQueryIsSource());
+      replaceAddressInSearchAndHash('tl-cli');
     }
     return;
   }
@@ -11277,12 +11276,12 @@
       sessionStorage.setItem(storageKey, JSON.stringify({ port, at: Date.now() }));
       location.replace('/api/auth/linuxdo');
     } else {
-      replaceAddress('tl-cli', hashQueryIsSource());
+      replaceAddressInSearchAndHash('tl-cli');
     }
     return;
   }
 
-  const ticket = params.get('ticket');
+  const ticket = handoffParam('ticket');
   if (!ticket) return;
 
   let pending;
@@ -11291,15 +11290,18 @@
   } catch {
     return;
   }
-  const age = typeof pending?.at === 'number' ? Date.now() - pending.at : NaN;
-  if (!Number.isFinite(age) || age < 0 || age >= maxAge) return;
-
   if (pending?.mode === 'code') {
     sessionStorage.removeItem(storageKey);
     replaceAddressInSearchAndHash('ticket');
-    showLoginCode(location.host + ':' + ticket);
+    const age = typeof pending.at === 'number' ? Date.now() - pending.at : NaN;
+    if (Number.isFinite(age) && age >= 0 && age < maxAge) {
+      showLoginCode(location.host + ':' + ticket);
+    }
     return;
   }
+
+  const age = typeof pending?.at === 'number' ? Date.now() - pending.at : NaN;
+  if (!Number.isFinite(age) || age < 0 || age >= maxAge) return;
 
   if (!Number.isInteger(pending?.port) || pending.port < 1024 || pending.port > 65535) return;
 

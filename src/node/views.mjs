@@ -4,6 +4,7 @@ import { levelUpThreshold } from './leveling.mjs';
 import { sectName } from './names.mjs';
 import { gemAttributeEntries } from './gem-stats.mjs';
 import { deriveAttributes } from './attributes.mjs';
+import { qinhuangEligibility } from './manual-actions.mjs';
 
 const ATTRIBUTE_NAMES = Object.freeze({
   1: 'hp', 2: 'mp', 3: 'ext_atk', 4: 'int_atk', 5: 'ext_def', 6: 'int_def',
@@ -227,6 +228,7 @@ function itemModel(item, kind, character) {
     useHint: item.useHint || '',
     bindOnEquip: number(equipment?.bindOnEquip ?? equipmentTemplate.bindOnEquip ?? item.bindOnEquip) === 1,
     hasGems,
+    hasGemSockets: slots.length > 0,
     hasEnhancement: number(equipment?.enhanceLevel) > 0,
     gemmedOrEnhanced: hasGems || number(equipment?.enhanceLevel) > 0,
     description: itemTemplate.description || itemTemplate.descTpl || equipmentTemplate.description || equipmentTemplate.descTpl || '',
@@ -256,6 +258,10 @@ function mpMax(character, role) {
   return number(character?.finalAttributes?.mp ?? role?.mp ?? role?.maxMp, NaN);
 }
 
+function unitIsDead(unit) {
+  return Boolean(unit?.isDead || Number.isFinite(unit?.currentHp) && unit.currentHp <= 0);
+}
+
 function unitModel(unit, { ownId, serverOffset = 0, now = Date.now() } = {}) {
   if (!unit) return null;
   const hp = resource(number(unit.currentHp, NaN), number(unit.base?.hp, NaN));
@@ -272,7 +278,7 @@ function unitModel(unit, { ownId, serverOffset = 0, now = Date.now() } = {}) {
     hp,
     mp,
     rage: unit.rage ?? null,
-    dead: Boolean(unit.isDead || unit.currentHp <= 0),
+    dead: unitIsDead(unit),
     reviveAt: reviveDeadline || null,
     reviveSeconds: reviveDeadline ? Math.max(0, Math.ceil((reviveDeadline - now) / 1000)) : null,
     own: ownId != null && (String(ownId) === memberId || playerId === `role-${ownId}`),
@@ -315,6 +321,7 @@ function modelBattle(context) {
   const serverOffset = Number.isFinite(state.serverTimeOffset) ? state.serverTimeOffset
     : viewTracker?.getServerOffset?.() ?? receivedAt - number(frame?.serverTime, receivedAt);
   const player = frame?.player || null;
+  const dead = unitIsDead(player);
   const inCombat = Boolean(frame && frame.stage !== 'idle');
   const maxHp = number(player?.base?.hp ?? state.character.finalAttributes?.hp, NaN);
   const maxMp = number(player?.base?.mp ?? state.character.finalAttributes?.mp, NaN);
@@ -416,7 +423,7 @@ function modelBattle(context) {
       hp,
       mp,
       rage: player?.rage ?? null,
-      dead: Boolean(player?.isDead || number(player?.currentHp) <= 0),
+      dead,
       reviveAt: reviveAt || null,
       reviveSeconds: reviveAt ? Math.max(0, Math.ceil((reviveAt - now) / 1000)) : null,
     },
@@ -426,7 +433,7 @@ function modelBattle(context) {
     buffs,
     lastDrop: trackerBattle.lastDrop ?? null,
     death: {
-      isDead: Boolean(player?.isDead || number(player?.currentHp) <= 0),
+      isDead: dead,
       reviveAt: reviveAt || null,
       reviveSeconds: reviveAt ? Math.max(0, Math.ceil((reviveAt - now) / 1000)) : null,
     },
@@ -547,7 +554,9 @@ function modelMaps(context) {
 }
 
 function partyModel(context) {
-  const { state, params = {} } = context;
+  const { state, params = {}, status = {} } = context;
+  const connection = { state: status.connection?.state };
+  const floors = [20054, 20055];
   const source = state.qinhuang || {};
   const ownParty = source.myParty || null;
   const simplify = (party) => party ? {
@@ -560,6 +569,8 @@ function partyModel(context) {
     capacity: party.capacity ?? null,
     started: Boolean(party.started),
     isLeader: Boolean(party.isLeader),
+    joinReasons: Object.fromEntries(floors.map((mapId) => [mapId,
+      qinhuangEligibility(state, connection, 'join', mapId, party.id)])),
     members: array(party.members).map((member) => ({
       roleId: member.roleId ?? member.id ?? null,
       name: member.nickname || member.name || '',
@@ -570,6 +581,9 @@ function partyModel(context) {
   return {
     currentMapId: state.character.role?.mapId ?? null,
     selectedMapId: params.mapId ?? null,
+    floorEligibility: Object.fromEntries(floors.map((mapId) => [mapId, {
+      createReason: qinhuangEligibility(state, connection, 'create', mapId),
+    }])),
     parties: array(source.parties).map(simplify),
     myParty: simplify(ownParty),
   };

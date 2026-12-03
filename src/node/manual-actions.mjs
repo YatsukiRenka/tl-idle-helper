@@ -89,6 +89,24 @@ function manualMapEntryError(state, map) {
   return '';
 }
 
+export function qinhuangEligibility(state, connection, action, mapId, partyId = null) {
+  const create = action === 'create';
+  if (stage(state) !== 'idle') return create ? '战斗中无法创建队伍' : '战斗中无法加入队伍';
+  const map = mapById(state, mapId);
+  if (!QINHUANG_MAPS.has(Number(map?.id))) return '请选择秦皇地宫地图';
+  const mapError = mapEntryError(state, map);
+  if (mapError) return mapError;
+  if (state.qinhuang?.myParty) return '你已经在队伍中';
+  if (!create) {
+    const party = state.qinhuang?.parties?.find((entry) => String(entry.id) === String(partyId));
+    if (!party) return '队伍不存在，请刷新队伍列表';
+    const memberCount = Number(party.memberCount ?? party.members?.length ?? 0);
+    const capacity = Number(party.capacity);
+    if (Number.isFinite(capacity) && capacity > 0 && memberCount >= capacity) return '队伍人数已满';
+  }
+  return requireConnection(connection);
+}
+
 function requireConnection(connection) {
   return connected(connection) ? '' : '连接已断开，正在等待重连';
 }
@@ -177,30 +195,17 @@ function actionPlan(name, args, state, connection, now, storage) {
         responseType: 'QINHUANG_RESPONSE', success: '队伍列表已更新',
         failure: (message) => message || '秦皇地宫队伍操作失败' };
     case 'qinhuangCreate': {
-      if (battleStage !== 'idle') return { error: '战斗中无法创建队伍' };
       const map = mapById(state, args.mapId);
-      if (!QINHUANG_MAPS.has(Number(map?.id))) return { error: '请选择秦皇地宫地图' };
-      const invalid = mapEntryError(state, map);
+      const invalid = qinhuangEligibility(state, connection, 'create', args.mapId);
       if (invalid) return { error: invalid };
-      if (state.qinhuang?.myParty) return { error: '你已经在队伍中' };
-      const offline = requireConnection(connection);
-      if (offline) return { error: offline };
       return { type: 'QINHUANG_COMMAND', payload: { action: 'CREATE', mapId: map.id,
         enterImmediately: Boolean(args.enterImmediately) }, responseType: 'QINHUANG_RESPONSE',
         success: '秦皇地宫队伍操作成功', failure: (message) => message || '秦皇地宫队伍操作失败' };
     }
     case 'qinhuangJoin': {
-      if (battleStage !== 'idle') return { error: '战斗中无法加入队伍' };
       const map = mapById(state, args.mapId ?? currentRole?.mapId);
-      if (!QINHUANG_MAPS.has(Number(map?.id))) return { error: '请选择秦皇地宫地图' };
-      const invalid = mapEntryError(state, map);
+      const invalid = qinhuangEligibility(state, connection, 'join', map?.id, args.partyId);
       if (invalid) return { error: invalid };
-      if (state.qinhuang?.myParty) return { error: '你已经在队伍中' };
-      const party = state.qinhuang?.parties?.find((entry) => String(entry.id) === String(args.partyId));
-      if (!party) return { error: '队伍不存在，请刷新队伍列表' };
-      if (Number(party.memberCount) >= Number(party.capacity)) return { error: '队伍人数已满' };
-      const offline = requireConnection(connection);
-      if (offline) return { error: offline };
       return { type: 'QINHUANG_COMMAND', payload: { action: 'JOIN', partyId: args.partyId },
         responseType: 'QINHUANG_RESPONSE', success: '秦皇地宫队伍操作成功',
         failure: (message) => message || '秦皇地宫队伍操作失败' };
@@ -342,10 +347,11 @@ function actionPlan(name, args, state, connection, now, storage) {
     case 'saveSettings': {
       if (!currentRole) return { error: '角色资料尚未加载' };
       const settings = parseObject(currentRole.settings);
-      settings.hp = args.hp ?? settings.hp;
-      settings.mp = args.mp ?? settings.mp;
+      const previousPotionSettings = { hp: settings.hp, mp: settings.mp };
+      if (args.hp != null) settings.hp = mergeSettingsGroup(settings.hp, args.hp);
+      if (args.mp != null) settings.mp = mergeSettingsGroup(settings.mp, args.mp);
       settings.autoSell = args.autoSell ?? settings.autoSell;
-      const potionError = validatePotionPriorities(state, settings.hp, settings.mp);
+      const potionError = validatePotionPriorities(state, settings.hp, settings.mp, previousPotionSettings);
       if (potionError) return { error: potionError };
       const serialized = JSON.stringify(settings);
       return { type: 'UPDATE_SETTINGS', payload: { settings: serialized }, sent: '设置已保存',
@@ -487,11 +493,23 @@ function characterSkill(state, id) {
   return skills.find((entry) => Number(entry.definition?.id ?? entry.id) === Number(id)) ?? null;
 }
 
-function validatePotionPriorities(state, hp, mp) {
+function mergeSettingsGroup(current, update) {
+  if (!update || typeof update !== 'object' || Array.isArray(update)) return update;
+  const previous = current && typeof current === 'object' && !Array.isArray(current) ? current : {};
+  return { ...previous, ...update };
+}
+
+function validatePotionPriorities(state, hp, mp, previous = {}) {
   for (const [kind, settings] of [['hp', hp], ['mp', mp]]) {
     if (settings?.priority === undefined) continue;
+    const oldPriority = previous[kind]?.priority;
+    const unchanged = Array.isArray(oldPriority) && Array.isArray(settings.priority) &&
+      oldPriority.length === settings.priority.length && oldPriority.every((value, index) =>
+        Object.is(value, settings.priority[index]));
+    if (unchanged || Object.is(oldPriority, settings.priority)) continue;
     if (!Array.isArray(settings.priority)) return '药品优先级格式不正确';
-    for (const selected of settings.priority) {
+    for (const [index, selected] of settings.priority.entries()) {
+      if (Array.isArray(oldPriority) && Object.is(oldPriority[index], selected)) continue;
       const id = Number(selected);
       if (selected == null || selected === '' || id === 0) continue;
       if (!Number.isSafeInteger(id) || id < 0) return '请选择有效药品';
@@ -646,6 +664,7 @@ export class ManualActions {
     this.handoffTimeout = handoffTimeout;
     this.activeTasks = 0;
     this.qinhuangPending = false;
+    this.lateReservations = new Map();
     this.closed = false;
   }
 
@@ -754,11 +773,12 @@ export class ManualActions {
   clearPending(message = '手动操作已取消') {
     const error = message instanceof Error ? message : new Error(String(message));
     for (const entry of [...this.responseRegistry.entries]) {
-      if (entry.source !== 'manual' || !entry.waiter) continue;
+      if (entry.source !== 'manual' || !entry.waiter || this.lateReservations.has(entry)) continue;
       const waiter = entry.waiter;
       this.removeWaiter(waiter);
       waiter.reject(error);
     }
+    this.releaseLateReservations();
     for (const waiter of [...(this.idleWaiters || [])]) {
       this.removeIdleWaiter(waiter);
       waiter.reject(error);
@@ -817,7 +837,7 @@ export class ManualActions {
     } catch (error) {
       throw error;
     } finally {
-      reservation.release();
+      if (!this.lateReservations.has(reservation.entry)) reservation.release();
     }
   }
 
@@ -839,6 +859,7 @@ export class ManualActions {
       reservation.entry.waiter = waiter;
       waiter.timer = setTimeout(() => {
         this.removeWaiter(waiter);
+        this.retainLateReservation(waiter, reservation);
         reject(new Error('响应超时，请重试'));
       }, this.timeout);
       try {
@@ -857,6 +878,34 @@ export class ManualActions {
     if (waiter.reservation?.waiter === waiter) waiter.reservation.waiter = null;
   }
 
+  retainLateReservation(waiter, reservation) {
+    if (waiter.requestId != null || this.closed) return false;
+    const entry = reservation.entry;
+    const lateUntil = Date.now() + 120_000;
+    waiter.lateUntil = lateUntil;
+    entry.waiter = waiter;
+    entry.lateUntil = lateUntil;
+    const timer = setTimeout(() => this.releaseLateReservation(entry), lateUntil - Date.now());
+    timer.unref?.();
+    this.lateReservations.set(entry, { reservation, timer });
+    return true;
+  }
+
+  releaseLateReservation(entry) {
+    const held = this.lateReservations.get(entry);
+    if (!held) return false;
+    clearTimeout(held.timer);
+    this.lateReservations.delete(entry);
+    entry.waiter = null;
+    delete entry.lateUntil;
+    held.reservation.release();
+    return true;
+  }
+
+  releaseLateReservations() {
+    for (const entry of [...this.lateReservations.keys()]) this.releaseLateReservation(entry);
+  }
+
   receive(packet) {
     if (packet?.type === 'ERROR') {
       this.clearPotionUses(['hp', 'mp']);
@@ -866,8 +915,13 @@ export class ManualActions {
       const matches = requestId == null ? entries : entries.filter((entry) =>
         entry.waiter.requestId != null && String(entry.waiter.requestId) === requestId);
       if (matches.length === 1) {
+        const entry = matches[0];
         const waiter = matches[0].waiter;
         this.removeWaiter(waiter);
+        if (this.lateReservations.has(entry)) {
+          this.releaseLateReservation(entry);
+          return true;
+        }
         waiter.resolve(packet);
         return true;
       }
@@ -892,6 +946,10 @@ export class ManualActions {
     const waiter = entry?.waiter;
     if (!waiter) return false;
     this.removeWaiter(waiter);
+    if (this.lateReservations.has(entry)) {
+      this.releaseLateReservation(entry);
+      return true;
+    }
     if (packet?.type === 'QINHUANG_RESPONSE' && packet.success === true && waiter.action === 'LEAVE') {
       if (this.state.qinhuang) this.state.qinhuang.myParty = null;
       waiter.resolve(packet);

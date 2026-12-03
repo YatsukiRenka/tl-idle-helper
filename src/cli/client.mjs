@@ -40,17 +40,39 @@ function publicLogEntry(account, entry) {
   };
 }
 
+function logIdentity(entry) {
+  return JSON.stringify([entry.role, entry.at, entry.time, entry.level, entry.text]);
+}
+
+function sortRecentLogs(entries) {
+  return entries.sort((left, right) => Number(left.at) - Number(right.at)).slice(-100);
+}
+
+function appendLogEntries(account, previous, incoming) {
+  const entries = [...previous];
+  for (const raw of incoming) {
+    if (raw && typeof raw === 'object') entries.push(publicLogEntry(account, raw));
+  }
+  return sortRecentLogs(entries);
+}
+
 function mergeLogEntries(account, previous, incoming) {
-  const entries = new Map();
-  for (const raw of [...previous, ...incoming]) {
+  const entries = appendLogEntries(account, previous, []);
+  const previousCounts = new Map();
+  const incomingCounts = new Map();
+  for (const entry of entries) {
+    const key = logIdentity(entry);
+    previousCounts.set(key, (previousCounts.get(key) || 0) + 1);
+  }
+  for (const raw of incoming) {
     if (!raw || typeof raw !== 'object') continue;
     const entry = publicLogEntry(account, raw);
-    const key = JSON.stringify([entry.role, entry.at, entry.time, entry.level, entry.text]);
-    entries.set(key, entry);
+    const key = logIdentity(entry);
+    const count = (incomingCounts.get(key) || 0) + 1;
+    incomingCounts.set(key, count);
+    if (count > (previousCounts.get(key) || 0)) entries.push(entry);
   }
-  return [...entries.values()]
-    .sort((left, right) => Number(left.at) - Number(right.at))
-    .slice(-100);
+  return sortRecentLogs(entries);
 }
 
 export async function runClient(accounts, home, io, { linuxDoLogin, spawnWorker, renderClient = render } = {}) {
@@ -102,7 +124,7 @@ export async function runClient(accounts, home, io, { linuxDoLogin, spawnWorker,
       if (message?.type === 'status') {
         update(id, { status: message.status, error: message.status.connection.state === 'online' ? null : role.error });
       } else if (message?.type === 'log' && message.entry) {
-        update(id, { logs: mergeLogEntries(account, role.logs || [], [message.entry]) });
+        update(id, { logs: appendLogEntries(account, role.logs || [], [message.entry]) });
       } else if (message?.type === 'logs' && Array.isArray(message.entries)) {
         update(id, { logs: mergeLogEntries(account, role.logs || [], message.entries) });
       } else if (message?.type === 'view' && id === selectedRoleId && message.screen === screen) {

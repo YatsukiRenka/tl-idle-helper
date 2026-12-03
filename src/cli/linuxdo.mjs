@@ -155,7 +155,15 @@ function requestJson(url, { httpsModule = https, timeoutMs = REQUEST_TIMEOUT, si
         response.on('error', (error) => finish(error));
         response.on('end', () => {
           if (response.statusCode < 200 || response.statusCode >= 300) {
-            finish(new Error(`linux.do 登录信息请求失败（HTTP ${response.statusCode}）`));
+            const fallback = `linux.do 登录信息请求失败（HTTP ${response.statusCode}）`;
+            let result;
+            try {
+              result = JSON.parse(body);
+            } catch {
+              result = null;
+            }
+            finish(new Error(safeMessage(result?.message, fallback,
+              [url.searchParams.get('ticket'), result?.password])));
             return;
           }
           try {
@@ -190,7 +198,7 @@ export async function exchangeLinuxDoTicket(ticket, site, {
     throw new Error('linux.do 登录信息响应格式无效');
   }
   if (result.success !== true) {
-    throw new Error(safeMessage(result.message, 'linux.do 登录失败', [ticket]));
+    throw new Error(safeMessage(result.message, 'linux.do 登录失败', [ticket, result.password]));
   }
   if (typeof result.username !== 'string' || !result.username.trim() ||
       typeof result.password !== 'string' || !result.password) {

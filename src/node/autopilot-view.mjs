@@ -2,12 +2,18 @@ import { TLPolicy } from '../core/policy.mjs';
 
 const PAGE_SIZE = 50;
 
+function matchesLog(entry, level, query) {
+  if (level && level !== 'all') {
+    if (level === 'notice') {
+      if (!['success', 'warning'].includes(entry.level)) return false;
+    } else if (entry.level !== level) return false;
+  }
+  return !query || String(entry.text ?? '').toLocaleLowerCase().includes(query);
+}
+
 function pageLogs(entries, { cursor, level, query } = {}) {
   const sought = typeof query === 'string' ? query.trim().toLocaleLowerCase() : '';
-  const matches = (level && level !== 'all' ? entries.filter((entry) => {
-    if (level === 'notice') return ['success', 'warning'].includes(entry.level);
-    return entry.level === level;
-  }) : entries).filter((entry) => !sought || String(entry.text ?? '').toLocaleLowerCase().includes(sought));
+  const matches = entries.filter((entry) => matchesLog(entry, level, sought));
   let start = 0;
   if (typeof cursor === 'string' && /^\d+:\d+$/.test(cursor)) {
     // Count from the oldest matching timestamp so new lines cannot shift the cursor.
@@ -28,34 +34,126 @@ function pageLogs(entries, { cursor, level, query } = {}) {
   };
 }
 
+function publicLogPage(entries, cursor) {
+  return {
+    entries: entries.map(({ at, time, role, level, text }) => ({ at, time, role, level, text })),
+    cursor,
+  };
+}
+
+function logIdentity(entry) {
+  return JSON.stringify([entry.role, entry.at, entry.time, entry.level, entry.text]);
+}
+
+function countLogs(entries) {
+  const counts = new Map();
+  for (const entry of entries) {
+    const key = logIdentity(entry);
+    counts.set(key, (counts.get(key) || 0) + 1);
+  }
+  return counts;
+}
+
 export function createAutopilotView(controller, logStore) {
-  let saved = [], savedRole, savedRevision;
-  let orderedLogs = [], orderedRole, orderedRevision, orderedCurrentLogs;
+  let nextLogSession = 0;
+  const logSessions = new Map();
+  let cachedFirstKey, cachedFirstLogs, cachedFirstPage;
   let plan = [], planAt = -Infinity, planRole;
 
   async function logs(params) {
     const role = controller.roleId || controller.roleHint || 0;
-    const sourceLogs = controller.logs;
+    const sourceLogs = controller.logs || [];
     const current = sourceLogs.filter((entry) => !role || !entry.role || entry.role === role);
     if (!controller.logDatabaseOn) return pageLogs(current, params);
-    if (savedRole !== role || savedRevision !== logStore.revision) {
-      try {
-        const revision = logStore.revision;
-        saved = await logStore.read(Infinity, role);
-        savedRole = role;
-        savedRevision = revision;
-      } catch {
-        return pageLogs(current, params);
+    const level = params?.level || 'all';
+    const query = typeof params?.query === 'string' ? params.query.trim().toLocaleLowerCase() : '';
+    const cursor = params?.cursor ?? null;
+    const predicate = (entry) => matchesLog(entry, level, query);
+
+    try {
+      const pageCursor = typeof cursor === 'string' && /^mix1:\d+:p:\d+$/.test(cursor)
+        ? cursor.match(/^mix1:(\d+):p:(\d+)$/) : null;
+      const storeCursor = typeof cursor === 'string' && /^mix1:\d+:s:/.test(cursor)
+        ? cursor.match(/^mix1:(\d+):s:(.*)$/) : null;
+
+      if (pageCursor || storeCursor) {
+        const session = logSessions.get(Number((pageCursor || storeCursor)[1]));
+        if (session && session.role === role && session.level === level && session.query === query) {
+          if (pageCursor) {
+            const offset = Number(pageCursor[2]);
+            const cacheKey = `p:${offset}`;
+            if (session.pages.has(cacheKey)) return session.pages.get(cacheKey);
+            const entries = session.entries.slice(offset, offset + PAGE_SIZE);
+            const nextOffset = offset + entries.length;
+            const nextCursor = nextOffset < session.entries.length
+              ? `mix1:${session.id}:p:${nextOffset}`
+              : session.storeHasMore ? `mix1:${session.id}:s:${session.storeCursor}` : null;
+            const page = publicLogPage(entries, nextCursor);
+            session.pages.set(cacheKey, page);
+            return page;
+          }
+
+          const position = storeCursor[2];
+          const cacheKey = `s:${position}`;
+          if (session.pages.has(cacheKey)) return session.pages.get(cacheKey);
+          const stored = await logStore.readPage(PAGE_SIZE, role, position, predicate);
+          const entries = [];
+          for (const entry of stored.entries) {
+            const key = logIdentity(entry), count = session.suppressCounts.get(key) || 0;
+            if (count > 0) {
+              if (count === 1) session.suppressCounts.delete(key);
+              else session.suppressCounts.set(key, count - 1);
+            } else entries.push(entry);
+          }
+          const nextPosition = stored.position ?? stored.cursor;
+          const nextCursor = stored.cursor && nextPosition ? `mix1:${session.id}:s:${nextPosition}` : null;
+          const page = publicLogPage(entries, nextCursor);
+          session.pages.set(cacheKey, page);
+          return page;
+        }
       }
+
+      if (typeof logStore.readPage !== 'function') {
+        const stored = await logStore.read(PAGE_SIZE + 1, role);
+        const missing = TLPolicy.logMissing(current.filter(predicate), stored.filter(predicate));
+        return pageLogs([...missing, ...stored.filter(predicate)].sort((left, right) => Number(right.at) - Number(left.at)), params);
+      }
+
+      if (typeof cursor === 'string' && cursor.startsWith('v1:')) {
+        const stored = await logStore.readPage(PAGE_SIZE, role, cursor, predicate);
+        return publicLogPage(stored.entries, stored.cursor);
+      }
+
+      const cacheKey = JSON.stringify([role, logStore.revision, level, query]);
+      if (cachedFirstKey === cacheKey && cachedFirstLogs === sourceLogs) return cachedFirstPage;
+      const currentLogs = current.filter(predicate);
+      const reconciliationLimit = Math.min(550, currentLogs.length + PAGE_SIZE);
+      const stored = await logStore.readPage(reconciliationLimit, role, null, predicate);
+      const missing = TLPolicy.logMissing(currentLogs, stored.entries);
+      const entries = [...missing, ...stored.entries]
+        .sort((left, right) => Number(right.at) - Number(left.at));
+      const session = {
+        id: ++nextLogSession, role, level, query, entries,
+        storeHasMore: Boolean(stored.cursor),
+        storeCursor: stored.position ?? stored.cursor,
+        suppressCounts: countLogs(missing),
+        pages: new Map(),
+      };
+      logSessions.set(session.id, session);
+      while (logSessions.size > 4) logSessions.delete(logSessions.keys().next().value);
+      const firstEntries = entries.slice(0, PAGE_SIZE);
+      const nextOffset = firstEntries.length;
+      const nextCursor = nextOffset < entries.length
+        ? `mix1:${session.id}:p:${nextOffset}`
+        : session.storeHasMore ? `mix1:${session.id}:s:${session.storeCursor}` : null;
+      cachedFirstPage = publicLogPage(firstEntries, nextCursor);
+      cachedFirstKey = cacheKey;
+      cachedFirstLogs = sourceLogs;
+      session.pages.set('p:0', cachedFirstPage);
+      return cachedFirstPage;
+    } catch {
+      return pageLogs(current, params);
     }
-    if (orderedRole !== role || orderedRevision !== savedRevision || orderedCurrentLogs !== sourceLogs) {
-      orderedLogs = [...TLPolicy.logMissing(current, saved), ...saved]
-        .sort((left, right) => right.at - left.at);
-      orderedRole = role;
-      orderedRevision = savedRevision;
-      orderedCurrentLogs = sourceLogs;
-    }
-    return pageLogs(orderedLogs, params);
   }
 
   return async function build({ state, status, now, params, immediate }) {

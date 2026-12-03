@@ -4,7 +4,7 @@ import htm from 'htm';
 import { formatLargeNumber, formatMoney, truncateDisplay } from '../ui-format.mjs';
 import { useScreenInput } from '../ui.mjs';
 import { Panel, Selectable, SubTabs, listMove, useFocusZone, useListWindow,
-  useRequestFocus, useScreenActions, useScreenCursor, useZoneFocus } from '../ui-layout.mjs';
+  useActionBarDividers, useRequestFocus, useScreenActions, useScreenCursor, useZoneFocus } from '../ui-layout.mjs';
 
 const html = htm.bind(React.createElement);
 
@@ -388,12 +388,16 @@ function StatisticsPanel({ statistics, columns, rows }) {
   } });
   const summaryFocused = useZoneFocus('autopilot-stat-summary');
   const periodsFocused = useZoneFocus('autopilot-stat-period-tabs');
-  return html`<${Box} flexDirection="row" width=${columns} height=${rows}>
-    <${Panel} title=${`收益 ${periodName}`} active=${summaryFocused || periodsFocused} columns=${Math.floor(columns / 2)}
-      rows=${rows} joinTop joinRight joinBottom>
+  const bodyRows = Math.max(2, rows - 2);
+  return html`<${Box} flexDirection="column" width=${columns} height=${rows}>
+    <${Panel} title=${`收益 ${periodName}`} active=${periodsFocused} columns=${columns} rows=${2} joinTop joinBottom>
       <${SubTabs} labels=${periods.map(([label]) => ({ label, key: '' }))} active=${selectedPeriod}
-        columns=${Math.floor(columns / 2) - 2} zone="autopilot-stat-period-tabs" order=${1}
+        columns=${columns - 2} zone="autopilot-stat-period-tabs" order=${1}
         onSelect=${setSelectedPeriod} />
+    </${Panel}>
+    <${Box} flexDirection="row" width=${columns} height=${bodyRows}>
+    <${Panel} title="收益" active=${summaryFocused} columns=${Math.floor(columns / 2)}
+      rows=${bodyRows} joinTop joinRight joinBottom>
       ${fields.map(([label, value], index) => html`<${Selectable} key=${label} zone="autopilot-stat-summary"
         width=${Math.floor(columns / 2) - 2} selected=${index === selectedMetric}
         hint=${`${label} ${value}`} onClick=${() => setSelectedMetric(index)}>
@@ -401,7 +405,7 @@ function StatisticsPanel({ statistics, columns, rows }) {
       </${Selectable}>`)}
     </${Panel}>
     <${Panel} title=${`地图记录 ${mapRows.length ? `${selectedMap + 1}/${mapRows.length}` : '0/0'}`}
-      zone="autopilot-stat-maps" columns=${columns - Math.floor(columns / 2)} rows=${rows} joinTop joinLeft joinBottom>
+      zone="autopilot-stat-maps" columns=${columns - Math.floor(columns / 2)} rows=${bodyRows} joinTop joinLeft joinBottom>
       <${Box} flexDirection="column" flexGrow=${1}>
         ${mapRows.length ? mapRows.slice(mapWindow.start, mapWindow.end).map((entry, offset) => {
           const index = mapWindow.start + offset;
@@ -415,6 +419,7 @@ function StatisticsPanel({ statistics, columns, rows }) {
         }) : html`<${Selectable} zone="autopilot-stat-maps" width=${columns - Math.floor(columns / 2) - 1} selected dimColor>暂无地图统计</${Selectable}>`}
       </${Box}>
     </${Panel}>
+    </${Box}>
   </${Box}>`;
 }
 
@@ -466,7 +471,7 @@ function SettingsPanel({ config, columns, rows }) {
           const index = fieldWindow.start + offset;
           const value = truncateDisplay(`${entry.label}　${entry.value}`, columns - firstWidth - 3);
           return html`<${Selectable} key=${`${entry.label}-${index}`} zone="autopilot-settings-fields"
-            width=${columns - firstWidth - 1} selected=${index === selectedField} hint={value}
+            width=${columns - firstWidth - 1} selected=${index === selectedField} hint=${value}
             onClick=${() => setSelectedField(index)}
             onWheel=${(delta) => setSelectedField((current) => Math.max(0, Math.min(fields.length - 1, current + delta * 3)))}>
             ${value}
@@ -493,6 +498,10 @@ export function AutopilotScreen({ model = {}, status, params = {}, columns = 80,
   const enabled = Boolean(liveStatus.enabled ?? model.enabled);
   const currentIndex = SECTIONS.findIndex(([id]) => id === section);
   const sectionLabel = SECTIONS[currentIndex]?.[1] || '状态';
+  const actionDivider = section === 'status' || section === 'statistics'
+    ? Math.floor(columns / 2) - 1
+    : section === 'settings' ? Math.max(22, Math.floor(columns * 0.34)) - 1 : undefined;
+  useActionBarDividers(...(actionDivider === undefined ? [] : [actionDivider]));
   const screenActions = actions(model, liveStatus).map((entry) => ({
     ...entry,
     run: () => { void onCommand(entry.name, entry.args); },

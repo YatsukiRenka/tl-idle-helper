@@ -42,6 +42,25 @@ export function truncateDisplay(value, maxWidth) {
   return `${result}…`;
 }
 
+export function wrapDisplay(value, maxWidth) {
+  const lines = [];
+  let line = '';
+  let width = 0;
+  for (const character of String(value ?? '')) {
+    const nextWidth = characterWidth(character);
+    if (character === '\n' || (line && width + nextWidth > maxWidth)) {
+      lines.push(line);
+      line = '';
+      width = 0;
+      if (character === '\n' || character === ' ') continue;
+    }
+    line += character;
+    width += nextWidth;
+  }
+  if (line || !lines.length) lines.push(line);
+  return lines;
+}
+
 export function formatMoney(copper) {
   return TLPolicy.coins(copper);
 }
