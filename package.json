@@ -1,0 +1,19 @@
+{
+  "name": "tl-idle-helper",
+  "version": "0.1.0",
+  "private": true,
+  "description": "TL挂机助手：油猴脚本与命令行版",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "tl": "src/cli/main.mjs"
+  },
+  "scripts": {
+    "build": "node build.js"
+  },
+  "dependencies": {
+    "ws": "^8.23.1"
+  }
+}
