@@ -35,16 +35,20 @@ Send `{ type: 'command', id, name, args }` with a unique `id` for each pending c
 | `getConfig`, `exportConfig` | | Current plain configuration object |
 | `setConfig` | `config` | Normalized saved configuration |
 | `exportFull` | | Userscript-compatible `tl-autopilot-full` object |
-| `importConfig` | `file` as JSON text or an object. Optional `choices: { settings, records }` with lists of role IDs for full-import overwrites | Updated plain config or `{ reloading: true }` for a full import |
+| `importConfig` | `file` as JSON text or an object. Optional `choices: { settings, records }` with lists of role IDs for full-import overwrites. Optional `overwriteSettings: true` opts the command caller into applying matching full-export role settings when `choices` is omitted. | Updated plain config or `{ reloading: true }` for a full import |
 | `quit` | | Flushes data, leaves the saved running flag alone, replies, then exits with code `0` |
 
 When a full import or online core reload needs a fresh controller, the worker flushes and exits with code `75` if enabled or `76` if paused. Supervisors restart those workers immediately and pass the corresponding `autostart` value. Unexpected exits use crash backoff, which resets after ten continuous minutes online. Exit code `77` ends the worker slot. Once the supervisor is quitting, it does not restart workers.
 
 ## Manual play
 
-Send `{ type: 'input' }` on each key press on a game screen. It has no reply. Both input and actions extend `manualUntil` to at least five seconds from receipt.
+Only game-changing actions hold the autopilot back. The worker renews a five-second hold while such an action is pending and guarantees five seconds after its reply. Read-only requests for monster details, 秦皇队伍, potion lists, online players, rankings, or player details do not hold it back. Bare server texts `Success`, `Succeeded`, and `OK` are replaced by the action's client fallback text.
 
-Send `{ type: 'action', id, name, args }` with a unique reply ID. The normal response envelope has `ok: true` and `value: { ok, message, data }`. The inner `ok` records whether the game accepted the request or, for commands without a reply, whether it was sent. `data` is a small action-specific result or `null`. For battle commands it identifies the next battle frame as the source of confirmation. The worker logs each action result with prefix `手动：`.
+Navigation, role and screen changes, scrolling, opening details, help, palette browsing, and log-pane navigation send no yield message. Screen subscriptions still use `{ type: 'view' }`, and explicit read-only detail requests remain non-yielding. Legacy `{ type: 'input' }` messages are accepted as no-ops for compatibility.
+
+Send `{ type: 'preparing', active: true }` while an overlay is preparing a game action, such as a confirmation card or a quantity or text input for a sale, purchase, chat message, or warehouse move. The first `true` starts a preparation lease. While active, the worker keeps `manualUntil` at least five seconds ahead, capped at two minutes from that first message. Repeated `true` messages do not restart the cap. Send `{ type: 'preparing', active: false }` when the overlay closes. The worker stops renewing the lease and keeps the autopilot held for five seconds after this message. Each overlay has its own two-minute cap.
+
+Send `{ type: 'action', id, name, args }` with a unique reply ID. The normal response envelope has `ok: true` and `value: { ok, message, data }`. The inner `ok` records whether the game accepted the request or, for commands without a reply, whether it was sent. `data` is a small action-specific result or `null`. For battle commands it identifies the next battle frame as the source of confirmation. The worker logs each action result as `手动：<操作>：<结果>`.
 
 The worker checks guards against its current role, inventory and battle frame, and sends only known command types. Manual actions wait up to three seconds for an active autopilot step to settle, then recheck their guards. A longer hand-off returns `托管正在执行操作，请稍候`.
 

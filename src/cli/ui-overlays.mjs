@@ -2,6 +2,7 @@ import React from 'react';
 import { Box, Text } from 'ink';
 import htm from 'htm';
 import { MouseTarget, Panel, Selectable } from './ui-layout.mjs';
+import { truncateDisplay, wrapDisplay } from './ui-format.mjs';
 import { linuxDoCodeAddress } from './linuxdo.mjs';
 
 const html = htm.bind(React.createElement);
@@ -12,7 +13,11 @@ export function helpRows(overlay) {
     'Tab / Shift+Tab 切焦点　[ / ] 切屏　, / . 切角色',
     'Ctrl+T 托管　Ctrl+P 命令　Ctrl+L 日志　? 帮助　Esc 返回',
     'Ctrl+C 关闭窗口或双按退出　Ctrl+Q 双按退出',
-    '↑/↓ 移动列表　←/→ 移动页签或技能　Enter 操作　PgUp/PgDn 翻页',
+    '↑/↓ 移动列表，到边缘时切焦点。静态面板直接切焦点。',
+    '页签 → 子页签 → 内容 → 操作。Esc 回上一级。',
+    '←/→ 直接切页签；在列表或静态面板切同级子页签。',
+    '技能和操作栏用 ←/→ 选择，Enter 执行。需要前往 NPC 的页签用 Enter 确认。',
+    '浏览期间托管继续。准备游戏操作时最多让行 2 分钟，结束后让行 5 秒。',
     'Home/End 跳转列表　鼠标悬停查看操作　右键打开行菜单',
     '滚轮滚动列表　Shift+拖动 选择终端文字',
     ...overlay.actions.map(([key, label]) => `${key || 'Enter'} ${label}`),
@@ -32,12 +37,12 @@ export function UiOverlay({ overlay, columns, rows, joinBottom, wide, onRow, onW
     return html`<${React.Fragment}>
     <${Panel} title="命令面板" columns=${columns} rows=${2} joinTop joinBottom active=${!listFocus}>
       <${Selectable} width=${width} selected=${!listFocus} hint="编辑搜索" onClick=${() => onRow('query')}>
-        ${`⌕ ${overlay.query || '搜索页面或当前页面操作'}`}
+        ${`⌕ ${overlay.query || '搜索页签、当前操作或导入配置'}`}
       </${Selectable}>
     </${Panel}>
     <${Panel} title=${`命令 ${position}`} columns=${columns} rows=${rows - 2} joinTop joinBottom=${joinBottom}
       bottomLeftGlyph=${wide ? '┴' : undefined} active=${listFocus}>
-      ${hints('Tab 焦点　↑/↓ 选择　Enter 执行　Esc 关闭　[ / ] 切屏　, / . 切角色')}
+      ${hints('Tab 焦点　↑/↓ 选择　Enter 打开页签或执行命令　Esc 关闭')}
       <${MouseTarget} flexDirection="column" flexGrow=${1} onWheel=${onWheel}>
         ${overlay.entries.length ? overlay.entries.map((entry, index) => {
           const row = index + overlay.offset;
@@ -47,7 +52,7 @@ export function UiOverlay({ overlay, columns, rows, joinBottom, wide, onRow, onW
             dimColor=${Boolean(entry.reason)} hint=${entry.reason || `执行 ${entry.label}`} onClick=${() => onRow(row)}>
             ${label}
           </${Selectable}>`;
-        }) : html`<${Text}>没有匹配项</${Text}>`}
+        }) : html`<${Selectable} width=${width} selected=${listFocus} dimColor>没有匹配项</${Selectable}>`}
       </${MouseTarget}>
     </${Panel}>
     </${React.Fragment}>`;
@@ -69,8 +74,14 @@ export function UiOverlay({ overlay, columns, rows, joinBottom, wide, onRow, onW
 
   if (overlay.type === 'confirm') {
     const cancel = overlay.selected === 1;
+    const maxLines = Math.max(1, rows - (joinBottom ? 2 : 3));
+    const lines = wrapDisplay(overlay.text, width);
+    if (lines.length > maxLines) {
+      lines.length = maxLines;
+      lines[maxLines - 1] = truncateDisplay(`${lines[maxLines - 1]}…`, width);
+    }
     return card(overlay.title || '请确认', html`<${React.Fragment}>
-      <${Text}>${overlay.text}</${Text}>
+      <${Text}>${lines.join('\n')}</${Text}>
       <${Box} gap=${1}>
         <${Selectable} selected=${!cancel} onClick=${() => onRow(0)}>［Enter 确认］</${Selectable}>
         <${Selectable} selected=${cancel} onClick=${() => onKey('', { escape: true })}>［Esc 取消］</${Selectable}>
@@ -81,7 +92,7 @@ export function UiOverlay({ overlay, columns, rows, joinBottom, wide, onRow, onW
   if (overlay.type === 'input') {
     return card(overlay.input.title || '输入', html`<${React.Fragment}>
       <${Text}>${overlay.input.label || '内容'}</${Text}>
-      <${Selectable} selected width=${width}>${overlay.value || ' '}</${Selectable}>
+      <${Selectable} selected width=${width}>${overlay.value || '▏'}</${Selectable}>
       ${overlay.error ? html`<${Text} color="yellow">${overlay.error}</${Text}>` : null}
       ${hints('Enter 确认　Esc 取消')}
     </${React.Fragment}>`);

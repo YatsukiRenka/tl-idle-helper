@@ -1635,6 +1635,72 @@
         ...(options.length > 1 ? { replaceId: best.replaceId } : {}),
       };
     }
+    const displayScorePrefs = new WeakMap();
+    function scorePrefs(prefs, type) {
+      prefs ||= DEFAULTS;
+      let cached = displayScorePrefs.get(prefs);
+      if (!cached) displayScorePrefs.set(prefs, cached = {});
+      const scoring = type === 'power' ? 'linear' : 'combat';
+      const weights = type === 'power' ? WEIGHTS : prefs.gear.weights;
+      if (!cached[type] || cached[type].gear.scoring !== scoring || cached[type].gear.weights !== weights ||
+          cached[type].gear.defenseWeight !== prefs.gear.defenseWeight || cached[type].gear.autoDefense !== prefs.gear.autoDefense) {
+        cached[type] = prefs.gear.scoring === scoring && prefs.gear.weights === weights
+          ? prefs : { ...prefs, gear: { ...prefs.gear, scoring, weights } };
+      }
+      return cached[type];
+    }
+    function bagScoreLabel(eq, state, prefs, scored = {}) {
+      const type = prefs.market.bagScoreType;
+      const scoringPrefs = scorePrefs(prefs, type);
+      const score = Math.round(scored.score ?? equipmentScore(eq, state, scoringPrefs));
+      const gain = scored.gain ?? projectedGain(eq, state, scoringPrefs);
+      const pct = gain.percent;
+      const sign = pct > 0 ? '+' : '';
+      const up = pct >= num(prefs.gear?.minGainPercent, 1);
+      const short = score >= 10000 ? (score / 10000).toFixed(score >= 100000 ? 0 : 1) + '万' : String(score);
+      if (gain.pending || scoringPrefs.gear.scoring === 'combat') {
+        const signed = (value) => (value >= 0 ? '+' : '') + value.toFixed(1);
+        return {
+          text: (!gain.pending && pct > 0 ? '▲' : '') + short,
+          color: gain.pending ? '#e0e0e0' : up ? '#69f0ae' : pct > 0 ? '#c5e1a5' : '#e0e0e0',
+          title: '战力 ' + score + '\n' + (gain.pending ? '实战评分等待战斗数据' :
+            '换上后实战评分 ' + signed(pct) + '%（输出 ' + signed(gain.outputPercent) +
+            '%，生存 ' + signed(gain.survivalPercent) + '%）'),
+        };
+      }
+      return {
+        text: (pct > 0 ? '▲' : '') + short,
+        color: up ? '#69f0ae' : pct > 0 ? '#c5e1a5' : '#e0e0e0',
+        title: '战力 ' + score + '\n替换同部位后整套 ' + Math.round(gain.current) + ' → ' +
+          Math.round(gain.after) + '（' + sign + pct.toFixed(1) + '%）',
+      };
+    }
+    function equipmentTooltipInfo(item, state, prefs, context) {
+      if (!item?.equipTmpl) return null;
+      const combatPrefs = scorePrefs(prefs, 'combat');
+      const pending = combatWeights(state, combatPrefs) === null;
+      const compare = context?.compare !== false && !item.isEquipped;
+      const gain = compare && !pending ? projectedGain(item, state, combatPrefs) : null;
+      const signed = (value) => (value >= 0 ? '+' : '') + value.toFixed(1);
+      return {
+        power: Math.round(equipmentScore(item, state, scorePrefs(prefs, 'power'))),
+        score: Math.round(equipmentScore(item, state, combatPrefs)),
+        pending,
+        compare,
+        powerUp: compare && projectedGain(item, state, scorePrefs(prefs, 'power')).gain > 0,
+        combatUp: !!gain && gain.gain > 0,
+        title: context?.title ?? (pending ? '实战评分等待战斗数据' : gain ?
+          '换上后实战评分 ' + signed(gain.percent) + '%（输出 ' +
+          signed(gain.outputPercent) + '%，生存 ' + signed(gain.survivalPercent) + '%）' : ''),
+      };
+    }
+    function equipmentTooltipScoreText(info) {
+      return '实战评分: ' + (info.pending ? '待战斗数据' : info.score.toLocaleString());
+    }
+    function profileScoreInfo(stats, state, prefs) {
+      const value = characterScore(stats, state, scorePrefs(prefs, 'combat'));
+      return { score: Math.round(value), pending: value === null };
+    }
     const countItem = (s, id) =>
       array(s.bagItems)
         .filter((i) => num(i.itemId) === num(id))
@@ -4866,6 +4932,7 @@
       equipmentStats, bloodJadeLevel, bloodJadeSet,
       scoreStats,
       equipmentScore, equipmentValues, characterScore, SCORE_UNIT, CRIT_CHANCE_OFFSET, scoringDetail, SCORE_ATTRIBUTES,
+      scorePrefs, bagScoreLabel, equipmentTooltipInfo, equipmentTooltipScoreText, profileScoreInfo,
       artifactUptime, artifactEffects, artifactAdvice, gearAdvice, PET_LEVEL_HELP,
       projectedGain, slotCapacity, gearOptions, takeOffFirst, action,
       countItem,
@@ -9569,21 +9636,8 @@
     }
     const BAG_BOUND_SELECT = 'select[aria-label="绑定状态筛选"]';
     class MarketScore {
-      static scoreCache = new WeakMap();
       static scorePrefs(prefs, type) {
-        let cached = MarketScore.scoreCache.get(prefs);
-        if (!cached) {
-          cached = {};
-          MarketScore.scoreCache.set(prefs, cached);
-        }
-        const scoring = type === 'power' ? 'linear' : 'combat';
-        const weights = type === 'power' ? P.WEIGHTS : prefs.gear.weights;
-        if (!cached[type] || cached[type].gear.scoring !== scoring || cached[type].gear.weights !== weights ||
-            cached[type].gear.defenseWeight !== prefs.gear.defenseWeight || cached[type].gear.autoDefense !== prefs.gear.autoDefense) {
-          cached[type] = prefs.gear.scoring === scoring && prefs.gear.weights === weights
-            ? prefs : { ...prefs, gear: { ...prefs.gear, scoring, weights } };
-        }
-        return cached[type];
+        return P.scorePrefs(prefs, type);
       }
       // A 商会 listing scores when it holds one piece of equipment; plain equipment objects score as they are.
       static equipment(it, state) {
@@ -9870,23 +9924,7 @@
         };
       }
       tipInfo(item, state, prefs, context) {
-        if (!item?.equipTmpl) return null;
-        const combatPrefs = MarketScore.scorePrefs(prefs, 'combat'),
-          pending = P.combatWeights(state, combatPrefs) === null,
-          compare = context?.compare !== false && !item.isEquipped,
-          gain = compare && !pending ? P.projectedGain(item, state, combatPrefs) : null,
-          signed = (v) => (v >= 0 ? '+' : '') + v.toFixed(1);
-        return {
-          power: Math.round(P.equipmentScore(item, state, MarketScore.scorePrefs(prefs, 'power'))),
-          score: Math.round(P.equipmentScore(item, state, combatPrefs)),
-          pending,
-          compare,
-          powerUp: compare && P.projectedGain(item, state, MarketScore.scorePrefs(prefs, 'power')).gain > 0,
-          combatUp: !!gain && gain.gain > 0,
-          title: context?.title ?? (pending ? '实战评分等待战斗数据' : gain ?
-            '换上后实战评分 ' + signed(gain.percent) + '%（输出 ' +
-            signed(gain.outputPercent) + '%，生存 ' + signed(gain.survivalPercent) + '%）' : ''),
-        };
+        return P.equipmentTooltipInfo(item, state, prefs, context);
       }
       drawBound(el, item) {
         let line = el.querySelector('.tl-tip-bound');
@@ -9938,7 +9976,7 @@
         }
         power.textContent = '战斗力: ' + info.power.toLocaleString();
         power._tipKey = key;
-        line.textContent = '实战评分: ' + (info.pending ? '待战斗数据' : info.score.toLocaleString());
+        line.textContent = P.equipmentTooltipScoreText(info);
         line.title = info.title;
         anchor.parentNode.insertBefore(power, anchor.nextSibling);
         power.parentNode.insertBefore(line, power.nextSibling);
@@ -9969,7 +10007,7 @@
         score.className = power.className + ' tl-tip-score';
         for (const attr of power.attributes)
           if (attr.name.startsWith('data-v-')) score.setAttribute(attr.name, attr.value);
-        score.textContent = '实战评分: ' + (info.pending ? '待战斗数据' : info.score.toLocaleString());
+        score.textContent = P.equipmentTooltipScoreText(info);
         score.title = info.title;
         score._tipKey = key;
         anchor.parentNode.insertBefore(score, anchor.nextSibling);
@@ -9995,11 +10033,7 @@
         return view;
       }
       profileScore(stats, state, prefs) {
-        const value = P.characterScore(stats, state, MarketScore.scorePrefs(prefs, 'combat'));
-        return {
-          score: Math.round(value),
-          pending: value === null,
-        };
+        return P.profileScoreInfo(stats, state, prefs);
       }
       state() {
         const c = this.controller.bridge.character(), field = (k) => c ? storeField(c, k) : undefined,
@@ -10454,37 +10488,10 @@
         const entry = MarketScore.entry(view, eq, true),
           key = JSON.stringify([prefs.market.bagScoreType, prefs.gear?.minGainPercent]);
         if (Object.hasOwn(entry.labels, key)) return entry.labels[key];
-        const scoringPrefs = MarketScore.scorePrefs(prefs, prefs.market.bagScoreType);
-        const score = Math.round(MarketScore.score(entry, prefs.market.bagScoreType, view)),
-          gain = MarketScore.gain(entry, prefs.market.bagScoreType, view),
-          pct = gain.percent,
-          sign = pct > 0 ? '+' : '',
-          up = pct >= P.num(prefs.gear?.minGainPercent, 1),
-          short = score >= 10000 ? (score / 10000).toFixed(score >= 100000 ? 0 : 1) + '万' : String(score);
-        if (gain.pending || scoringPrefs.gear.scoring === 'combat') {
-          const signed = (v) => (v >= 0 ? '+' : '') + v.toFixed(1);
-          return entry.labels[key] = { text: (!gain.pending && pct > 0 ? '▲' : '') + short,
-            color: gain.pending ? '#e0e0e0' : up ? '#69f0ae' : pct > 0 ? '#c5e1a5' : '#e0e0e0',
-            title: '战力 ' + score + '\n' + (gain.pending ? '实战评分等待战斗数据' :
-              '换上后实战评分 ' + signed(pct) + '%（输出 ' + signed(gain.outputPercent) +
-              '%，生存 ' + signed(gain.survivalPercent) + '%）'),
-          };
-        }
-        return entry.labels[key] = {
-          text: (pct > 0 ? '▲' : '') + short,
-          color: up ? '#69f0ae' : pct > 0 ? '#c5e1a5' : '#e0e0e0',
-          title:
-            '战力 ' +
-            score +
-            '\n替换同部位后整套 ' +
-            Math.round(gain.current) +
-            ' → ' +
-            Math.round(gain.after) +
-            '（' +
-            sign +
-            pct.toFixed(1) +
-            '%）',
-        };
+        return entry.labels[key] = P.bagScoreLabel(eq, state, prefs, {
+          score: MarketScore.score(entry, prefs.market.bagScoreType, view),
+          gain: MarketScore.gain(entry, prefs.market.bagScoreType, view),
+        });
       }
       scanBag(grids, state, prefs, getCollection = () => this.inventoryCollection(state)) {
         const scoring = prefs.market.bagScore !== false;

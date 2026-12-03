@@ -16,6 +16,28 @@ const POTION_PENDING_MS = 5_000;
 const CHAT_THROTTLE_MS = 2_000;
 const HANDOFF_TIMEOUT = 3_000;
 const QINHUANG_MAPS = new Set([20054, 20055]);
+const PREPARING_LIMIT_MS = 120_000;
+const GAME_ACTIONS = new Set([
+  'startBattle', 'stopBattle', 'queueSkill', 'travel', 'goToMap', 'qinhuangCreate',
+  'qinhuangJoin', 'qinhuangStart', 'qinhuangLeave', 'qinhuangSoloEnter', 'qinhuangSoloBattle',
+  'equip', 'takeOff', 'setEquipmentLock', 'levelUp', 'useItem', 'sellItem', 'sellBatch',
+  'deposit', 'withdraw', 'saveSettings', 'upgradeHeart', 'setStance', 'setRageSkill',
+  'upgradeLegacySkill', 'buyShopItem', 'sendChat',
+]);
+
+const ACTION_LABELS = Object.freeze({
+  startBattle: '开始战斗', stopBattle: '停止战斗', queueSkill: '预约技能', travel: '前往地图',
+  goToMap: '前往地图', monsterDetails: '查看怪物详情', qinhuangBrowse: '刷新秦皇队伍',
+  qinhuangCreate: '创建秦皇队伍', qinhuangJoin: '加入秦皇队伍',
+  qinhuangStart: '开始秦皇队伍', qinhuangLeave: '离开秦皇队伍',
+  qinhuangSoloEnter: '进入秦皇地宫', qinhuangSoloBattle: '开始单人战斗',
+  equip: '装备', takeOff: '卸下装备', setEquipmentLock: '切换装备锁定', levelUp: '升级',
+  useItem: '使用道具', sellItem: '出售', sellBatch: '批量出售装备', deposit: '存入仓库',
+  withdraw: '取出仓库物品', potionList: '刷新药品列表', saveSettings: '保存设置',
+  upgradeHeart: '升级心法', setStance: '设置姿态技能', setRageSkill: '设置怒气技能',
+  upgradeLegacySkill: '升级技能', buyShopItem: '购买', sendChat: '发送聊天',
+  onlineList: '刷新在线列表', leaderboard: '刷新排行榜', playerDetail: '查看玩家资料',
+});
 
 function role(state) {
   return state?.character?.role ?? null;
@@ -49,6 +71,33 @@ function rowById(rows, id) {
 
 function itemName(item) {
   return item?.equipTmpl?.name ?? item?.itemTmpl?.name ?? item?.name ?? '物品';
+}
+
+function actionLabel(name, args, state) {
+  const label = ACTION_LABELS[name] || '操作';
+  let item = null;
+  if (name === 'equip' || name === 'takeOff' || name === 'setEquipmentLock') {
+    item = inventoryItem(state, args.kind === 'warehouse' ? 'warehouseGear' : 'gear', args.roleEquipId);
+  } else if (name === 'useItem') {
+    item = inventoryItem(state, 'bag', args.bagItemId);
+  } else if (name === 'sellItem') {
+    item = inventoryItem(state, args.kind === 'gear' ? 'gear' : 'bag', args.id);
+  } else if (name === 'deposit') {
+    item = inventoryItem(state, args.kind === 'gear' ? 'gear' : 'bag', args.id);
+  } else if (name === 'withdraw') {
+    item = inventoryItem(state, args.kind === 'gear' ? 'warehouseGear' : 'warehouse', args.id);
+  } else if (name === 'buyShopItem') {
+    item = rowById(state.shop?.items, args.shopItemId);
+  } else if (name === 'travel' || name === 'goToMap' || name === 'qinhuangSoloEnter') {
+    item = mapById(state, args.mapId);
+  } else if (name === 'queueSkill') {
+    item = frame(state)?.player?.skills?.find((skill) => Number(skill.id) === Number(args.skillId));
+  } else if (name === 'playerDetail') {
+    return `${label} ${args.roleId}`;
+  }
+  if (!item) return label;
+  if (name === 'setEquipmentLock') return `${item.isLocked ? '解锁' : '锁定'} ${itemName(item)}`;
+  return `${label} ${itemName(item)}`;
 }
 
 function itemTemplateId(item) {
@@ -663,17 +712,40 @@ export class ManualActions {
     this.timeout = timeout ?? connection?.timings?.stageResponseTimeout ?? DEFAULT_TIMEOUT;
     this.handoffTimeout = handoffTimeout;
     this.activeTasks = 0;
+    this.activeGameTasks = 0;
     this.qinhuangPending = false;
     this.lateReservations = new Map();
     this.closed = false;
+    this.preparing = false;
+    this.preparingUntil = 0;
   }
 
   get active() {
     return this.activeTasks > 0 || Boolean(this.idleWaiters?.size);
   }
 
-  input() {
+  get activeGameAction() {
+    return this.activeGameTasks > 0;
+  }
+
+  prepare(active) {
+    if (active) {
+      if (this.preparing) return;
+      this.preparing = true;
+      this.preparingUntil = this.now() + PREPARING_LIMIT_MS;
+      this.refreshPreparation();
+      return;
+    }
+    if (!this.preparing) return;
+    this.preparing = false;
+    this.preparingUntil = 0;
     this.holdAutopilot();
+  }
+
+  refreshPreparation() {
+    if (!this.preparing || this.now() >= this.preparingUntil) return;
+    const until = Math.min(this.now() + 5000, this.preparingUntil);
+    this.controller.manualUntil = Math.max(Number(this.controller.manualUntil || 0), until);
   }
 
   holdAutopilot(duration = 5000) {
@@ -682,9 +754,14 @@ export class ManualActions {
   }
 
   async execute(name, args = {}) {
+    const gameAction = GAME_ACTIONS.has(name);
+    const label = actionLabel(name, args, this.state);
     const qinhuangMutation = isQinhuangMutation(name);
-    this.input();
     this.activeTasks++;
+    if (gameAction) {
+      this.activeGameTasks++;
+      this.holdAutopilot();
+    }
     let ownsQinhuangPending = false;
     let result;
     try {
@@ -710,9 +787,11 @@ export class ManualActions {
       result = { ok: false, message: error instanceof Error ? error.message : String(error), data: null };
     } finally {
       if (ownsQinhuangPending) this.qinhuangPending = false;
+      if (gameAction) this.activeGameTasks--;
       this.activeTasks--;
     }
-    this.logResult(result);
+    if (gameAction) this.holdAutopilot();
+    this.logResult(result, label);
     return result;
   }
 
@@ -832,7 +911,8 @@ export class ManualActions {
       const ok = packet.success === true;
       if (!ok) this.clearPotionUses(plan.potionKinds);
       const fallback = typeof plan.failure === 'function' ? plan.failure('') : plan.failure;
-      const message = serverMessage || (ok ? plan.success : fallback) || '操作失败';
+      const message = serverMessage && !/^(?:success|succeeded|ok)$/iu.test(serverMessage)
+        ? serverMessage : (ok ? plan.success : fallback) || (ok ? '操作成功' : '操作失败');
       return { ok, message, data: ok ? plan.data ?? null : null };
     } catch (error) {
       throw error;
@@ -962,9 +1042,9 @@ export class ManualActions {
     return true;
   }
 
-  logResult(result) {
+  logResult(result, label) {
     const level = result.ok ? 'success' : 'warning';
-    this.controller.log(`手动：${result.message}`, level);
+    this.controller.log(`手动：${label}：${result.message}`, level);
   }
 
   close() {

@@ -136,7 +136,7 @@ async function runLocked() {
   }
   const storage = fileStorage(paths.storage, { onWarning: warnHost });
   const logStore = fileLogStore(paths.logs, { onWarning: warnHost });
-  const connectionOptions = { url: testServerUrl(process.env.TL_SERVER_URL) };
+  const connectionOptions = { url: workerData.importOnly ? undefined : testServerUrl(process.env.TL_SERVER_URL) };
   if (workerData.connectionTimings) connectionOptions.timings = workerData.connectionTimings;
   const connection = new GameConnection(account, connectionOptions);
   const state = new GameState();
@@ -244,7 +244,7 @@ async function runLocked() {
   const controllerTick = controller.tick.bind(controller);
   controller.tick = async (...args) => {
     monitorPersistence();
-    if (manual.active) manual.input();
+    if (manual.activeGameAction) manual.holdAutopilot();
     if (persistenceError) {
       if (controller.enabled) controller.pause(`数据保存失败，托管已暂停：${persistenceError}`);
       return;
@@ -612,6 +612,7 @@ async function runLocked() {
   }
 
   const statusTimer = setInterval(() => {
+    manual.refreshPreparation();
     publishStatus();
     views.update();
   }, 250);
@@ -788,14 +789,19 @@ async function runLocked() {
     return { inventoryCapacity, bagItems, equipments, warehouseItems, warehouseEquips };
   }
 
-  async function importConfig(file, choices) {
+  async function importConfig(file, choices, { overwriteSettings = false } = {}) {
     if (file === undefined) throw new Error('缺少配置文件');
     const parsed = TLPolicy.transferFile(typeof file === 'string' ? file : JSON.stringify(file));
     if (parsed.kind === 'full') {
       if (parsed.logs.some((entry) => !entry || typeof entry !== 'object' || Array.isArray(entry)))
         throw new Error('全量配置日志格式不对');
-      const role = state.character.role?.id ?? 0;
-      const { data } = TLPolicy.transferMergeData(controller.storageSnapshot(), parsed, role, choices);
+      const role = state.character.role?.id || controller.roleId || controller.roleHint || parsed.meta.roleId || 0;
+      const local = controller.storageSnapshot();
+      const selectedChoices = choices || (overwriteSettings
+        ? { settings: TLPolicy.transferMerge(local, parsed, role).roles
+          .filter(({ after }) => after).map(({ role: roleId }) => roleId) }
+        : undefined);
+      const { data } = TLPolicy.transferMergeData(local, parsed, role, selectedChoices);
       for (const [key, value] of Object.entries(data)) {
         if (!TLPolicy.transferKey(key)) continue;
         if (typeof JSON.stringify(value) !== 'string') throw new Error('全量配置数据无法保存');
@@ -807,7 +813,7 @@ async function runLocked() {
         for (const callback of exitCallbacks) callback();
         const before = controller.storageSnapshot();
         const affected = Object.keys(data).filter(TLPolicy.transferKey);
-        const runningKeys = [
+        const runningKeys = workerData.importOnly ? [] : [
           ...(controller.roleId || controller.roleHint
             ? [`${TLRuntime.PREFIX}:running:${controller.roleId || controller.roleHint}`] : []),
           `${TLRuntime.PREFIX}:running`,
@@ -817,8 +823,10 @@ async function runLocked() {
           for (const [key, value] of Object.entries(data)) {
             if (TLPolicy.transferKey(key)) storage.setItem(`${TLRuntime.PREFIX}:${key}`, JSON.stringify(value));
           }
-          const running = JSON.stringify(controller.enabled);
-          for (const key of runningKeys) storage.setItem(key, running);
+          if (!workerData.importOnly) {
+            const running = JSON.stringify(controller.enabled);
+            for (const key of runningKeys) storage.setItem(key, running);
+          }
           storage.flush();
         } catch (error) {
           for (const key of affected) {
@@ -834,7 +842,7 @@ async function runLocked() {
           throw error;
         }
         controller.log('已导入全量配置');
-        controller.reloadPage();
+        if (!workerData.importOnly) controller.reloadPage();
       } finally {
         if (!reloadRequested && !quitting) controller.reloading = false;
       }
@@ -932,14 +940,19 @@ async function runLocked() {
         controller.pendingMapRates?.forEach((rates) => rates.flush());
         storage.flush();
         return controller.exportData(controller.prefs);
-      case 'importConfig': return importConfig(args.file, args.choices);
+      case 'importConfig': return importConfig(args.file, args.choices, { overwriteSettings: Boolean(args.overwriteSettings) });
       default: throw new Error('未知指令：' + name);
     }
   }
 
   parentPort.on('message', (request) => {
     if (request?.type === 'input') {
-      if (!quitting && !reloadRequested) manual.input();
+      // Legacy compatibility. Navigation and key presses do not yield the autopilot.
+      return;
+    }
+    if (request?.type === 'preparing') {
+      if (!quitting && !reloadRequested && typeof request.active === 'boolean')
+        manual.prepare(request.active);
       return;
     }
     if (request?.type === 'view') {
@@ -974,7 +987,12 @@ async function runLocked() {
         if (name === 'quit') {
           await shutdown();
           reply(true);
-        } else reply(true, await command(name, args));
+        } else {
+          const wasInBattle = name === 'stopBattle' && controller.bridge.battle()?.stage !== 'idle';
+          const value = await command(name, args);
+          if (wasInBattle && value) manual.holdAutopilot();
+          reply(true, value);
+        }
       } catch (error) {
         reply(false, error);
         if (name === 'quit') fatal(error);
@@ -983,7 +1001,26 @@ async function runLocked() {
     }).catch(fatal);
   });
 
-  if (connection.state !== 'revoked') connection.start();
+  if (workerData.importOnly) {
+    void (async () => {
+      let value, failure;
+      try {
+        value = await importConfig(workerData.importOnly.file, workerData.importOnly.choices, {
+          overwriteSettings: Boolean(workerData.importOnly.overwriteSettings),
+        });
+      } catch (error) {
+        failure = error;
+      }
+      try {
+        await shutdown();
+      } catch (error) {
+        failure ||= error;
+      }
+      parentPort.postMessage({ type: 'configImportResult', ok: !failure,
+        ...(failure ? { error: messageOf(failure) } : { value: publicData(value) }) });
+      parentPort.close();
+    })().catch(fatal);
+  } else if (connection.state !== 'revoked') connection.start();
 }
 
 try { run().catch((error) => {

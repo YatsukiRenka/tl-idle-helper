@@ -3,7 +3,7 @@ import { Box, Text } from 'ink';
 import htm from 'htm';
 import { TLPolicy } from '../core/policy.mjs';
 import { useScreenInput } from './ui.mjs';
-import { Panel, Selectable, SubTabs, useActionBarDividers, useFocusZone, useListWindow,
+import { Panel, Selectable, SubTabs, listMove, useActionBarDividers, useFocusZone, useListWindow,
   useRequestFocus, useRowMenu, useScreenActions, useScreenCursor, useZoneFocus } from './ui-layout.mjs';
 import { displayWidth, truncateDisplay } from './ui-format.mjs';
 
@@ -104,6 +104,7 @@ export function ShopScreen({ model = {}, columns = 76, rows: terminalRows = 18, 
   }, [rowsFocused, filtering]);
 
   function changeCategory(index) {
+    if (!categories.length) return;
     setCategoryIndex(Math.max(0, Math.min(categories.length - 1, index)));
     setQuery('');
     setFiltering(false);
@@ -124,14 +125,12 @@ export function ShopScreen({ model = {}, columns = 76, rows: terminalRows = 18, 
   }
 
   function moveRows(key) {
-    const next = key.home ? 0 : key.end ? rows.length - 1
-      : key.pageUp ? activeIndex - pageSize : key.pageDown ? activeIndex + pageSize
-        : key.upArrow ? activeIndex - 1 : key.downArrow ? activeIndex + 1 : undefined;
+    const next = listMove(activeIndex, rows.length, key, pageSize);
     if (next === undefined) return false;
-    setSelectedIndex(Math.max(0, Math.min(rows.length - 1, next)));
+    setSelectedIndex(next);
     return true;
   }
-  useFocusZone('shop-rows', { order: 1, main: true, editing: filtering, onKey: (input, key) => {
+  useFocusZone('shop-rows', { order: 1, editing: filtering, onKey: (input, key) => {
     if (filtering) {
       if (key.escape) { setFiltering(false); setQuery(''); return true; }
       if (key.return) { setFiltering(false); return true; }
@@ -185,8 +184,10 @@ export function ShopScreen({ model = {}, columns = 76, rows: terminalRows = 18, 
   return html`<${Box} flexDirection="column" flexGrow=${1}>
     <${Panel} title=${`商店 · ${categoryName} · ${totalItems} 件 · ${rows.length ? `${activeIndex + 1}/${rows.length}` : `0/${rows.length}`}${filtering ? ` · 搜索 /${query}█` : query ? ` · 搜索 ${query}` : ''}`}
       zone="shop-categories" columns=${columns} rows=${categoryPanelRows} joinTop joinBottom>
-      <${SubTabs} labels=${categories.map((category, index) => ({ label: category.name, key: index + 1 }))}
-        active=${categoryIndex} onSelect=${changeCategory} columns=${columns - 2} zone="shop-categories" order=${0} />
+      <${SubTabs} labels=${categories.length
+        ? categories.map((category, index) => ({ label: category.name, key: index + 1 }))
+          : [{ label: '暂无商品分类', key: '' }]}
+        active=${categoryIndex} onSelect=${changeCategory} columns=${columns - 2} zone="shop-categories" order=${-100} />
       ${filtering ? html`<${Text} color="yellow" wrap="truncate-end">输入筛选 · Enter 完成 · Esc 取消</${Text}>` : null}
     </${Panel}>
     <${Box} flexDirection="row" flexGrow=${1} height=${contentRows}>
@@ -205,14 +206,14 @@ export function ShopScreen({ model = {}, columns = 76, rows: terminalRows = 18, 
             }}>
             ${`${index === activeIndex ? '› ' : '  '}${itemLabel(row, listColumns - 6)}`}
           </${Selectable}>`;
-        }) : html`<${Text} dimColor>当前分类暂无商品</${Text}>`}
+        }) : html`<${Selectable} zone="shop-rows" selected width=${listColumns - 2} dimColor>当前分类暂无商品</${Selectable}>`}
         </${Box}>
       </${Panel}>
       <${Panel} title="详情" zone="shop-detail" columns=${detailColumns} rows=${contentRows} joinTop joinBottom joinLeft>
         ${selected ? html`<${Box} flexDirection="column" overflow="hidden">
-          <${Text} bold wrap="truncate-end">${selected.name}</${Text}>
+          <${Selectable} zone="shop-detail" selected width=${detailColumns - 2} bold>${selected.name}</${Selectable}>
           ${detail.map((line, index) => html`<${Text} key=${index} wrap="wrap">${line}</${Text}>`)}
-        </${Box}>` : html`<${Text} dimColor>当前分类暂无商品</${Text}>`}
+        </${Box}>` : html`<${Selectable} zone="shop-detail" selected width=${detailColumns - 2} dimColor>当前分类暂无商品</${Selectable}>`}
       </${Panel}>
     </${Box}>
   </${Box}>`;

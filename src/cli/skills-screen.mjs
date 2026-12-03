@@ -3,7 +3,7 @@ import { Box, Text } from 'ink';
 import htm from 'htm';
 import { TLPolicy } from '../core/policy.mjs';
 import { useScreenInput } from './ui.mjs';
-import { MouseTarget, Panel, Selectable, SubTabs, useFocusZone, useListWindow,
+import { MouseTarget, Panel, Selectable, SubTabs, listMove, useFocusZone, useListWindow,
   useScreenActions, useScreenCursor, useRowMenu } from './ui-layout.mjs';
 import { formatLargeNumber, truncateDisplay, wrapDisplay } from './ui-format.mjs';
 
@@ -88,11 +88,14 @@ function visibleDetailPage(lines, offset, capacity, width) {
   return { start, rendered };
 }
 
-function scrollDetail(lines, setOffset, capacity, key) {
+function scrollDetail(lines, offset, setOffset, capacity, key) {
   const page = Math.max(1, capacity - 1);
   const amount = key.upArrow ? -1 : key.downArrow ? 1 : key.pageUp ? -page : key.pageDown ? page : 0;
   if (amount) {
-    setOffset((value) => Math.max(0, Math.min(Math.max(0, lines.length - capacity), value + amount)));
+    const maxOffset = Math.max(0, lines.length - capacity);
+    const next = Math.max(0, Math.min(maxOffset, offset + amount));
+    if (next === offset) return false;
+    setOffset(next);
     return true;
   }
   if (key.home || key.end) {
@@ -204,30 +207,24 @@ export function SkillsScreen({ model = {}, status, onAction = () => {}, columns 
   const legacyDetailPage = visibleDetailPage(legacyDetails, legacyDetailOffset, legacyDetailCapacity, legacyDetailWidth);
 
   const moveHeart = (key) => {
-    const next = key.home ? 0 : key.end ? hearts.length - 1
-      : key.pageUp ? safeHeartIndex - heartCapacity : key.pageDown ? safeHeartIndex + heartCapacity
-        : key.upArrow ? safeHeartIndex - 1 : key.downArrow ? safeHeartIndex + 1 : undefined;
+    const next = listMove(safeHeartIndex, hearts.length, key, heartCapacity);
     if (next === undefined) return false;
-    setHeartIndex(moveWithin(hearts.length, next, 0));
+    setHeartIndex(next);
     setSkillIndex(0);
     setSkillDetailOffset(0);
     return true;
   };
   const moveSkill = (key) => {
-    const next = key.home ? 0 : key.end ? heartSkills.length - 1
-      : key.pageUp ? safeSkillIndex - skillCapacity : key.pageDown ? safeSkillIndex + skillCapacity
-        : key.upArrow ? safeSkillIndex - 1 : key.downArrow ? safeSkillIndex + 1 : undefined;
+    const next = listMove(safeSkillIndex, heartSkills.length, key, skillCapacity);
     if (next === undefined) return false;
-    setSkillIndex(moveWithin(heartSkills.length, next, 0));
+    setSkillIndex(next);
     setSkillDetailOffset(0);
     return true;
   };
   const moveLegacy = (key) => {
-    const next = key.home ? 0 : key.end ? legacySkills.length - 1
-      : key.pageUp ? safeLegacyIndex - legacyCapacity : key.pageDown ? safeLegacyIndex + legacyCapacity
-        : key.upArrow ? safeLegacyIndex - 1 : key.downArrow ? safeLegacyIndex + 1 : undefined;
+    const next = listMove(safeLegacyIndex, legacySkills.length, key, legacyCapacity);
     if (next === undefined) return false;
-    setLegacyIndex(moveWithin(legacySkills.length, next, 0));
+    setLegacyIndex(next);
     setLegacyDetailOffset(0);
     return true;
   };
@@ -236,20 +233,20 @@ export function SkillsScreen({ model = {}, status, onAction = () => {}, columns 
     if (key.return) { selectHeart(safeHeartIndex); return true; }
     return false;
   } });
-  useFocusZone('skill-list', { order: 1, main: tab === 0, enabled: tab === 0, onKey: (_input, key) => {
+  useFocusZone('skill-list', { order: 1, enabled: tab === 0, onKey: (_input, key) => {
     if (moveSkill(key)) return true;
     if (key.return) { if (selectedSkill) activateSkill(); return true; }
     return false;
   } });
   useFocusZone('skill-detail', { order: 2, enabled: tab === 0 && skillDetailCapacity > 0,
-    onKey: (_input, key) => scrollDetail(skillDetails, setSkillDetailOffset, skillDetailCapacity, key) });
-  useFocusZone('legacy-skills', { order: 0, main: tab === 1, enabled: tab === 1, onKey: (_input, key) => {
+    onKey: (_input, key) => scrollDetail(skillDetails, skillDetailOffset, setSkillDetailOffset, skillDetailCapacity, key) });
+  useFocusZone('legacy-skills', { order: 0, enabled: tab === 1, onKey: (_input, key) => {
     if (moveLegacy(key)) return true;
     if (key.return) { upgradeLegacy(); return true; }
     return false;
   } });
   useFocusZone('legacy-detail', { order: 1, enabled: tab === 1 && legacyDetailCapacity > 0,
-    onKey: (_input, key) => scrollDetail(legacyDetails, setLegacyDetailOffset, legacyDetailCapacity, key) });
+    onKey: (_input, key) => scrollDetail(legacyDetails, legacyDetailOffset, setLegacyDetailOffset, legacyDetailCapacity, key) });
   useFocusZone('stance-skills', { order: 3, enabled: tab === 0, onKey: (_input, key) => {
     if (key.leftArrow || key.rightArrow) {
       setStanceChoice(key.leftArrow ? 0 : 1);
@@ -328,7 +325,7 @@ export function SkillsScreen({ model = {}, status, onAction = () => {}, columns 
   return html`<${Box} flexDirection="column" flexGrow=${1}>
     <${Panel} title=${headerTitle} zone="skills-tabs" columns=${columns} rows=${headerRows} joinTop joinBottom>
       <${SubTabs} labels=${['心法', '门派技能']} active=${tab} columns=${columns - 2}
-        zone="skills-tabs" onSelect=${changeTab} />
+        zone="skills-tabs" order=${-100} onSelect=${changeTab} />
       <${Text} dimColor wrap="truncate-end">${truncateDisplay(headerStatus, columns - 2)}</${Text}>
     </${Panel}>
     ${tab === 0 ? html`
@@ -346,7 +343,7 @@ export function SkillsScreen({ model = {}, status, onAction = () => {}, columns 
                 }}>
                 ${`${index === safeHeartIndex ? '› ' : '  '}${heart.name}  ${heart.level}/${heart.cap}`}
               </${Selectable}>`;
-            }) : html`<${Text} dimColor>暂无心法</${Text}>`}
+            }) : html`<${Selectable} zone="skill-hearts" selected width=${leftColumns - 2} dimColor>暂无心法</${Selectable}>`}
           </${Box}>
         </${Panel}>
         <${Panel} title="心法技能" zone=${['skill-list', 'skill-detail']} columns=${rightColumns} rows=${contentPanelRows} joinTop joinBottom joinLeft>
@@ -364,11 +361,12 @@ export function SkillsScreen({ model = {}, status, onAction = () => {}, columns 
                 }}>
                 ${`${index === safeSkillIndex ? '› ' : '  '}${skill.name} · ${state}`}
               </${Selectable}>`;
-            }) : html`<${Text} dimColor>该心法暂无技能</${Text}>`}
+            }) : html`<${Selectable} zone="skill-list" selected width=${rightColumns - 1} dimColor>该心法暂无技能</${Selectable}>`}
             ${skillDetailCapacity ? html`<${MouseTarget} flexDirection="column" height=${skillDetailCapacity} flexShrink=${0}
               overflow="hidden" onWheel=${(delta) => setSkillDetailOffset((value) =>
                 Math.max(0, Math.min(Math.max(0, skillDetails.length - skillDetailCapacity), value + delta * 3)))}>
-              ${skillDetailPage.rendered.map((line, index) => html`<${Text} key=${index} wrap="truncate-end">${line}</${Text}>`)}
+              ${skillDetailPage.rendered.map((line, index) => html`<${Selectable} key=${index} zone="skill-detail"
+                selected=${index === 0} width=${skillDetailWidth}>${line}</${Selectable}>`)}
             </${MouseTarget}>` : null}
           </${Box}>
         </${Panel}>
@@ -387,7 +385,7 @@ export function SkillsScreen({ model = {}, status, onAction = () => {}, columns 
         </${Box}>
       </${Panel}>
     ` : html`
-      <${Panel} title="门派技能" zone=${['skills-tabs', 'legacy-skills']} columns=${columns} rows=${panelRows} joinTop joinBottom>
+      <${Panel} title="门派技能" zone=${['legacy-skills', 'legacy-detail']} columns=${columns} rows=${panelRows} joinTop joinBottom>
         <${Box} flexDirection="column" height="100%" overflow="hidden">
           ${legacySkills.length ? legacySkills.slice(legacyWindow.start, legacyWindow.end).map((skill, offset) => {
             const index = legacyWindow.start + offset;
@@ -401,11 +399,12 @@ export function SkillsScreen({ model = {}, status, onAction = () => {}, columns 
               }}>
               ${`${index === safeLegacyIndex ? '› ' : '  '}${skillName(skill)}  ${skillLevel(skill)}/${skillCap(skill)}`}
             </${Selectable}>`;
-          }) : html`<${Text} dimColor>暂无门派技能</${Text}>`}
+          }) : html`<${Selectable} zone="legacy-skills" selected width=${columns - 2} dimColor>暂无门派技能</${Selectable}>`}
           ${legacyDetailCapacity ? html`<${MouseTarget} flexDirection="column" height=${legacyDetailCapacity} flexShrink=${0}
             overflow="hidden" onWheel=${(delta) => setLegacyDetailOffset((value) =>
               Math.max(0, Math.min(Math.max(0, legacyDetails.length - legacyDetailCapacity), value + delta * 3)))}>
-            ${legacyDetailPage.rendered.map((line, index) => html`<${Text} key=${index} wrap="truncate-end">${line}</${Text}>`)}
+            ${legacyDetailPage.rendered.map((line, index) => html`<${Selectable} key=${index} zone="legacy-detail"
+              selected=${index === 0} width=${legacyDetailWidth}>${line}</${Selectable}>`)}
           </${MouseTarget}>` : null}
         </${Box}>
       </${Panel}>

@@ -11,7 +11,7 @@ import { AutopilotScreen } from './screens/autopilot.mjs';
 import { UiOverlay, helpRows } from './ui-overlays.mjs';
 import { displayWidth, formatLargeNumber, formatMoney, truncateDisplay } from './ui-format.mjs';
 import { ActionBarDividersContext, findMouseTarget, FocusContext, HoverContext, MouseContext, MouseLayer, MouseTarget, Panel,
-  ScreenActionsContext, Selectable, SubTabs, listMove, useFocusZone, useListWindow, useScreenCursor } from './ui-layout.mjs';
+  ScreenActionsContext, Selectable, SubTabs, listMove, useFocusZone, useListWindow } from './ui-layout.mjs';
 import { actionMatches, ActionBar, RowMenu, runButton, useClientFocus } from './ui-navigation.mjs';
 import { sectName } from '../node/names.mjs';
 
@@ -21,6 +21,7 @@ const EMPTY_PARAMS = Object.freeze({});
 const ROSTER_WIDTH = 20;
 const TOAST_DURATION = 3500;
 const QUIT_INTERVAL = 1500;
+const NOOP = () => {};
 
 export const SCREEN_TABS = Object.freeze([
   { id: 'battle', label: '战斗' },
@@ -188,6 +189,13 @@ function actionConfirmation(action) {
   return typeof action.confirm === 'function' ? action.confirm(action.args || {}) : action.confirm;
 }
 
+function preparingRole(overlay) {
+  if ((overlay?.type === 'input' || overlay?.type === 'confirm') && overlay.action?.kind === 'action') {
+    return overlay.action.roleId;
+  }
+  return null;
+}
+
 function ScreenContent({ screen, model, status, params, roleId, overlayOpen, columns, rows, onAction, onPreview, onCommand, onNavigate, onToast }) {
   const Component = SCREEN_COMPONENTS[screen];
   useFocusZone('content', { main: true, enabled: !Component });
@@ -229,7 +237,7 @@ function Roster({ roles, selectedRoleId, onSelectRole, onAdd, rows, columns, wid
   }));
   const add = { id: 'add-account', index: roles.length, text: '+ 添加账号', color: 'green', hint: '添加账号' };
   const row = ({ id, index, hint, text, color }, width) => html`<${Selectable} key=${id} zone="roster" width=${width}
-    selected=${index === cursor} active=${index === active} color=${color} hint=${hint}
+    selected=${focused && index === cursor} active=${index === active} color=${color} hint=${hint}
     onClick=${() => activate(index)} flexShrink=${0}>${text}</${Selectable}>`;
   const title = `角色${roles.length ? ` ${active + 1}/${roles.length}` : ''}`;
   if (wide) return html`<${Panel} title=${title} zone="roster" columns=${columns} rows=${rows} omitRight>
@@ -265,30 +273,20 @@ function ScreenTabs({ active, columns, onNavigate, joinTop }) {
   </${Panel}>`;
 }
 
-const GLOBAL_KEYS = 'Tab/Shift+Tab 焦点  [/] 切页  ,/. 角色  Ctrl+T 托管  Ctrl+P 命令  Ctrl+L 日志  ? 帮助  Esc 返回  Ctrl+C/Q 退出';
-const COMPACT_KEYS = 'Tab 焦点 [/] 切页 ,/. 角色 ^T 托管 ^P 命令 Ctrl+L 日志 ? 帮助 Esc 返回 ^C/Q 退出';
+const GLOBAL_KEYS = 'Tab/Shift+Tab 焦点  [/] 切页  ,/. 角色  Ctrl+T 托管  Ctrl+P 命令  Ctrl+L 日志  ? 帮助  Esc 上一级  Ctrl+C/Q 退出';
+const COMPACT_KEYS = 'Tab 焦点 [/] 切页 ,/. 角色 ^T 托管 ^P 命令 ^L 日志 ? 帮助 Esc 上一级 ^C/Q 退出';
 
 function RecentLog({ entries, columns, limit, show, wide }) {
-  const lines = entries.slice(-limit);
-  const [position, setPosition] = useScreenCursor('recent-log', null);
-  const cursor = Math.max(0, Math.min(position ?? lines.length - 1, lines.length - 1));
-  useFocusZone('recent-log', { enabled: show, order: 1100, onKey: (_input, key) => {
-    const next = listMove(cursor, lines.length, key, limit);
-    if (next === undefined) return false;
-    setPosition(next);
-    return true;
-  } });
   if (!show) return null;
-  return html`<${Panel} title="日志" zone="recent-log" columns=${columns} rows=${limit + 2} joinTop
+  const lines = entries.slice(-limit);
+  return html`<${Panel} title="日志" columns=${columns} rows=${limit + 2} joinTop
     bottomLeftGlyph=${wide ? '┴' : undefined}>
     ${lines.length ? lines.map((entry, index) => {
       const time = entry.time || (entry.at != null ? formatClock(entry.at) : '');
-      return html`<${Selectable} key=${index} zone="recent-log" width=${columns - 2} selected=${index === cursor}
-        color=${['warn', 'warning', 'error'].includes(entry.level) ? 'yellow' : entry.level === 'success' ? 'green' : undefined}
-        hint="定位日志" onClick=${() => setPosition(index)} onWheel=${(delta) => setPosition(Math.max(0, Math.min(lines.length - 1, cursor + delta)))}>
-        ${[time, entry.text].filter(Boolean).join(' ')}
-      </${Selectable}>`;
-    }) : html`<${Selectable} zone="recent-log" width=${columns - 2} selected dimColor>暂无日志</${Selectable}>`}
+      const color = ['warn', 'warning', 'error'].includes(entry.level) ? 'yellow'
+        : entry.level === 'success' ? 'green' : undefined;
+      return html`<${Text} key=${index} color=${color} wrap="truncate-end">${[time, entry.text].filter(Boolean).join(' ')}</${Text}>`;
+    }) : html`<${Text} dimColor>暂无日志</${Text}>`}
   </${Panel}>`;
 }
 
@@ -318,7 +316,7 @@ export function ClientApp({
   onToggleLog,
   onSelectRole = () => {},
   onNavigate = () => {},
-  onInput = () => {},
+  onPreparing = NOOP,
   onAction = async () => ({ ok: false, message: '操作不可用' }),
   onCommand = async () => ({ ok: false, message: '指令不可用' }),
   onAddAccount = async () => { throw new Error('添加账号不可用'); },
@@ -335,11 +333,19 @@ export function ClientApp({
   const [screenParams, setScreenParams] = React.useState(suppliedParams || {});
   const [overlay, setOverlayState] = React.useState(null);
   const overlayRef = React.useRef(null);
+  const preparingCallback = React.useRef(onPreparing);
+  preparingCallback.current = onPreparing;
   const passwordInput = React.useRef('');
   const pendingCodeInput = React.useRef(null);
   const setOverlay = React.useCallback((nextValue) => {
     const next = typeof nextValue === 'function' ? nextValue(overlayRef.current) : nextValue;
+    const before = preparingRole(overlayRef.current);
+    const after = preparingRole(next);
     overlayRef.current = next;
+    if (before !== after) {
+      if (before != null) preparingCallback.current(before, false);
+      if (after != null) preparingCallback.current(after, true);
+    }
     setOverlayState(next);
   }, []);
   const [toasts, setToasts] = React.useState([]);
@@ -358,7 +364,6 @@ export function ClientApp({
     if (buttons.length) setOverlay({ type: 'rowMenu', buttons, selected: 0 });
   }, [setOverlay]);
   const focus = useClientFocus(screen, roleId, overlay, openRowMenu);
-  const { resetFocus } = focus;
   const scope = focus.context.cursorScope;
   const [actions, setActions] = React.useState(null);
   const [dividers, setDividers] = React.useState({});
@@ -383,12 +388,10 @@ export function ClientApp({
       return { ...button, resolve };
     });
   }, [actions, scope]);
-  const screenRef = React.useRef(screen);
   const paramsRef = React.useRef(screenParams);
   const roleIdRef = React.useRef(roleId);
+  const tabRoutes = React.useRef(new Map());
   const quitAtRef = React.useRef(0);
-  overlayRef.current = overlay;
-  screenRef.current = screen;
   paramsRef.current = screenParams;
   roleIdRef.current = roleId;
 
@@ -396,11 +399,18 @@ export function ClientApp({
     setScreen(suppliedScreen || 'battle');
     setScreenParams(suppliedParams || {});
   }, [suppliedScreen, suppliedParams]);
+  React.useLayoutEffect(() => {
+    tabRoutes.current.set(JSON.stringify([roleId, activeTab]), { screen, params: screenParams });
+  }, [roleId, activeTab, screen, screenParams]);
   React.useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
   }, []);
-  React.useEffect(() => () => overlayRef.current?.controller?.abort(), []);
+  React.useEffect(() => () => {
+    overlayRef.current?.controller?.abort();
+    const id = preparingRole(overlayRef.current);
+    if (id != null) preparingCallback.current(id, false);
+  }, []);
   React.useEffect(() => {
     const active = toasts.at(-1);
     if (!active) return undefined;
@@ -436,19 +446,34 @@ export function ClientApp({
     const next = String(nextScreen || 'battle');
     const nextParams = params || {};
     closeOverlay();
-    resetFocus();
     setScreen(next);
     setScreenParams(nextParams);
     onNavigate(roleIdRef.current, next, nextParams);
-  }, [closeOverlay, onNavigate, resetFocus]);
+  }, [closeOverlay, onNavigate]);
 
-  const selectAdjacentRole = React.useCallback((direction) => {
+  const routeFor = (id, tab) => tabRoutes.current.get(JSON.stringify([id, tab]))
+    || { screen: tab, params: EMPTY_PARAMS };
+
+  const openTab = (tab) => {
+    const route = routeFor(roleId, tab);
+    navigate(route.screen, route.params);
+  };
+
+  const selectRole = (id) => {
+    if (id === roleId) return;
+    closeOverlay();
+    const route = routeFor(id, activeTab);
+    setScreen(route.screen);
+    setScreenParams(route.params);
+    onSelectRole(id, route);
+  };
+
+  const selectAdjacentRole = (direction) => {
     if (roles.length < 2) return;
     const index = roles.findIndex((role) => String(role.account?.id) === String(roleIdRef.current));
     const next = (index + direction + roles.length) % roles.length;
-    closeOverlay();
-    onSelectRole(roles[next].account?.id);
-  }, [closeOverlay, onSelectRole, roles]);
+    selectRole(roles[next].account?.id);
+  };
 
   const showAddAccount = React.useCallback(() => {
     const controller = new AbortController();
@@ -479,17 +504,17 @@ export function ClientApp({
     const confirmation = actionConfirmation(action);
     if (confirmation) {
       setOverlay({ type: 'confirm', title: action.confirmTitle || '请确认', text: String(confirmation),
-        action: { ...action, roleId: roleIdRef.current } });
+        action: { ...action, roleId: action.roleId ?? roleIdRef.current } });
       return;
     }
     void sendAction(action);
   }, [sendAction]);
 
   const requestAction = React.useCallback((descriptor) => {
-    const action = { kind: 'action', args: {}, ...descriptor };
+    const action = { kind: 'action', args: {}, ...descriptor, roleId: descriptor.roleId ?? roleIdRef.current };
     action.args ||= {};
     if (action.input) {
-      setOverlay({ type: 'input', action: { ...action, roleId: roleIdRef.current }, input: action.input,
+      setOverlay({ type: 'input', action, input: action.input,
         value: String(action.input.initial ?? ''), error: '' });
       return;
     }
@@ -525,8 +550,9 @@ export function ClientApp({
     return [
       { id: 'toggle-log', kind: 'button', label: logVisible ? '隐藏日志' : '显示日志', key: 'Ctrl+L' },
       ...pageEntries, ...entries,
+      ...(roleId == null ? [] : [{ id: 'import-config', kind: 'button', label: '导入配置', key: '' }]),
     ];
-  }, [buttons, logVisible]);
+  }, [buttons, logVisible, roleId]);
 
   const openPalette = React.useCallback(() => {
     const allEntries = allPaletteEntries();
@@ -643,11 +669,21 @@ export function ClientApp({
         closeOverlay();
         toast('目标已变化，请重新选择', 'warning');
       } else if (selected.kind === 'screen') {
-        navigate(selected.screen);
+        openTab(selected.screen);
       } else if (selected.id === 'toggle-log') {
         closeOverlay();
         if (active.logVisible === logVisible) toggleLog();
         else toast('目标已变化，请重新选择', 'warning');
+      } else if (selected.id === 'import-config') {
+        requestAction({
+          kind: 'command', name: 'importConfig', confirmTitle: '导入配置',
+          input: {
+            kind: 'text', title: '导入配置', label: '用户脚本导出文件路径',
+            validate: (value) => value.trim() ? '' : '请输入文件路径',
+            build: (value) => ({ path: value.trim() }),
+          },
+          confirm: ({ path }) => `将配置文件 ${path} 导入 ${roleLabel(selectedRole)}？\n文件中的设置会覆盖对应的现有设置。`,
+        });
       } else {
         closeOverlay();
         const latest = buttons.find((button) => button.binding === selected.id);
@@ -658,8 +694,8 @@ export function ClientApp({
       return true;
     }
     const next = listMove(active.selected, active.entries.length, key, 5);
-    if (next !== undefined && (active.focus === 'list' || key.upArrow || key.downArrow)) {
-      setOverlay({ ...active, selected: next, focus: 'list' });
+    if ((key.upArrow || key.downArrow) || (next !== undefined && active.focus === 'list')) {
+      if (active.entries.length) setOverlay({ ...active, selected: next ?? active.selected, focus: 'list' });
       return true;
     }
     if (key.backspace || key.delete) {
@@ -759,7 +795,6 @@ export function ClientApp({
           closeOverlay();
           return true;
         }
-        setOverlay(null);
         void sendAction(active.action);
       }
       return true;
@@ -789,13 +824,6 @@ export function ClientApp({
     return true;
   };
 
-  const notifyInput = () => {
-    const currentScreen = screenRef.current;
-    const currentRoleId = roleIdRef.current;
-    const gameScreen = currentScreen !== 'autopilot' && SCREEN_TABS.some((tab) => tab.id === currentTab(currentScreen, paramsRef.current));
-    if (currentRoleId != null && gameScreen) onInput(currentRoleId);
-  };
-
   const chooseRowAction = (index) => {
     const menu = overlayRef.current;
     if (menu?.type !== 'rowMenu') return;
@@ -817,8 +845,7 @@ export function ClientApp({
     }
   };
 
-  const handleKey = (input, key, notify = true) => {
-    if (notify) notifyInput();
+  const handleKey = (input, key) => {
     const control = key.ctrl ? input.toLowerCase() : '';
     if (control === 'l') {
       toggleLog();
@@ -852,7 +879,7 @@ export function ClientApp({
         const current = SCREEN_TABS.findIndex((tab) => tab.id === activeTab);
         const direction = input === '[' ? -1 : 1;
         const next = SCREEN_TABS[(current + direction + SCREEN_TABS.length) % SCREEN_TABS.length];
-        navigate(next.id);
+        openTab(next.id);
         return;
       }
       if (input === ',' || input === '.') {
@@ -892,14 +919,16 @@ export function ClientApp({
       const claimed = zoneHandler?.(input, key) || dispatchScreenInput(input, key);
       if (claimed) return;
       const parent = paramsRef.current?.parent || (['maps', 'party'].includes(screen) ? 'battle' : null);
+      focus.moveUpLevel();
       if (parent) navigate(parent, {});
-      else resetFocus();
       return;
     }
     if (key.ctrl || key.meta) return;
     if (key.return || key.upArrow || key.downArrow || key.leftArrow || key.rightArrow ||
         key.home || key.end || key.pageUp || key.pageDown) {
-      zoneHandler?.(input, key);
+      if (zoneHandler?.(input, key)) return;
+      if (key.upArrow || key.downArrow) focus.moveVertical(key.downArrow ? 1 : -1);
+      else if (key.leftArrow || key.rightArrow) focus.handleSibling(input, key);
       return;
     }
     const button = buttons.find((entry) => actionMatches(entry, input, key));
@@ -996,10 +1025,7 @@ export function ClientApp({
     updateHover();
     if (event.release) return;
     const hit = findMouseTarget(mouseTargets.current, event, overlayRef.current ? 'overlay' : 'screen');
-    if (hit?.run) {
-      notifyInput();
-      hit.run();
-    }
+    hit?.run?.();
   };
   React.useLayoutEffect(() => mouse?.subscribe((event) => receiveMouse.current(event)), [mouse]);
   React.useLayoutEffect(() => { refreshHover(); });
@@ -1040,7 +1066,9 @@ export function ClientApp({
   const topWidth = Math.max(1, columns - displayWidth(clock) - 2);
   const refusal = rowMenu ? overlay.buttons[overlay.selected]?.reason
     : !overlay && focus.context.focused === 'actions' && buttons[Math.min(buttonIndex, buttons.length - 1)]?.reason;
-  const status = truncateDisplay(normalizePaste(hover?.hint || refusal || ''), Math.max(1, topWidth - 12));
+  const actionHint = !overlay && focus.context.focused === 'actions' && buttons.length
+    ? '←/→ 选择操作 · Enter 执行' : '';
+  const status = truncateDisplay(normalizePaste(hover?.hint || refusal || actionHint), Math.max(1, topWidth - 12));
   const roleWidth = Math.max(1, topWidth - (status ? displayWidth(status) + 2 : 0));
   const topLeft = truncateDisplay(topBarText(selectedRole, now, roleWidth), roleWidth);
   const topPadding = Math.max(1, columns - displayWidth(topLeft) - displayWidth(clock) - displayWidth(status));
@@ -1058,9 +1086,9 @@ export function ClientApp({
       <${ToastLine} toast=${toasts.at(-1)} columns=${columns} />
       <${Box} flexDirection=${wide ? 'row' : 'column'} height=${bodyRows} flexShrink=${0}>
         <${Roster} roles=${roles} selectedRoleId=${roleId} rows=${wide ? bodyRows : 2} wide=${wide}
-          columns=${wide ? ROSTER_WIDTH : columns} onSelectRole=${onSelectRole} onAdd=${showAddAccount} />
+          columns=${wide ? ROSTER_WIDTH : columns} onSelectRole=${selectRole} onAdd=${showAddAccount} />
         <${Box} flexDirection="column" width=${screenColumns}>
-          <${ScreenTabs} key=${`tabs:${scope}`} active=${activeTab} columns=${screenColumns} onNavigate=${navigate} joinTop=${!wide} />
+          <${ScreenTabs} active=${activeTab} columns=${screenColumns} onNavigate=${openTab} joinTop=${!wide} />
           <${Box} flexDirection="column" height=${overlayRows} flexShrink=${0} overflow="hidden">
             <${Box} display=${overlay && !rowMenu ? 'none' : 'flex'} flexDirection="column" height=${contentRows} flexShrink=${0} overflow="hidden">
               <${ActionBarDividersContext.Provider} value=${registerDividers}>
@@ -1079,11 +1107,11 @@ export function ClientApp({
                 <${RowMenu} overlay=${overlay} columns=${menuColumns} rows=${overlayRows} onChoose=${chooseRowAction} />
               </${Box}>` : html`<${UiOverlay} overlay=${visibleOverlay}
                   columns=${screenColumns} rows=${overlayRows} joinBottom=${logVisible} wide=${wide}
-                  onRow=${activateOverlayRow} onKey=${(input, key) => handleKey(input, key, false)}
-                  onWheel=${(delta) => handleKey('', { [delta < 0 ? 'upArrow' : 'downArrow']: true }, false)} />`}
+                  onRow=${activateOverlayRow} onKey=${handleKey}
+                  onWheel=${(delta) => handleKey('', { [delta < 0 ? 'upArrow' : 'downArrow']: true })} />`}
             </${MouseLayer.Provider}>` : null}
           </${Box}>
-          <${RecentLog} key=${`log:${scope}`} entries=${selectedRole?.logs || []} columns=${screenColumns}
+          <${RecentLog} entries=${selectedRole?.logs || []} columns=${screenColumns}
             limit=${logLimit} show=${logVisible} wide=${wide} />
         </${Box}>
       </${Box}>

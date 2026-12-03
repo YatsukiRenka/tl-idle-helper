@@ -4,15 +4,17 @@ import { readFileSync, realpathSync } from 'node:fs';
 import { createInterface } from 'node:readline/promises';
 import { StringDecoder } from 'node:string_decoder';
 import { parseArgs } from 'node:util';
+import { Worker } from 'node:worker_threads';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { addAccount, assertUniqueAccounts, findAccount, readAccounts, removeAccount, selectAccount, setAccount } from '../node/accounts.mjs';
 import { resolveHome } from '../node/home.mjs';
 import { LINUXDO_USERSCRIPT_URL, receiveLinuxDoLogin } from './linuxdo.mjs';
-import { createSupervisor } from './supervisor.mjs';
+import { createSupervisor, workerError } from './supervisor.mjs';
 
 const packageFile = fileURLToPath(new URL('../../package.json', import.meta.url));
 const cliVersion = JSON.parse(readFileSync(packageFile, 'utf8')).version || '0.0.0';
+const workerUrl = new URL('../node/worker.mjs', import.meta.url);
 const sites = new Set(['tl', 'tl2', 'tl3']);
 const optionNames = ['help', 'version', 'site', 'username', 'name', 'yes', 'purge', 'autostart', 'relogin-after', 'linuxdo', 'no-browser'];
 
@@ -24,6 +26,7 @@ export function helpText() {
   tl accounts list
   tl accounts add [--site tl|tl2|tl3] [--username 账号] [--name 显示名] [--relogin-after 分钟]
   tl accounts add --linuxdo [--site tl|tl2|tl3] [--name 显示名] [--no-browser]
+  tl accounts import <名称|id> <file>
   tl accounts set <名称|id> [--name 显示名] [--autostart on|off] [--relogin-after 分钟]
   tl accounts remove <名称|id> [--yes] [--purge]
   tl run [名称|id ...]
@@ -307,7 +310,51 @@ async function removeAccountCommand(home, positionals, values, io) {
   io.stdout.write(`已移除账号 ${accountLabel(account)}${values.purge ? '及其本地数据' : ''}\n`);
 }
 
-async function accountsCommand(home, positionals, values, io, linuxDoLogin) {
+async function importAccountCommand(home, positionals, values, io, spawnImportWorker) {
+  rejectUnexpectedOptions(values, new Set());
+  if (positionals.length !== 2) throw new Error('用法：tl accounts import <名称|id> <file>');
+  const [selector, filePath] = positionals;
+  const account = await findAccount(home, selector);
+  if (!account) throw new Error(`找不到账号：${selector}`);
+
+  let file;
+  try {
+    file = readFileSync(filePath, 'utf8');
+  } catch (error) {
+    throw new Error(`读取配置文件失败：${error.message}`, { cause: error });
+  }
+
+  const worker = spawnImportWorker({ workerData: {
+    account, home, requireRegisteredAccount: true, importOnly: { file, overwriteSettings: true },
+  } });
+  const result = await new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      if (error) reject(error);
+      else resolve(value);
+    };
+    worker.on('message', (message) => {
+      if (message?.type === 'configImportResult') {
+        if (message.ok) finish(null, message.value);
+        else finish(new Error(message.error || '配置导入失败'));
+      } else if (message?.type === 'terminal' || message?.type === 'fatal') {
+        if (message.error?.includes('此账号已由另一个工作线程接管'))
+          finish(new Error('该账号工作线程正在运行，请先停止后再导入配置'));
+        else finish(new Error(message.error || '配置导入失败'));
+      }
+    });
+    worker.once('error', (error) => finish(new Error(workerError(account, error.message))));
+    worker.once('exit', (code) => {
+      if (!settled) finish(new Error(`配置导入工作线程退出（代码 ${code}）`));
+    });
+  });
+
+  io.stdout.write(`${result?.reloading ? '已导入全量配置' : '已导入配置'}：${accountLabel(account)}\n`);
+}
+
+async function accountsCommand(home, positionals, values, io, linuxDoLogin, spawnImportWorker) {
   const [action, ...args] = positionals;
   if (action === 'list') {
     rejectUnexpectedOptions(values, new Set());
@@ -328,7 +375,11 @@ async function accountsCommand(home, positionals, values, io, linuxDoLogin) {
     await removeAccountCommand(home, args, values, io);
     return;
   }
-  throw new Error('用法：tl accounts list|add|set|remove');
+  if (action === 'import') {
+    await importAccountCommand(home, args, values, io, spawnImportWorker);
+    return;
+  }
+  throw new Error('用法：tl accounts list|add|set|remove|import');
 }
 
 function resolveRunAccounts(accounts, selectors) {
@@ -401,7 +452,8 @@ export async function main(args = process.argv.slice(2), io = {
   stderr: process.stderr,
   process,
   env: process.env,
-}, { linuxDoLogin = receiveLinuxDoLogin, spawnWorker, renderClient } = {}) {
+}, { linuxDoLogin = receiveLinuxDoLogin, spawnWorker,
+  spawnImportWorker = (options) => new Worker(workerUrl, options), renderClient } = {}) {
   try {
     const { values, positionals } = parseCommandLine(args);
     if (values.help) {
@@ -428,7 +480,7 @@ export async function main(args = process.argv.slice(2), io = {
     const [command, ...argsAfterCommand] = positionals;
     const home = resolveHome(io.env);
     if (command === 'accounts') {
-      await accountsCommand(home, argsAfterCommand, values, io, linuxDoLogin);
+      await accountsCommand(home, argsAfterCommand, values, io, linuxDoLogin, spawnImportWorker);
       return 0;
     }
     if (command === 'run') {

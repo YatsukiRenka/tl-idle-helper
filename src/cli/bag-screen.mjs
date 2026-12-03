@@ -126,6 +126,8 @@ function tooltipLines(item) {
   if (!item) return [];
   const lines = [
     `${item.name || '未知物品'}  ${qualityName(item)}品质`,
+    ...(item.combatScoreText ? [item.combatScoreText] : []),
+    ...(item.combatScoreTooltip ? [item.combatScoreTooltip] : []),
     `${item.typeName ? `类型 ${item.typeName}  ` : ''}等级要求 Lv${item.level ?? '—'}  数量 ${item.count ?? 1}  ${item.bound ? '已绑定' : '未绑定'}`,
     `价格 ${money(item.price)}`,
   ];
@@ -290,7 +292,7 @@ export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onActio
   columns = Math.max(20, Number(columns) || 76);
   rows = Math.max(5, Number(rows) || 18);
   const firstAvailableTab = BAG_TABS.find(([name]) => model.lists?.[name]?.length)?.[0] || 'equipment';
-  const [tab, setTab] = useState(firstAvailableTab);
+  const [tab, setTab] = useScreenCursor('bag-tab', firstAvailableTab);
   const [selectedIndexes, setSelectedIndexes] = useScreenCursor('bag-row-cursors', {});
   const selectedIndex = selectedIndexes[tab] ?? 0;
   const setSelectedIndex = (nextValue) => {
@@ -386,7 +388,6 @@ export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onActio
     setTab(nextTab);
     setDetailId(null);
     setFiltering(false);
-    requestFocus(nextTab === 'settings' ? 'bag-recovery' : 'bag-list');
   }
 
   function moveSelection(amount) {
@@ -418,7 +419,6 @@ export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onActio
     setDraftAutoSalePreview(typeof previewHandler.current === 'function' ? null : model.autoSalePreview || null);
     setTab('settings');
     setDetailId(null);
-    requestFocus('bag-recovery');
     if (!(model.settings?.potions?.length)) onAction({ name: 'potionList', args: {} });
   }
 
@@ -700,10 +700,6 @@ export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onActio
       if (path) toggleSetting(path);
       return true;
     }
-    if (key.escape) {
-      changeTab('equipment');
-      return true;
-    }
     return false;
   };
   const moveDetail = (_input, key) => {
@@ -719,7 +715,9 @@ export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onActio
     const page = Math.max(1, detailTextCapacity - 1);
     const amount = key.upArrow ? -1 : key.downArrow ? 1 : key.pageUp ? -page : key.pageDown ? page : 0;
     if (!amount) return false;
-    moveDetailScroll(amount);
+    const next = Math.max(0, Math.min(maxDetailScroll, detailPageStart + amount));
+    if (next === detailPageStart) return false;
+    setDetailScrollOffset(next);
     return true;
   };
   useFocusZone('bag-list', { main: tab !== 'settings', enabled: tab !== 'settings', order: 0,
@@ -770,14 +768,7 @@ export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onActio
         else setRecoveryIndex((value) => Math.max(0, Math.min(recoveryRows.length - 1, value + direction)));
         return true;
       }
-      if (key.downArrow || key.pageDown || key.upArrow || key.pageUp) {
-        const amount = key.pageDown ? 8 : key.pageUp ? -8 : key.downArrow ? 1 : -1;
-        if (autoSellFocused) setAutoSellCursor((value) => Math.max(0, Math.min(autoSellRows.length - 1, value + amount)));
-        else setRecoveryIndex((value) => Math.max(0, Math.min(recoveryRows.length - 1, value + amount)));
-        return true;
-      }
       if (key.return) { if (settingsPath) toggleSetting(settingsPath); return true; }
-      if (key.escape) { changeTab('equipment'); return true; }
       return false;
     }
     if (filtering) {
@@ -811,13 +802,6 @@ export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onActio
       else onAction({ name: 'sellBatch', args: { roleEquipIds } });
       return true;
     }
-    if (key.escape && detailId !== null) { setDetailId(null); return true; }
-    if (key.upArrow || input === 'k') { moveSelection(-1); return true; }
-    if (key.downArrow || input === 'j') { moveSelection(1); return true; }
-    if (key.pageUp) { moveSelection(-10); return true; }
-    if (key.pageDown) { moveSelection(10); return true; }
-    if (key.home) { setSelectedIndex(0); return true; }
-    if (key.end) { setSelectedIndex(Math.max(0, items.length - 1)); return true; }
     if (key.return) { if (selected) setDetailId(selected.id); return true; }
     if (input === 'e' || input === 'u' || input === 's' || input === 'l' || input === 'd' || input === 'w') {
       handleItemAction(input); return true;
@@ -854,6 +838,7 @@ export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onActio
                 else setRecoveryIndex(index);
               }}>${label}</${Selectable}>`;
           })}
+          ${!recoveryRows.length ? html`<${Selectable} zone="bag-recovery" selected width=${Math.floor(columns / 2) - 2} dimColor>暂无设置</${Selectable}>` : null}
         </${MouseTarget}>
       </${Panel}>
       <${Panel} title=${autoSellTitle} zone="bag-auto-sell" columns=${columns - Math.floor(columns / 2)} rows=${contentPanelRows}
@@ -869,6 +854,7 @@ export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onActio
                 else setAutoSellCursor(index);
               }}>${label}</${Selectable}>`;
           })}
+          ${!autoSellRows.length ? html`<${Selectable} zone="bag-auto-sell" selected width=${columns - Math.floor(columns / 2) - 2} dimColor>暂无设置</${Selectable}>` : null}
         </${MouseTarget}>
       </${Panel}>
       </${Box}>
@@ -925,6 +911,7 @@ export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onActio
           if (item.locked) metadata.push('锁');
           if (item.worn) metadata.push('穿戴中');
           if (Number(item.count ?? 1) > 1) metadata.push(`×${item.count}`);
+          if (item.scoreLabel) metadata.push(item.scoreLabel);
           const prefix = `${index === activeIndex ? '› ' : '  '}${markedIds.has(item.id) ? '*' : ''}`;
           const metaText = metadata.join(' ');
           const rowWidth = Math.max(1, listPanelWidth - 2);
@@ -939,7 +926,7 @@ export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onActio
             if (index === activeIndex) setDetailId(item.id);
             else setSelectedIndex(index);
           }}>${rowText}</${Selectable}>`;
-        }) : html`<${Text} dimColor>暂无物品</${Text}>`}
+        }) : html`<${Selectable} zone="bag-list" selected width=${listPanelWidth - 2} dimColor>暂无物品</${Selectable}>`}
         </${MouseTarget}>
       </${Panel}>
       <${Panel} title="物品详情" zone="bag-detail" columns=${detailPanelWidth} rows=${contentPanelRows} joinTop joinLeft joinBottom>
@@ -949,9 +936,11 @@ export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onActio
           ${showDetailPageStatus
             ? html`<${Text} dimColor>${detailStatus}</${Text}>`
             : null}
-          ${renderedDetailLines.map((line, index) => html`<${Text} key=${index} wrap="truncate-end">${line}</${Text}>`)}
+          ${renderedDetailLines.map((line, index) => index === 0
+            ? html`<${Selectable} key=${index} zone="bag-detail" selected width=${detailWidth}>${line}</${Selectable}>`
+            : html`<${Text} key=${index} wrap="truncate-end">${line}</${Text}>`)}
         </${Box}>`
-          : html`<${Text} dimColor>无选中物品</${Text}>`}
+          : html`<${Selectable} zone="bag-detail" selected width=${detailPanelWidth - 2} dimColor>无选中物品</${Selectable}>`}
       </${MouseTarget}>
       </${Panel}>
     </${Box}>

@@ -1,4 +1,5 @@
 import { TLPolicy } from '../core/policy.mjs';
+import { TLRuntime } from '../core/runtime.mjs';
 import { legacySkillCanUpgrade, legacySkillCost } from './skill-cost.mjs';
 import { levelUpThreshold } from './leveling.mjs';
 import { sectName } from './names.mjs';
@@ -194,7 +195,21 @@ function equipmentSet(item, character) {
   };
 }
 
-function itemModel(item, kind, character) {
+function gearScoreFields(item, scoring) {
+  if (!item?.equipTmpl || !scoring) return {};
+  const { state, prefs } = scoring;
+  const label = prefs.market?.bagScore !== false ? TLPolicy.bagScoreLabel(item, state, prefs) : null;
+  const tooltip = prefs.market?.tipScore !== false
+    ? TLPolicy.equipmentTooltipInfo(item, state, prefs) : null;
+  return {
+    scoreLabel: label?.text ?? null,
+    scoreLabelTitle: label?.title ?? null,
+    combatScoreText: tooltip ? TLPolicy.equipmentTooltipScoreText(tooltip) : null,
+    combatScoreTooltip: tooltip?.title ?? null,
+  };
+}
+
+function itemModel(item, kind, character, scoring = null) {
   const equipment = item?.equipTmpl ? item : null;
   const itemTemplate = item?.itemTmpl || {};
   const equipmentTemplate = equipment?.equipTmpl || {};
@@ -247,6 +262,7 @@ function itemModel(item, kind, character) {
     itemId: item.itemId ?? itemTemplate.id ?? null,
     templateId: equipment?.tmplId ?? equipmentTemplate.id ?? null,
     isEquipment: Boolean(equipment),
+    ...gearScoreFields(equipment, scoring),
   };
 }
 
@@ -589,7 +605,7 @@ function partyModel(context) {
   };
 }
 
-function wornItems(character) {
+function wornItems(character, scoring = null) {
   const equipped = array(character.equipments).filter((item) => item.isEquipped && item.equipTmpl);
   return equipped.map((item, index) => {
     const slotType = Number(item.equipTmpl.slotType);
@@ -603,7 +619,7 @@ function wornItems(character) {
       ordinal,
       slotName: [7, 8].includes(slotType) ? `${EQUIPMENT_SLOTS[slotType]} ${ordinal + 1}` : EQUIPMENT_SLOTS[slotType] || '装备',
       order: index,
-      item: itemModel(item, 'equipment', character),
+      item: itemModel(item, 'equipment', character, scoring),
     };
   });
 }
@@ -624,6 +640,17 @@ function modelRole(context) {
   const currentMp = number(inCombat ? player?.currentMp : role.currentMp ?? role.mp, NaN);
   const expTarget = levelUpThreshold(role, character);
   const upgradeExp = Number.isFinite(expTarget) ? expTarget : null;
+  let scoreState = context.scoring?.state;
+  let scorePrefs = context.scoring?.prefs;
+  const wornProfile = context.controller?.gearProfile?.worn;
+  if (scoreState && scorePrefs && TLPolicy.ASSAULT_IDS.includes(wornProfile) &&
+      TLPolicy.assaultAvailable(scoreState, scorePrefs, wornProfile)) {
+    const worn = TLPolicy.profileView(scoreState, scorePrefs, wornProfile);
+    scoreState = worn.state;
+    scorePrefs = worn.prefs;
+  }
+  const combatScore = scoreState && scorePrefs
+    ? TLPolicy.profileScoreInfo(character.finalAttributes, scoreState, scorePrefs) : null;
   const profile = {
     id: role.id ?? null,
     nickname: role.nickname || '',
@@ -648,7 +675,9 @@ function modelRole(context) {
     roleId: role.id ?? null,
     profile,
     attributes,
-    worn: wornItems(character),
+    worn: wornItems(character, context.scoring),
+    combatScore,
+    combatScoreText: combatScore ? TLPolicy.profileScoreText(combatScore) : null,
     combatPower: profile.combatPower,
     currentExp,
     upgradeExp,
@@ -671,10 +700,10 @@ function modelBag(context) {
     ? state.autoSalePreview() : { roleEquipIds: [], count: 0, proceeds: 0 };
   return {
     lists: {
-      equipment: equipment.map((item) => itemModel(item, 'equipment', character)),
+      equipment: equipment.map((item) => itemModel(item, 'equipment', character, context.scoring)),
       items: items.map((item) => itemModel(item, 'item', character)),
       materials: materials.map((item) => itemModel(item, 'material', character)),
-      warehouseEquipment: warehouseEquipment.map((item) => itemModel(item, 'warehouseEquipment', character)),
+      warehouseEquipment: warehouseEquipment.map((item) => itemModel(item, 'warehouseEquipment', character, context.scoring)),
       warehouseItems: warehouseItems.map((item) => itemModel(item, 'warehouseItem', character)),
     },
     capacity: {
@@ -905,6 +934,18 @@ function modelSocial(context) {
 export function buildGameView(screen, context) {
   if (!context?.state?.character) return null;
   const normalized = { ...context, now: Number.isFinite(context.now) ? context.now : Date.now() };
+  if (screen === 'role' || screen === 'bag') {
+    const { character } = normalized.state;
+    const controller = normalized.controller;
+    const currentPrefs = controller?.prefs;
+    const prefs = currentPrefs?.gear?.weights && currentPrefs.market?.bagScoreType
+      ? currentPrefs : TLPolicy.config(currentPrefs);
+    const bridge = controller?.bridge;
+    const scored = bridge?.cache?.targets
+      ? TLRuntime.scoringState(character, bridge, prefs, true, normalized.now)
+      : { monsters: array(normalized.scoringMonsters) };
+    normalized.scoring = { state: { ...character, ...scored }, prefs };
+  }
   const builders = {
     battle: modelBattle,
     maps: modelMaps,

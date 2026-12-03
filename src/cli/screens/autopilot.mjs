@@ -233,7 +233,7 @@ function LogPanel({ model, params, onNavigate, columns = 80, rows = 24 }) {
     }
   }
 
-  useFocusZone('autopilot-log', { main: true, order: 0, enabled: !editing, onKey: (_input, key) => {
+  useFocusZone('autopilot-log', { order: 2, enabled: !editing, onKey: (_input, key) => {
     if (key.pageDown) { olderPage(); return true; }
     if (key.pageUp) { newerPage(); return true; }
     const next = listMove(selectedRow, entries.length, key, capacity);
@@ -242,7 +242,7 @@ function LogPanel({ model, params, onNavigate, columns = 80, rows = 24 }) {
     return true;
   } });
 
-  useFocusZone('autopilot-log-search', { order: 1, enabled: true, editing, onKey: (input, key) => {
+  useFocusZone('autopilot-log-search', { order: 0, enabled: true, editing, onKey: (input, key) => {
     if (key.escape) {
       setEditing(false);
       setQuery(params?.query || '');
@@ -304,7 +304,7 @@ function LogPanel({ model, params, onNavigate, columns = 80, rows = 24 }) {
           ${truncateDisplay(searchHint, Math.max(1, columns - 18))}
         </${Selectable}>
         ${editing ? null : html`<${SubTabs} labels=${['全部', '提示', '警告']} active=${levelIndex}
-          columns=${16} zone="autopilot-log-filter" order=${2}
+          columns=${16} zone="autopilot-log-filter" order=${1} primary=${false}
           onSelect=${(index) => onNavigate('autopilot', { cursor: null, query: params?.query || '', level: ['all', 'notice', 'warning'][index] })} />`}
       </${Box}>
     </${Panel}>
@@ -339,7 +339,7 @@ function PlanPanel({ plan, columns, rows }) {
     return true;
   } });
   return html`<${Panel} title=${`计划 ${planRows.length ? `${selected + 1}/${planRows.length}` : '0/0'}`}
-    zone="autopilot-plan" columns=${columns} rows=${rows} joinTop joinBottom>
+    zone="autopilot-plan" columns=${columns} rows=${rows} joinTop joinBottom cursor=${planRows.length === 0}>
     <${Box} flexDirection="column" flexGrow=${1}>
       ${planRows.length ? planRows.slice(window.start, window.end).map((item, offset) => {
         const index = window.start + offset;
@@ -351,7 +351,7 @@ function PlanPanel({ plan, columns, rows }) {
           onWheel=${(delta) => setSelected((value) => Math.max(0, Math.min(planRows.length - 1, value + delta * 3)))}>
           ${line}
         </${Selectable}>`;
-      }) : html`<${Selectable} zone="autopilot-plan" width=${columns - 2} selected dimColor>当前没有待执行计划</${Selectable}>`}
+      }) : html`<${Text} dimColor>当前没有待执行计划</${Text}>`}
     </${Box}>
     <${Text} dimColor>暂停期间的执行计划</${Text}>
   </${Panel}>`;
@@ -374,7 +374,7 @@ function StatisticsPanel({ statistics, columns, rows }) {
   const mapRows = Array.isArray(stats.maps) ? stats.maps : [];
   const mapCapacity = Math.max(1, rows - 3);
   const mapWindow = useListWindow(mapRows.length, selectedMap, mapCapacity);
-  useFocusZone('autopilot-stat-summary', { order: 0, main: true, onKey: (_input, key) => {
+  useFocusZone('autopilot-stat-summary', { order: 0, onKey: (_input, key) => {
     const next = listMove(selectedMetric, fields.length, key);
     if (next === undefined) return false;
     setSelectedMetric(next);
@@ -392,7 +392,7 @@ function StatisticsPanel({ statistics, columns, rows }) {
   return html`<${Box} flexDirection="column" width=${columns} height=${rows}>
     <${Panel} title=${`收益 ${periodName}`} active=${periodsFocused} columns=${columns} rows=${2} joinTop joinBottom>
       <${SubTabs} labels=${periods.map(([label]) => ({ label, key: '' }))} active=${selectedPeriod}
-        columns=${columns - 2} zone="autopilot-stat-period-tabs" order=${1}
+        columns=${columns - 2} zone="autopilot-stat-period-tabs" order=${-90} primary=${false}
         onSelect=${setSelectedPeriod} />
     </${Panel}>
     <${Box} flexDirection="row" width=${columns} height=${bodyRows}>
@@ -449,7 +449,7 @@ function SettingsPanel({ config, columns, rows }) {
   const firstWidth = Math.max(22, Math.floor(columns * 0.34));
   return html`<${Box} flexDirection="row" width=${columns} height=${rows}>
     <${Panel} title=${`分组 ${groups.length ? `${selectedGroup + 1}/${groups.length}` : '0/0'}`}
-      zone="autopilot-settings-groups" columns=${firstWidth} rows=${rows} joinTop joinRight joinBottom>
+      zone="autopilot-settings-groups" columns=${firstWidth} rows=${rows} joinTop joinRight joinBottom cursor=${groups.length === 0}>
       <${Box} flexDirection="column">
         ${groups.slice(groupWindow.start, groupWindow.end).map((entry, offset) => {
           const index = groupWindow.start + offset;
@@ -462,6 +462,7 @@ function SettingsPanel({ config, columns, rows }) {
             ${entry.label}
           </${Selectable}>`;
         })}
+        ${groups.length ? null : html`<${Text} dimColor>暂无配置分组</${Text}>`}
       </${Box}>
     </${Panel}>
     <${Panel} title=${group?.label || '只读配置'} zone="autopilot-settings-fields"

@@ -246,13 +246,14 @@ export function BattleScreen({ model = {}, status = {}, onAction = () => {}, onN
   const skillWindow = useListWindow(skills.length, selectedSkillIndex, skillColumns * skillBodyRows);
   const visibleSkills = skills.slice(skillWindow.start, skillWindow.end);
 
-  const skillFocused = useFocusZone('battle-skills', { main: true, order: 4, onKey: (_input, key) => {
+  const skillFocused = useFocusZone('battle-skills', { order: 4, onKey: (_input, key) => {
     const currentIndex = skillIndexRef.current;
     const next = listMove(currentIndex, skills.length, {
       ...key, upArrow: key.upArrow || key.leftArrow, downArrow: key.downArrow || key.rightArrow,
     });
     if (next !== undefined) updateSkillIndex(next);
     else if (key.return) queueSkill(skills[currentIndex]);
+    else if (skills.length && (key.leftArrow || key.rightArrow)) return true;
     else return false;
     return true;
   } });
@@ -401,7 +402,9 @@ export function BattleScreen({ model = {}, status = {}, onAction = () => {}, onN
   const panel = (title, zone, width, height, content, joinedLeft, joinedRight, joinedTop, joinedBottom, dividerAbove = false) => html`
     <${Panel} title=${title} zone=${zone} columns=${width} rows=${height}
       joinLeft=${joinedLeft} joinRight=${joinedRight} joinTop=${joinedTop} joinBottom=${joinedBottom}
-      dividerAbove=${dividerAbove}>
+      dividerAbove=${dividerAbove} cursor=${zone === 'battle-situation' || zone === 'battle-player' || zone === 'battle-status'
+        || (zone === 'battle-party' && !party.length) || (zone === 'battle-monsters' && !monsters.length)
+        || (zone === 'battle-skills' && !skills.length)}>
       ${content(Math.max(1, width - (joinedLeft ? 1 : 2)), Math.max(0, height - (joinedBottom ? 1 : 2)))}
     </${Panel}>`;
 
@@ -513,7 +516,7 @@ export function MapScreen({ model = {}, status = {}, onAction = () => {}, onPrev
       onAction({ name: sameFloor ? 'qinhuangSoloBattle' : 'qinhuangSoloEnter', args: sameFloor ? {} : { mapId: entry.id } });
     } else onAction({ name: 'travel', args: { mapId: entry.id } });
   };
-  const listFocused = useFocusZone('map-list', { main: true, order: 0, editing: filtering, onKey: (input, key) => {
+  const listFocused = useFocusZone('map-list', { order: 0, editing: filtering, onKey: (input, key) => {
     if (filtering) {
       if (key.escape || key.return) { setFiltering(false); return true; }
       if (key.backspace || key.delete) { setFilter((value) => value.slice(0, -1)); setSelected(0); return true; }
@@ -602,17 +605,17 @@ export function MapScreen({ model = {}, status = {}, onAction = () => {}, onPrev
         : `${battleRunning ? '战斗中无法切换地图 · ' : ''}地图 ${filteredRows.length ? `${index + 1}/${filteredRows.length}` : '0/0'}${filter ? ` · 筛选 ${filter}` : ''} · / 筛选 · d 详情`}</${Text}>
     </${Panel}>
     ${sideBySide ? html`<${Box} flexDirection="row" width=${columns} flexGrow=${1}>
-      <${Panel} title="地图列表" zone="map-list" columns=${leftWidth} rows=${panelAreaRows} joinTop joinRight joinBottom>
+      <${Panel} title="地图列表" zone="map-list" columns=${leftWidth} rows=${panelAreaRows} joinTop joinRight joinBottom cursor=${filteredRows.length === 0}>
         ${listContent(leftWidth - 2, panelAreaRows - 1)}
       </${Panel}>
-      <${Panel} title="地图详情" zone="map-detail" columns=${rightWidth} rows=${panelAreaRows} joinTop joinLeft joinBottom>
+      <${Panel} title="地图详情" zone="map-detail" columns=${rightWidth} rows=${panelAreaRows} joinTop joinLeft joinBottom cursor>
         ${detailContent(rightWidth - 1, panelAreaRows - 1)}
       </${Panel}>
     </${Box}>` : html`<${React.Fragment}>
-      <${Panel} key="map-list-panel" title="地图列表" zone="map-list" columns=${columns} rows=${listPanelRows} joinTop joinBottom>
+      <${Panel} key="map-list-panel" title="地图列表" zone="map-list" columns=${columns} rows=${listPanelRows} joinTop joinBottom cursor=${filteredRows.length === 0}>
         ${listContent(columns - 2, listPanelRows - 1)}
       </${Panel}>
-      <${Panel} key="map-detail-panel" title="地图详情" zone="map-detail" columns=${columns} rows=${detailPanelRows} joinTop joinBottom>
+      <${Panel} key="map-detail-panel" title="地图详情" zone="map-detail" columns=${columns} rows=${detailPanelRows} joinTop joinBottom cursor>
         ${detailContent(columns - 2, detailPanelRows - 1)}
       </${Panel}>
     </${React.Fragment}>`}
@@ -756,24 +759,24 @@ export function PartyScreen({ model = {}, status = {}, params = {}, onAction = (
       <${SubTabs} labels=${BATTLE_TABS} active=${currentBattleTab} columns=${columns - 2} zone="battle-subtabs" order=${-100}
         onSelect=${selectBattleTab} />
       <${SubTabs} labels=${QINHUANG_FLOORS.map((floor, index) => ({ label: floor.label, key: String(index + 1) }))}
-        active=${targetMapId === 20055 ? 1 : 0} columns=${columns - 2} zone="party-floors" order=${-90}
+        active=${targetMapId === 20055 ? 1 : 0} columns=${columns - 2} zone="party-floors" order=${-90} primary=${false}
         onSelect=${selectFloor} />
       <${Text} dimColor wrap="truncate-end">${filtering
         ? `队伍 ${filteredParties.length ? `${index + 1}/${filteredParties.length}` : '0/0'} · 楼层 ${targetMapId === 20055 ? '二层' : '一层'} · 筛选 /${filter}█ · Enter 完成 · Esc 取消`
         : `队伍 ${filteredParties.length ? `${index + 1}/${filteredParties.length}` : '0/0'} · 楼层 ${targetMapId === 20055 ? '二层' : '一层'}${filter ? ` · 筛选 ${filter}` : ''} · / 筛选`}</${Text}>
     </${Panel}>
     ${sideBySide ? html`<${Box} flexDirection="row" width=${columns} flexGrow=${1}>
-      <${Panel} title="队伍列表" zone="party-list" columns=${leftWidth} rows=${panelAreaRows} joinTop joinRight joinBottom>
+      <${Panel} title="队伍列表" zone="party-list" columns=${leftWidth} rows=${panelAreaRows} joinTop joinRight joinBottom cursor=${filteredParties.length === 0}>
         ${rowContent(leftWidth - 2, panelAreaRows - 1)}
       </${Panel}>
-      <${Panel} title="队伍详情" zone="party-own" columns=${rightWidth} rows=${panelAreaRows} joinTop joinLeft joinBottom>
+      <${Panel} title="队伍详情" zone="party-own" columns=${rightWidth} rows=${panelAreaRows} joinTop joinLeft joinBottom cursor>
         ${ownContent(rightWidth - 1, panelAreaRows - 1)}
       </${Panel}>
     </${Box}>` : html`<${React.Fragment}>
-      <${Panel} key="party-list-panel" title="队伍列表" zone="party-list" columns=${columns} rows=${listPanelRows} joinTop joinBottom>
+      <${Panel} key="party-list-panel" title="队伍列表" zone="party-list" columns=${columns} rows=${listPanelRows} joinTop joinBottom cursor=${filteredParties.length === 0}>
         ${rowContent(columns - 2, listPanelRows - 1)}
       </${Panel}>
-      <${Panel} key="party-own-panel" title="队伍详情" zone="party-own" columns=${columns} rows=${detailPanelRows} joinTop joinBottom>
+      <${Panel} key="party-own-panel" title="队伍详情" zone="party-own" columns=${columns} rows=${detailPanelRows} joinTop joinBottom cursor>
         ${ownContent(columns - 2, detailPanelRows - 1)}
       </${Panel}>
     </${React.Fragment}>`}

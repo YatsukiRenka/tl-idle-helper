@@ -1613,6 +1613,72 @@
         ...(options.length > 1 ? { replaceId: best.replaceId } : {}),
       };
     }
+    const displayScorePrefs = new WeakMap();
+    function scorePrefs(prefs, type) {
+      prefs ||= DEFAULTS;
+      let cached = displayScorePrefs.get(prefs);
+      if (!cached) displayScorePrefs.set(prefs, cached = {});
+      const scoring = type === 'power' ? 'linear' : 'combat';
+      const weights = type === 'power' ? WEIGHTS : prefs.gear.weights;
+      if (!cached[type] || cached[type].gear.scoring !== scoring || cached[type].gear.weights !== weights ||
+          cached[type].gear.defenseWeight !== prefs.gear.defenseWeight || cached[type].gear.autoDefense !== prefs.gear.autoDefense) {
+        cached[type] = prefs.gear.scoring === scoring && prefs.gear.weights === weights
+          ? prefs : { ...prefs, gear: { ...prefs.gear, scoring, weights } };
+      }
+      return cached[type];
+    }
+    function bagScoreLabel(eq, state, prefs, scored = {}) {
+      const type = prefs.market.bagScoreType;
+      const scoringPrefs = scorePrefs(prefs, type);
+      const score = Math.round(scored.score ?? equipmentScore(eq, state, scoringPrefs));
+      const gain = scored.gain ?? projectedGain(eq, state, scoringPrefs);
+      const pct = gain.percent;
+      const sign = pct > 0 ? '+' : '';
+      const up = pct >= num(prefs.gear?.minGainPercent, 1);
+      const short = score >= 10000 ? (score / 10000).toFixed(score >= 100000 ? 0 : 1) + '万' : String(score);
+      if (gain.pending || scoringPrefs.gear.scoring === 'combat') {
+        const signed = (value) => (value >= 0 ? '+' : '') + value.toFixed(1);
+        return {
+          text: (!gain.pending && pct > 0 ? '▲' : '') + short,
+          color: gain.pending ? '#e0e0e0' : up ? '#69f0ae' : pct > 0 ? '#c5e1a5' : '#e0e0e0',
+          title: '战力 ' + score + '\n' + (gain.pending ? '实战评分等待战斗数据' :
+            '换上后实战评分 ' + signed(pct) + '%（输出 ' + signed(gain.outputPercent) +
+            '%，生存 ' + signed(gain.survivalPercent) + '%）'),
+        };
+      }
+      return {
+        text: (pct > 0 ? '▲' : '') + short,
+        color: up ? '#69f0ae' : pct > 0 ? '#c5e1a5' : '#e0e0e0',
+        title: '战力 ' + score + '\n替换同部位后整套 ' + Math.round(gain.current) + ' → ' +
+          Math.round(gain.after) + '（' + sign + pct.toFixed(1) + '%）',
+      };
+    }
+    function equipmentTooltipInfo(item, state, prefs, context) {
+      if (!item?.equipTmpl) return null;
+      const combatPrefs = scorePrefs(prefs, 'combat');
+      const pending = combatWeights(state, combatPrefs) === null;
+      const compare = context?.compare !== false && !item.isEquipped;
+      const gain = compare && !pending ? projectedGain(item, state, combatPrefs) : null;
+      const signed = (value) => (value >= 0 ? '+' : '') + value.toFixed(1);
+      return {
+        power: Math.round(equipmentScore(item, state, scorePrefs(prefs, 'power'))),
+        score: Math.round(equipmentScore(item, state, combatPrefs)),
+        pending,
+        compare,
+        powerUp: compare && projectedGain(item, state, scorePrefs(prefs, 'power')).gain > 0,
+        combatUp: !!gain && gain.gain > 0,
+        title: context?.title ?? (pending ? '实战评分等待战斗数据' : gain ?
+          '换上后实战评分 ' + signed(gain.percent) + '%（输出 ' +
+          signed(gain.outputPercent) + '%，生存 ' + signed(gain.survivalPercent) + '%）' : ''),
+      };
+    }
+    function equipmentTooltipScoreText(info) {
+      return '实战评分: ' + (info.pending ? '待战斗数据' : info.score.toLocaleString());
+    }
+    function profileScoreInfo(stats, state, prefs) {
+      const value = characterScore(stats, state, scorePrefs(prefs, 'combat'));
+      return { score: Math.round(value), pending: value === null };
+    }
     const countItem = (s, id) =>
       array(s.bagItems)
         .filter((i) => num(i.itemId) === num(id))
@@ -4844,6 +4910,7 @@
       equipmentStats, bloodJadeLevel, bloodJadeSet,
       scoreStats,
       equipmentScore, equipmentValues, characterScore, SCORE_UNIT, CRIT_CHANCE_OFFSET, scoringDetail, SCORE_ATTRIBUTES,
+      scorePrefs, bagScoreLabel, equipmentTooltipInfo, equipmentTooltipScoreText, profileScoreInfo,
       artifactUptime, artifactEffects, artifactAdvice, gearAdvice, PET_LEVEL_HELP,
       projectedGain, slotCapacity, gearOptions, takeOffFirst, action,
       countItem,

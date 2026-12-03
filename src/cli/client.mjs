@@ -164,11 +164,12 @@ export async function runClient(accounts, home, io, { linuxDoLogin, spawnWorker,
     }
   }
 
-  function onSelectRole(id) {
+  function onSelectRole(id, route) {
     if (!roles.has(id) || id === selectedRoleId) return;
     if (selectedRoleId !== null) supervisor.send(selectedRoleId, { type: 'view', screen: null });
     selectedRoleId = id;
-    screenParams = screenParams.parent ? { parent: screenParams.parent } : {};
+    if (route) screen = route.screen;
+    screenParams = route?.params || (screenParams.parent ? { parent: screenParams.parent } : {});
     publish();
     subscribeToView();
   }
@@ -251,9 +252,20 @@ export async function runClient(accounts, home, io, { linuxDoLogin, spawnWorker,
   const callbacks = {
     onSelectRole, onNavigate, onAddAccount, onToggleLog,
     mouse: terminal.mouse,
-    onInput: (id) => supervisor.send(id, { type: 'input' }),
+    onPreparing: (id, active) => supervisor.send(id, { type: 'preparing', active }),
     onAction: (id, { name, args }) => sendRequest(id, { type: 'action', name, args }),
-    onCommand: (id, name, args) => sendRequest(id, { type: 'command', name, args }),
+    onCommand: async (id, name, args = {}) => {
+      if (name !== 'importConfig' || typeof args.path !== 'string')
+        return sendRequest(id, { type: 'command', name, args });
+      let file;
+      try {
+        file = readFileSync(args.path, 'utf8');
+      } catch (error) {
+        throw new Error(`读取配置文件失败：${error.message}`, { cause: error });
+      }
+      const result = await sendRequest(id, { type: 'command', name, args: { file, overwriteSettings: true } });
+      return { ...result, message: result?.reloading ? '已导入全量配置，正在重启工作线程' : '配置已导入' };
+    },
     onQuit: () => stop(),
   };
 

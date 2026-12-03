@@ -6,31 +6,60 @@ import { Panel, Selectable, listMove, useFocusZone } from './ui-layout.mjs';
 
 const html = htm.bind(React.createElement);
 
+function zoneLevel(id, primary) {
+  if (id === 'roster' || id === 'tabs' || id === 'actions') return id;
+  return primary ? 'subtabs' : 'content';
+}
+
 export function useClientFocus(screen, roleId, overlay, openRowMenu) {
   const [zones, setZones] = React.useState([]);
-  const [preferred, setPreferred] = React.useState(null);
+  const [preferred, setPreferred] = React.useState({ id: 'tabs', level: 'tabs' });
   const cursors = React.useRef(new Map());
   const register = React.useCallback((zone) => {
     const entry = { ...zone, screen };
     setZones((current) => [...current, entry]);
     return () => setZones((current) => current.filter((value) => value !== entry));
   }, [screen]);
-  const requestFocus = React.useCallback((id) => setPreferred({ screen, id }), [screen]);
-  const resetFocus = React.useCallback(() => setPreferred(null), []);
   const currentZones = zones.filter((zone) => zone.screen === screen).sort((a, b) => a.order - b.order);
-  const main = currentZones.find((zone) => zone.main)?.id || currentZones.find((zone) => zone.order >= -100)?.id;
-  const focused = currentZones.find((zone) => zone.id === (preferred?.screen === screen && preferred.id))
-    || currentZones.find((zone) => zone.id === main);
+  const registered = React.useRef(currentZones);
+  registered.current = currentZones;
+  const requestFocus = React.useCallback((id) => {
+    const zone = registered.current.find((entry) => entry.id === id);
+    setPreferred({ id, level: zoneLevel(id, zone?.primary) });
+  }, []);
+  const tabs = currentZones.find((zone) => zone.id === 'tabs');
+  const subtabs = currentZones.find((zone) => zone.primary && zone.id !== 'tabs');
+  const content = currentZones.filter((zone) => zoneLevel(zone.id, zone.primary) === 'content');
+  const roster = currentZones.find((zone) => zone.id === 'roster');
+  const actions = currentZones.find((zone) => zone.id === 'actions');
+  const vertical = [tabs, subtabs, ...content, actions].filter(Boolean);
+  const cycle = roster ? [roster, ...vertical] : vertical;
+  const main = content.find((zone) => zone.main) || content[0];
+  const focused = currentZones.find((zone) => zone.id === preferred.id)
+    || (preferred.level === 'content' ? main : preferred.level === 'subtabs' ? subtabs : null)
+    || tabs;
   const changeZone = (delta) => {
-    const index = currentZones.indexOf(focused);
-    const next = currentZones[(index + delta + currentZones.length) % currentZones.length];
+    const index = cycle.indexOf(focused);
+    const next = cycle[(index + delta + cycle.length) % cycle.length];
     if (next) requestFocus(next.id);
   };
+  const moveVertical = (delta) => {
+    const index = vertical.indexOf(focused);
+    const next = index < 0 ? null : vertical[index + delta];
+    if (next) requestFocus(next.id);
+  };
+  const moveUpLevel = () => {
+    const level = zoneLevel(focused?.id, focused?.primary);
+    const parent = level === 'actions' ? content.at(-1) || subtabs || tabs
+      : level === 'content' ? subtabs || tabs : tabs;
+    if (parent) requestFocus(parent.id);
+  };
   const context = {
-    register, requestFocus, focused: focused?.id, cursors: cursors.current,
+    register, requestFocus, focused: focused?.id || 'tabs', cursors: cursors.current,
     cursorScope: JSON.stringify([roleId, screen]), overlay: Boolean(overlay), openRowMenu,
   };
-  return { context, focused, changeZone, resetFocus };
+  return { context, focused, changeZone, moveVertical, moveUpLevel,
+    handleSibling: (input, key) => subtabs?.handler.current?.(input, key) };
 }
 
 function keysFor(key = '') {
@@ -65,7 +94,7 @@ export function ActionBar({ buttons, buttonIndex, onSelect, columns, toast, join
     const index = listMove(cursor, buttons.length, {
       ...key, upArrow: key.leftArrow, downArrow: key.rightArrow,
     });
-    if (index === undefined) return false;
+    if (index === undefined) return buttons.length > 1 && (key.leftArrow || key.rightArrow);
     onSelect(index);
     return true;
   } });

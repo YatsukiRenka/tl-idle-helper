@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Box, Text } from 'ink';
 import htm from 'htm';
 import { useScreenInput } from '../ui.mjs';
-import { Panel, Selectable, SubTabs, useFocusZone, useListWindow,
+import { Panel, Selectable, SubTabs, listMove, useFocusZone, useListWindow,
   useRequestFocus, useRowMenu, useScreenActions, useScreenCursor, useZoneFocus } from '../ui-layout.mjs';
 import { formatLargeNumber, formatMoney } from '../ui-format.mjs';
 
@@ -148,16 +148,14 @@ function PlayerDetail({ detail, requestedRoleId, columns = 80, rows = 24 }) {
   const window = useListWindow(lines.length, selectedIndex, capacity);
 
   useFocusZone('social-detail', { main: true, order: 0, onKey: (_input, key) => {
-    const next = key.home ? 0 : key.end ? lines.length - 1
-      : key.pageDown ? selectedIndex + capacity : key.pageUp ? selectedIndex - capacity
-        : key.downArrow ? selectedIndex + 1 : key.upArrow ? selectedIndex - 1 : undefined;
+    const next = listMove(selectedIndex, lines.length, key, capacity);
     if (next === undefined) return false;
-    setSelected(Math.max(0, Math.min(lines.length - 1, next)));
+    setSelected(next);
     return true;
   } });
 
   return html`<${Panel} title=${profile ? `${profile.nickname || profile.name || '玩家'} Lv${profile.level ?? '—'} · ${profile.sect || '—'} · 战力 ${field(profile.combatPower)}` : '玩家资料'}
-    zone="social-detail" columns=${columns} rows=${rows} joinTop joinBottom>
+    zone="social-detail" columns=${columns} rows=${rows} joinTop joinBottom cursor=${!profile || lines.length === 0}>
     ${profile ? html`<${Box} flexDirection="column" height="100%" overflow="hidden">
       ${lines.slice(window.start, window.end).map((line, offset) => {
         const index = window.start + offset;
@@ -215,11 +213,9 @@ export function SocialScreen({ model = {}, params = {}, rows = 24, columns = 80,
     if (!rowsFocused && filtering) setFiltering(false);
   }, [rowsFocused, filtering]);
   const rowStep = (key) => {
-    const next = key.home ? 0 : key.end ? rowsFiltered.length - 1
-      : key.pageDown ? index + capacity : key.pageUp ? index - capacity
-        : key.downArrow ? index + 1 : key.upArrow ? index - 1 : undefined;
+    const next = listMove(index, rowsFiltered.length, key, capacity);
     if (next === undefined) return false;
-    setSelected(Math.max(0, Math.min(rowsFiltered.length - 1, next)));
+    setSelected(next);
     return true;
   };
   useFocusZone('social-list', { order: 0, main: section !== 'playerDetail', enabled: section !== 'playerDetail',
@@ -303,7 +299,11 @@ export function SocialScreen({ model = {}, params = {}, rows = 24, columns = 80,
     setSelected((value) => Math.max(0, Math.min(rowsFiltered.length - 1, value + delta)));
   }
 
-  useScreenInput((input) => {
+  useScreenInput((input, key) => {
+    if (key.escape && (section === 'share' || section === 'playerDetail')) {
+      goBack();
+      return true;
+    }
     if (/^[1-4]$/.test(input)) {
       changeSection(SECTIONS[Number(input) - 1]);
       return true;
@@ -342,13 +342,13 @@ export function SocialScreen({ model = {}, params = {}, rows = 24, columns = 80,
   return html`<${Box} flexDirection="column" width="100%" flexGrow=${1}>
     <${Panel} title=${`社交 · ${sectionName} · 分区`} zone="social-tabs" columns=${columns} rows=${headerPanelRows} joinTop joinBottom>
     <${SubTabs} labels=${['聊天', '系统', '在线', '战力榜']} active=${SECTIONS.indexOf(activeSection)}
-      onSelect=${(index) => changeSection(SECTIONS[index])} columns=${columns - 2} zone="social-tabs" order=${-800} />
+      onSelect=${(index) => changeSection(SECTIONS[index])} columns=${columns - 2} zone="social-tabs" />
     ${section !== 'playerDetail' ? html`<${Text} dimColor wrap="truncate-end">${filtering
       ? `${rowsFiltered.length ? `${index + 1}/${rowsFiltered.length}` : '0/0'} · 筛选 /${filter}█ · Enter 完成 · Esc 取消`
       : `${rowsFiltered.length ? `${index + 1}/${rowsFiltered.length}` : '0/0'}${filter ? ` · 筛选 ${filter}` : ''} · / 筛选`}</${Text}>` : null}
     </${Panel}>
     ${section === 'playerDetail' ? html`<${PlayerDetail} detail=${detail} requestedRoleId=${params.roleId} rows=${Math.max(2, rows - headerPanelRows)} columns=${columns} />`
-      : html`<${Panel} title=${sectionName} zone="social-list" columns=${columns} rows=${listPanelRows} joinTop joinBottom>
+      : html`<${Panel} title=${sectionName} zone="social-list" columns=${columns} rows=${listPanelRows} joinTop joinBottom cursor=${rowsFiltered.length === 0}>
         <${Box} flexDirection="column" height="100%" overflow="hidden">
         ${visibleRows.length ? visibleRows.map((row, offset) => {
           const rowIndex = window.start + offset;

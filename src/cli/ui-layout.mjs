@@ -15,10 +15,12 @@ const HoveredTarget = React.createContext(false);
 
 export function Panel({ title, zone, columns, rows, joinTop = false, joinBottom = false,
   joinLeft = false, joinRight = false, omitRight = false, topLeftGlyph, bottomLeftGlyph,
-  dividerAbove = false, topDividers = [], active, children }) {
+  dividerAbove = false, topDividers = [], active, cursor = false, children }) {
   const focus = React.useContext(FocusContext);
+  const layer = React.useContext(MouseLayer);
   const zones = Array.isArray(zone) ? zone : [zone];
-  const focused = active ?? Boolean(focus?.focused && !focus.overlay && zones.includes(focus.focused));
+  const focused = (!focus?.overlay || layer === 'overlay')
+    && (active ?? Boolean(focus?.focused && zones.includes(focus.focused)));
   const borderColor = focused ? 'green' : undefined;
   const width = Math.max(2, columns);
   const leftWidth = Number(!joinLeft);
@@ -29,17 +31,18 @@ export function Panel({ title, zone, columns, rows, joinTop = false, joinBottom 
   const heading = title && titleWidth > 2 ? ` ${truncateDisplay(title, titleWidth - 2)} ` : '';
   const topLeft = joinLeft ? '' : topLeftGlyph ?? (joinTop ? '├' : '┌');
   const topRight = omitRight ? '' : joinRight ? (dividerAbove ? '┼' : '┬') : joinTop ? '┤' : '┐';
-  let line = heading;
+  let line = '';
   let column = displayWidth(heading);
   for (const divider of dividers) {
     line += `${'─'.repeat(divider - column)}┴`;
     column = divider + 1;
   }
-  const top = `${topLeft}${line}${'─'.repeat(innerWidth - column)}${topRight}`;
+  const topEnd = `${line}${'─'.repeat(innerWidth - column)}${topRight}`;
   const bottom = `${joinLeft ? '' : bottomLeftGlyph ?? '└'}${'─'.repeat(innerWidth)}${omitRight ? '' : joinRight ? '┴' : '┘'}`;
   const bodyRows = rows == null ? undefined : Math.max(0, rows - (joinBottom ? 1 : 2));
   return html`<${Box} flexDirection="column" width=${width} flexShrink=${0} overflow="hidden">
-    <${Text} color=${borderColor} wrap="truncate-end">${top}</${Text}>
+    <${Text} color=${borderColor} wrap="truncate-end">${topLeft}${focused && cursor
+      ? html`<${Text} inverse bold>${heading}</${Text}>` : heading}${topEnd}</${Text}>
     ${bodyRows !== 0 ? html`<${Box} width=${width} height=${bodyRows}
       borderStyle="single" borderTop=${false} borderBottom=${false} borderLeft=${!joinLeft}
       borderRight=${!omitRight} borderColor=${borderColor} flexShrink=${0}>
@@ -75,14 +78,14 @@ export function useScreenActions(actions, target = null) {
   }, [register, signature]);
 }
 
-export function useFocusZone(id, { main = false, onKey, editing = false, enabled = true, order = 0 } = {}) {
+export function useFocusZone(id, { main = false, primary = false, onKey, editing = false, enabled = true, order = 0 } = {}) {
   const focus = React.useContext(FocusContext);
   const register = focus?.register;
   const handler = React.useRef(onKey);
   handler.current = onKey;
   React.useLayoutEffect(() => {
-    if (enabled && id) return register?.({ id, main, order, editing, handler });
-  }, [register, id, main, order, editing, enabled]);
+    if (enabled && id) return register?.({ id, main, primary, order, editing, handler });
+  }, [register, id, main, primary, order, editing, enabled]);
   return Boolean(enabled && id && focus?.focused === id);
 }
 
@@ -113,6 +116,7 @@ export function useScreenCursor(key, initialValue) {
 }
 
 export function listMove(index, length, key, pageSize = 1) {
+  if (!length) return undefined;
   let next;
   if (key.upArrow) next = index - 1;
   if (key.downArrow) next = index + 1;
@@ -120,7 +124,9 @@ export function listMove(index, length, key, pageSize = 1) {
   if (key.pageDown) next = index + pageSize;
   if (key.home) next = 0;
   if (key.end) next = length - 1;
-  return next === undefined ? undefined : Math.max(0, Math.min(next, length - 1));
+  if (next === undefined) return undefined;
+  const target = Math.max(0, Math.min(next, length - 1));
+  return target === index && (key.upArrow || key.downArrow) ? undefined : target;
 }
 
 export function useListWindow(length, selected, capacity) {
@@ -159,16 +165,16 @@ export function MouseTarget({ onClick, onWheel, onRightClick, hint, zone, childr
 function CursorText({ children, zone, selected, active, width, color, bold, dimColor }) {
   const focus = React.useContext(FocusContext);
   const hovered = React.useContext(HoveredTarget);
-  const focused = !zone || !focus || (focus.focused === zone && !focus.overlay);
+  const layer = React.useContext(MouseLayer);
+  const focused = !focus || (focus.overlay ? layer === 'overlay' : focus.focused === zone);
   const cursor = selected && focused;
-  const inverse = selected || active;
   let value = children;
   if (typeof value === 'string' && typeof width === 'number') {
     value = truncateDisplay(value, width);
-    if (inverse) value += ' '.repeat(Math.max(0, width - displayWidth(value)));
+    if (cursor) value += ' '.repeat(Math.max(0, width - displayWidth(value)));
   }
-  return html`<${Text} inverse=${inverse} underline=${hovered} bold=${bold || cursor}
-    color=${cursor ? 'green' : color} dimColor=${Boolean(dimColor || (inverse && !cursor))}
+  return html`<${Text} inverse=${cursor} underline=${hovered} bold=${bold || selected || active}
+    color=${cursor ? 'green' : color} dimColor=${Boolean(dimColor)}
     wrap="truncate-end">${value}</${Text}>`;
 }
 
@@ -231,22 +237,16 @@ export function findMouseTarget(targets, event, layer) {
   return hit;
 }
 
-export function SubTabs({ labels, active, onSelect, columns = Infinity, zone, order = -100, main = false }) {
-  const [pending, setPending] = useScreenCursor(`${zone}-tab`, null);
-  const cursor = pending?.active === active ? Math.min(pending.index, labels.length - 1) : active;
-  const focused = useFocusZone(zone, { order, main, onKey: (_input, key) => {
+export function SubTabs({ labels, active, onSelect, columns = Infinity, zone, order = -100, primary = true }) {
+  const cursor = Math.max(0, Math.min(active, labels.length - 1));
+  useFocusZone(zone, { order, primary, onKey: (_input, key) => {
     let index;
     if (key.leftArrow) index = Math.max(0, cursor - 1);
     if (key.rightArrow) index = Math.min(labels.length - 1, cursor + 1);
     if (key.home) index = 0;
     if (key.end) index = labels.length - 1;
-    if (index !== undefined) {
-      setPending({ active, index });
-      return true;
-    }
-    if (!key.return || cursor < 0) return false;
-    setPending(null);
-    onSelect?.(cursor);
+    if (index === undefined) return false;
+    if (labels.length && index !== cursor) onSelect?.(index);
     return true;
   } });
   const entries = labels.map((entry, index) => {
@@ -254,11 +254,12 @@ export function SubTabs({ labels, active, onSelect, columns = Infinity, zone, or
     const text = `${key == null || key === '' ? '' : `${key} `}${label}`;
     return { label, text: index === active ? `【${text}】` : text };
   });
-  const anchor = focused ? cursor : active;
+  const anchor = cursor;
   let start = 0;
   let throughAnchor = displayWidth(entries.slice(0, anchor + 1).map(({ text }) => text).join(' '));
   while (start < anchor && throughAnchor > columns) throughAnchor -= displayWidth(entries[start++].text) + 1;
   let used = 0;
+  if (!labels.length) return html`<${Selectable} zone=${zone} selected dimColor>暂无子页签</${Selectable}>`;
   return html`<${Box} flexWrap="nowrap" flexShrink=${0}>
     ${entries.map(({ label, text }, index) => {
       if (index < start || used >= columns) return null;
@@ -269,7 +270,7 @@ export function SubTabs({ labels, active, onSelect, columns = Infinity, zone, or
       if (!value.trim()) return null;
       return html`<${Selectable} key=${index} zone=${zone} flexShrink=${0}
         selected=${Boolean(zone && index === cursor)} active=${index === active} hint=${`切换到${label}`}
-        onClick=${() => { setPending(null); onSelect?.(index); }}>${value}</${Selectable}>`;
+        onClick=${index !== cursor ? () => onSelect?.(index) : () => {}}>${value}</${Selectable}>`;
     })}
   </${Box}>`;
 }
