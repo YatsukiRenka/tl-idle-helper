@@ -369,6 +369,9 @@ import { TLPolicy } from './policy.mjs';
     function scoringState(c, bridge, prefs = P.DEFAULTS, untracked = false, now = bridge.scoringNow?.() ?? Date.now()) {
       const field = (k) => untracked ? storeField(c, k) : c[k];
       const role = field('role');
+      const artifactConfigs = field('artifactSkillConfigs');
+      const artifactSkills = Array.isArray(artifactConfigs)
+        ? artifactConfigs : Array.from(artifactConfigs?.values?.() || []);
       bridge.syncTargetRole?.(P.num(role?.id));
       const s = { role, maps: field('maps'), bagItems: field('bagItems'),
         potionTemplates: bridge.cache.potions, monsterTemplates: bridge.cache.monsterTemplates,
@@ -394,7 +397,9 @@ import { TLPolicy } from './policy.mjs';
             alive: bridge.cache.profileTargets?.rings?.alive ?? 1 };
         profileStats.rings = bridge.ringsHold;
       }
-      return { ...(untracked ? {} : { profileStats }), aoeTargets: bridge.scoringHold.aoeTargets, monsters: selected.list, scoreTargets: { source: selected.source, mapIds: selected.mapIds },
+      return { artifactSkills, towerFloors: bridge.towerFloors?.(P.num(role?.id)) || [],
+        ...(untracked ? {} : { profileStats }), aoeTargets: bridge.scoringHold.aoeTargets, monsters: selected.list,
+        scoreTargets: { source: selected.source, mapIds: selected.mapIds },
         monsterTemplates: s.monsterTemplates, monsterTemplatesAt: bridge.cache.monsterTemplatesAt,
         survivalReason: !heal ? 'potions' : pressure?.battle < 1800000 ? 'data' : undefined,
         survival: bridge.scoringHold.survival, petShare: bridge.scoringHold.petShare ?? null,
@@ -598,6 +603,7 @@ import { TLPolicy } from './policy.mjs';
         this.write = write;
         this.buckets = {};
         this.window = [];
+        this.channelFrame = null;
         this.lastTick = now();
         this.lastWrite = now();
         const saved = read();
@@ -675,6 +681,8 @@ import { TLPolicy } from './policy.mjs';
         this.lastLowHpAt = this.lastDeathAt = 0;
         this.buckets = {};
         this.window = [];
+        this.channelFrame = null;
+        this.channelElapsed = null;
         this.previous = null;
         this.exp = this.money = undefined;
         this.lastTick = this.now();
@@ -714,6 +722,8 @@ import { TLPolicy } from './policy.mjs';
           this.mapId = context.mapId;
           this.previous = null;
           this.window = [];
+          this.channelFrame = null;
+          this.channelElapsed = null;
         }
         if (packet.type === 'COMBAT_STATE') this.combat(d, b);
         if (typeof role?.currentExp === 'number') {
@@ -735,6 +745,7 @@ import { TLPolicy } from './policy.mjs';
         if (effects.length) b.potion += context.potionPrice((d.message || '').replace(/^使用了 /, ''));
       }
       combat(d, b) {
+        const logs = this.newChannelLogs(d);
         const dead = d.player && (d.player.isDead || !(d.player.currentHp > 0));
         if (d.player) {
           if (dead && this.deathState?.sessionId === d.sessionId && !this.deathState.dead) this.death(this.mapId);
@@ -743,7 +754,7 @@ import { TLPolicy } from './policy.mjs';
         if (dead) { this.previous = null; return; }
         // A 秦皇地宫 party shows the leader's logs and everyone's damage numbers: own hits and ticks are unknown there.
         const party = d.party > 0;
-        if (!party) this.channels(d, b);
+        if (!party) this.channels(d, b, logs);
         else this.channelElapsed = null;
         const low = d.player?.base.hp > 0 && d.player.currentHp / d.player.base.hp < P.HP_LINE;
         if (d.stage === 'running' && low) this.lastLowHpAt = d.serverTime;
@@ -797,7 +808,22 @@ import { TLPolicy } from './policy.mjs';
       // the log: 「你施展【金顶绵掌】(第1击)，对…」 has one line per target (every tick is 第1击 since 2026-11-28), and a tick
       // that kills the last target leaves activeChannels empty in the same state (live on 2026-11-24). A log name maps to
       // the id of a channel active now or in the state before, through the combat state's skills (id and old id).
-      channels(d, b) {
+      newChannelLogs(d) {
+        const logs = P.array(d.logs), signatures = logs.map((line) => JSON.stringify(line)), previous = this.channelFrame;
+        const available = new Map();
+        if (previous?.sessionId === d.sessionId) {
+          for (const key of previous.logs) available.set(key, (available.get(key) || 0) + 1);
+        }
+        const fresh = [];
+        for (let i = 0; i < logs.length; i++) {
+          const key = signatures[i], count = available.get(key) || 0;
+          if (count) available.set(key, count - 1);
+          else fresh.push(logs[i]);
+        }
+        this.channelFrame = { sessionId: d.sessionId, logs: signatures };
+        return fresh;
+      }
+      channels(d, b, logs) {
         const count = (id, i) => { ((b.channel ||= {})[id] ||= [0, 0])[i]++; };
         const elapsed = new Map(), ticks = new Set(), before = this.channelElapsed || new Map();
         for (const c of d.stage === 'running' ? P.array(d.activeChannels) : []) {
@@ -813,7 +839,7 @@ import { TLPolicy } from './policy.mjs';
             Object.keys(P.CHANNEL_SKILLS).find((k) => P.CHANNEL_SKILLS[k].name === name);
         };
         const dodged = new Set();
-        for (const line of P.array(d.logs)) {
+        for (const line of logs) {
           const text = typeof line?.text === 'string' ? line.text : '';
           const m = /你施展【([^】]+)】\(第(\d+)击\)/.exec(text), miss = !m && /^你施展【([^】]+)】，被【[^】]*】闪避了/.exec(text);
           const id = (m || miss) && channelId((m || miss)[1]);
@@ -1640,7 +1666,6 @@ import { TLPolicy } from './policy.mjs';
           welfareHistory: this.cache.welfareHistory || null,
           combat: this.statsRates?.() || null,
           arenaMatch: this.cache.arenaMatch || null,
-          towerFloors: this.towerFloors(r.id),
           arenaLosses: this.arenaLosses(r.id),
           trial: this.cache.trial ? { ...this.cache.trial.trial, at: this.cache.trial.at } : null,
           rings: this.cache.rings ? { ...this.cache.rings.rings, at: this.cache.rings.at } : null,
@@ -1659,7 +1684,6 @@ import { TLPolicy } from './policy.mjs';
           bagItems: copy(c.bagItems) || [],
           skills: copy(c.skills) || [],
           characterSkills: copy(c.characterSkills),
-          artifactSkills: copy(Array.from(c.artifactSkillConfigs?.values() || [])),
           maps: copy(c.maps) || [],
           equipSets: copy(c.equipSets) || [],
           levelTmpls: c.levelTmpls,
@@ -1961,6 +1985,7 @@ import { TLPolicy } from './policy.mjs';
         this.action = null;
         this.arenaCloseUntil = 0;
         this.suppressed = new Map();
+        this.lockedNoticeKeys = new Set();
         this.id = crypto.randomUUID?.() || Math.random().toString(36).slice(2);
         this.ledger = null;
         this.roleId = 0;
@@ -2653,6 +2678,7 @@ import { TLPolicy } from './policy.mjs';
           if (this.roleId !== id) {
             this.invasionAwaitPush = false;
             this.invasionVisit = null;
+            this.lockedNoticeKeys = new Set();
           }
           this.roleId = id;
           // Recruiting teams and two-hour rounds can span local midnight.
@@ -3129,11 +3155,19 @@ import { TLPolicy } from './policy.mjs';
         try {
           const context = prefs.trade?.enabled ? this.tradeContext(state) : { ...state, warehouseSuppressed: this.suppressed };
           const s = this.gearState(context, now);
-          if (!prefs.rings?.enabled && !prefs.invasion?.enabled) return P.plans(s, prefs, this.ledger, now);
+          const onLocked = (notice) => {
+            if (!notice?.key || !notice.text) return;
+            const key = P.num(state?.role?.id) + ':' + notice.key;
+            const seen = this.lockedNoticeKeys ||= new Set();
+            if (seen.has(key)) return;
+            seen.add(key);
+            this.log(notice.text, 'warning');
+          };
+          if (!prefs.rings?.enabled && !prefs.invasion?.enabled) return P.plans(s, prefs, this.ledger, now, onLocked);
           return P.plans({ ...s, invasionVisit: this.invasionVisit, invasionPriorRefused: this.invasionPriorRefused,
             activity: this.activity || this.arenaPending || s.activity,
             ...this.ringsTiming(s, now) }, prefs,
-          { ...this.ledger, rings: this.ringsDaily(s.rings) }, now);
+          { ...this.ledger, rings: this.ringsDaily(s.rings) }, now, onLocked);
         } finally {
           const ended = clock(), ms = Math.max(0, ended - started), at = this.now?.() ?? Date.now();
           this.nextPlanAt = ended + 4 * ms;
@@ -3349,7 +3383,18 @@ import { TLPolicy } from './policy.mjs';
             this.ringsPotionAt = Date.now();
             this.ringsPotionLast = { attr: a.potionAttr, field, value: this.bridge.ringsCombatState?.[field], pending: true };
           }
-          if (a.unequipFirst && !(await this.takeOff(a))) return;
+          if (a.unequipFirst) {
+            if (!(await this.takeOff(a))) return;
+            const current = this.bridge.state() || before,
+              check = P.materialCheck({ ...a, unequipFirst: null }, current, this.prefs);
+            if (!check.ok) {
+              this.reason = a.label + '：' + check.reason;
+              this.log(this.reason, 'warning');
+              this.suppress(a, 60000);
+              this.paint();
+              return;
+            }
+          }
           const result = await this.bridge.request(a, this.responseTimeout());
           if (trade) { await this.tradeResult(a, before, result, buyFunds); return; }
           if (a.warehouseMove) {

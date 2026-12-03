@@ -228,7 +228,10 @@ export function itemDetailLines(item, { width = 80 } = {}) {
   const title = `${item.name || '未知物品'}${quality ? `  ${quality}品质` : ''}`;
   const lines = [...wrapDisplay(title, lineWidth)];
   if (item.combatScoreText) lines.push(...wrapDisplay(item.combatScoreText, lineWidth));
-  if (item.combatScoreTooltip) lines.push(...wrapDisplay(item.combatScoreTooltip, lineWidth));
+  if (item.combatScoreTooltip &&
+      !(item.combatScoreText && item.combatScoreTooltip === '实战评分等待战斗数据')) {
+    lines.push(...wrapDisplay(item.combatScoreTooltip, lineWidth));
+  }
 
   const slotName = item.slotName || SLOT_NAMES[Number(item.slotType)] || '';
   const subTypeName = equipment ? item.subTypeName || SUBTYPE_NAMES[Number(item.subType)] || '' : '';
@@ -240,6 +243,7 @@ export function itemDetailLines(item, { width = 80 } = {}) {
   const enhance = Number(item.enhance ?? item.enhanceLevel);
   if (equipment && enhance > 0) metadata.push(`强化 +${enhance}`);
   if (Number(item.starLevel) > 0) metadata.push(`星级 ${item.starLevel}`);
+  if (equipment && isEnabled(item.inscription ?? item.inscribed)) metadata.push('已刻铭');
   const binding = bindingText(item);
   if (binding) metadata.push(binding);
   if (!isEnabled(item.bound) && isEnabled(item.bindOnEquip)) metadata.push('装备后绑定');

@@ -565,6 +565,12 @@ function autoSaleSettings(role, override) {
   }
 }
 
+function matchingEquipmentForAutoSale(character, settings) {
+  const equipped = character.equipments.filter((item) => item.isEquipped);
+  return character.equipments.filter((item) =>
+    qualifiesForAutoSale(item, settings, character.gemInfos, equipped));
+}
+
 function snapshotMutableState(state, data) {
   const character = { ...state.character };
   if (data.maps) {
@@ -831,14 +837,16 @@ export class GameState {
     );
   }
 
-  autoSellAfterReward() {
+  rewardSaleCandidates() {
     const settings = autoSaleSettings(this.character.role);
-    const now = Date.now();
-    if (!settings.enabled || !settings.autoSellOnDrop || now < this.autoSaleGuardUntil) return undefined;
+    if (!settings.enabled || !settings.autoSellOnDrop) return [];
+    return matchingEquipmentForAutoSale(this.character, settings);
+  }
 
-    const equipments = this.character.equipments;
-    const equipped = equipments.filter((item) => item.isEquipped);
-    const candidates = equipments.filter((item) => qualifiesForAutoSale(item, settings, this.character.gemInfos, equipped));
+  autoSellAfterReward() {
+    const now = Date.now();
+    if (now < this.autoSaleGuardUntil) return undefined;
+    const candidates = this.rewardSaleCandidates();
     if (!candidates.length) return undefined;
 
     this.autoSaleGuardUntil = now + 600;
@@ -846,10 +854,8 @@ export class GameState {
   }
 
   autoSalePreview(override) {
-    const settings = autoSaleSettings(this.character.role, override);
-    const equipped = this.character.equipments.filter((item) => item.isEquipped);
-    const candidates = this.character.equipments.filter((item) =>
-      qualifiesForAutoSale(item, settings, this.character.gemInfos, equipped));
+    const settings = { ...autoSaleSettings(this.character.role, override), enabled: true };
+    const candidates = matchingEquipmentForAutoSale(this.character, settings);
     return {
       roleEquipIds: candidates.map((item) => item.id),
       count: candidates.length,
@@ -925,9 +931,12 @@ export class GameState {
     }
     if (type === 'QINHUANG_RESPONSE') {
       if (packet.success && data) {
-        const myParty = Object.hasOwn(data, 'myParty') ? data.myParty || null : this.qinhuang.myParty;
+        const browsing = data.action === 'BROWSE';
+        let myParty = this.qinhuang.myParty;
+        if (browsing || Object.hasOwn(data, 'myParty'))
+          myParty = data.myParty?.id ? data.myParty : null;
         this.qinhuang = {
-          parties: data.parties ?? this.qinhuang.parties,
+          parties: browsing ? data.parties || [] : data.parties ?? this.qinhuang.parties,
           myParty,
         };
       }

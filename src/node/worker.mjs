@@ -11,7 +11,8 @@ import { ManualActions, ResponseRegistry } from './manual-actions.mjs';
 import { buildGameView, createViewTracker } from './views.mjs';
 import { createAutopilotView } from './autopilot-view.mjs';
 import { createViewPublisher, VIEW_SCREENS } from './view-publisher.mjs';
-import { configImportRecords, parseConfigImport, previewConfigImport, readConfigImport } from './config-import.mjs';
+import { configImportRecords, configImportSite, parseConfigImport, prepareConfigImport, previewConfigImport,
+  readConfigImport } from './config-import.mjs';
 
 const { account, home, requireRegisteredAccount } = workerData;
 function redact(value) {
@@ -152,8 +153,12 @@ async function runLocked() {
   let reloginPromise = null;
   let resumeAfterRelogin = false, resumeAfterReconnect = false, lastOnlineEnabled = false;
 
-  TLRuntime.useHost(createHost({ storage, site: SITE_HOSTS[account.site], page,
-    onExit: (callback) => exitCallbacks.push(callback), reload: requestReload }));
+  const host = createHost({ storage, site: SITE_HOSTS[account.site], page,
+    onExit: (callback) => exitCallbacks.push(callback), reload: requestReload });
+  const savedGameRoleId = Number(storage.getItem('tl-cli:gameRoleId'));
+  if (Number.isSafeInteger(savedGameRoleId) && savedGameRoleId > 0)
+    host.session.setItem(`${TLRuntime.PREFIX}:role`, String(savedGameRoleId));
+  TLRuntime.useHost(host);
   controller = new HeadlessController({ logStore });
   const controllerTakeOff = controller.takeOff.bind(controller);
   controller.takeOff = async (...args) => {
@@ -161,6 +166,11 @@ async function runLocked() {
     return complete && Date.now() >= Number(controller.manualUntil || 0);
   };
   const responseRegistry = new ResponseRegistry();
+  const bridgeReceivePacket = controller.bridge.receivePacket.bind(controller.bridge);
+  controller.bridge.receivePacket = (packet, socket) => {
+    if (responseRegistry.shouldSuppressBridgeError(packet)) return;
+    return bridgeReceivePacket(packet, socket);
+  };
   const lateBridgeReservations = new Map();
   const reducerSaleReservations = new Map();
   const requestIdResponseTypes = new Set([
@@ -174,7 +184,8 @@ async function runLocked() {
       action.payload = { ...(action.payload || {}), requestId: randomUUID() };
     const responseType = action.responseType || `${action.type}_RESPONSE`;
     const requestId = keyed ? action.payload?.requestId : null;
-    const reservation = await responseRegistry.acquire(responseType, requestId, 'autopilot');
+    const reservation = await responseRegistry.acquire(responseType, requestId, 'autopilot',
+      () => quitting || reloadRequested, 3_000, { commandType: action.type });
     let retainedLate = false;
     try {
       if (quitting || reloadRequested) throw new Error('工作线程即将退出');
@@ -242,7 +253,10 @@ async function runLocked() {
     monitorPersistence();
     if (persistenceError || connection.state !== 'online') return false;
     if (type === 'COMBAT_QUEUE_SKILL' && Date.now() < Number(controller.manualUntil || 0)) return false;
-    return sendManual(type, payload);
+    const sent = sendManual(type, payload);
+    if (sent && type === 'COMBAT_QUEUE_SKILL')
+      responseRegistry.trackGenericCommand(type, connection.timings?.stageResponseTimeout);
+    return sent;
   };
   const controllerTick = controller.tick.bind(controller);
   controller.tick = async (...args) => {
@@ -301,14 +315,15 @@ async function runLocked() {
 
   function retainUntaggedTimeout(reservation, error) {
     const waiter = error?.waiter;
-    const lateUntil = Number(waiter?.lateUntil);
-    if (error?.code !== 'RESPONSE_TIMEOUT' || !waiter || waiter.requestId != null ||
-        !Number.isFinite(lateUntil) || lateUntil <= Date.now()) return false;
+    const sale = waiter?.responseType === 'SHOP_SELL_RESPONSE';
+    const lateUntil = sale ? Infinity : Number(waiter?.lateUntil);
+    if (error?.code !== 'RESPONSE_TIMEOUT' || !waiter || (waiter.requestId != null && !sale) ||
+        (!sale && (!Number.isFinite(lateUntil) || lateUntil <= Date.now()))) return false;
     const entry = reservation.entry;
     entry.waiter = waiter;
     entry.lateUntil = lateUntil;
-    const timer = setTimeout(() => releaseLateBridgeReservation(entry), lateUntil - Date.now());
-    timer.unref?.();
+    const timer = sale ? null : setTimeout(() => releaseLateBridgeReservation(entry), lateUntil - Date.now());
+    timer?.unref?.();
     lateBridgeReservations.set(entry, { reservation, timer });
     return true;
   }
@@ -323,9 +338,17 @@ async function runLocked() {
   }
 
   function releaseLateBridgeResponse(packet) {
-    if (!packet?.type || (packet.data?.requestId ?? packet.requestId) != null) return;
-    for (const entry of [...lateBridgeReservations.keys()])
-      if (entry.responseType === packet.type) releaseLateBridgeReservation(entry);
+    if (!packet?.type) return;
+    const candidates = [...lateBridgeReservations.keys()].filter((entry) => entry.responseType === packet.type);
+    const requestId = packet.data?.requestId ?? packet.requestId;
+    if (requestId != null) {
+      const matching = candidates.filter((entry) => entry.waiter?.requestId != null &&
+        String(entry.waiter.requestId) === String(requestId));
+      if (matching.length === 1) releaseLateBridgeReservation(matching[0]);
+      return;
+    }
+    const owners = candidates.filter((entry) => responseRegistry.soleOwner(packet.type, entry));
+    if (owners.length === 1) releaseLateBridgeReservation(owners[0]);
   }
 
   function releaseLateBridgeReservations() {
@@ -338,6 +361,15 @@ async function runLocked() {
     clearTimeout(held.timer);
     reducerSaleReservations.delete(entry);
     held.reservation.release();
+    return true;
+  }
+
+  function retainReducerSaleReservation(entry) {
+    const held = reducerSaleReservations.get(entry);
+    if (!held) return false;
+    clearTimeout(held.timer);
+    entry.lateUntil = Infinity;
+    reducerSaleReservations.set(entry, { ...held, timer: null });
     return true;
   }
 
@@ -370,7 +402,8 @@ async function runLocked() {
     const cancelled = () => quitting || reloadRequested || connection.state !== 'online';
     let reservation;
     try {
-      reservation = await responseRegistry.acquire('SHOP_SELL_RESPONSE', null, 'autopilot', cancelled);
+      reservation = await responseRegistry.acquire('SHOP_SELL_RESPONSE', null, 'autopilot', cancelled, 1_000,
+        { commandType: 'SHOP_SELL_BATCH' });
     } catch {
       return false;
     }
@@ -379,10 +412,8 @@ async function runLocked() {
       monitorPersistence();
       if (cancelled() || persistenceError) return false;
       const originalIds = Array.isArray(response.payload?.roleEquipIds) ? response.payload.roleEquipIds : [];
-      const currentCandidates = new Set((state.autoSalePreview?.().roleEquipIds || []).map(String));
-      const available = new Set(state.character.equipments
-        .filter((item) => !item.isEquipped && !item.isLocked).map((item) => String(item.id)));
-      const roleEquipIds = originalIds.filter((id) => currentCandidates.has(String(id)) && available.has(String(id)));
+      const currentCandidates = new Set(state.rewardSaleCandidates().map((item) => String(item.id)));
+      const roleEquipIds = originalIds.filter((id) => currentCandidates.has(String(id)));
       if (!roleEquipIds.length) return false;
       const requestId = connection.channels.size ? randomUUID() : null;
       const entry = reservation.entry;
@@ -391,7 +422,7 @@ async function runLocked() {
         ...(requestId == null ? {} : { requestId }) });
       entry.reducerAutoSale = true;
       const timeoutMs = Math.max(1, Number(connection.timings?.stageResponseTimeout) || 15_000);
-      const timer = setTimeout(() => releaseReducerSaleReservation(entry), timeoutMs);
+      const timer = setTimeout(() => retainReducerSaleReservation(entry), timeoutMs);
       timer.unref?.();
       reducerSaleReservations.set(entry, { reservation, timer });
       sent = true;
@@ -626,6 +657,7 @@ async function runLocked() {
     pendingRoleSync = false;
   });
   connection.addEventListener('packet', ({ detail }) => {
+    responseRegistry.genericErrorDecision = '';
     let response;
     try {
       response = state.receive(detail);
@@ -652,6 +684,7 @@ async function runLocked() {
     if (next !== 'online') {
       releaseLateBridgeReservations();
       releaseReducerSaleReservations();
+      responseRegistry.clearGenericCommands();
       responseRegistry.wake();
     }
     if (next !== 'online' && connectionStatus.state === 'online') {
@@ -717,6 +750,15 @@ async function runLocked() {
     if (next === 'online') {
       const roleId = TLPolicy.num(state.character.role?.id);
       if (roleId && controller.roleId !== roleId) controller.setRole(roleId);
+      if (roleId && storage.getItem('tl-cli:gameRoleId') !== String(roleId)) {
+        try {
+          storage.setItem('tl-cli:gameRoleId', String(roleId));
+          storage.flush();
+          host.session.setItem(`${TLRuntime.PREFIX}:role`, String(roleId));
+        } catch (error) {
+          controller.log(`保存游戏角色编号失败：${messageOf(error)}`, 'warning');
+        }
+      }
       if (pendingRoleSync) requestRoleSync();
       if (!quitting && (autostart || resumeAfterRelogin || resumeAfterReconnect) && !controller.enabled)
         startController().catch((error) => controller.log(`自动开始托管失败：${messageOf(error)}`, 'warning'));
@@ -762,7 +804,7 @@ async function runLocked() {
       revocationNeedsWrite = true;
     }
   }
-  if (savedRevocation || revocationError) {
+  if (!workerData.importOnly && (savedRevocation || revocationError)) {
     savedRevocation ||= { state: 'revoked', at: Date.now(), minutes: 0, retryAt: null, resume: false,
       reason: '下线状态文件无法读取' };
     revocationNeedsWrite = true;
@@ -792,15 +834,42 @@ async function runLocked() {
     return { inventoryCapacity, bagItems, equipments, warehouseItems, warehouseEquips };
   }
 
-  async function importConfig(file, choices, { overwriteSettings = false, sourceFileName } = {}) {
+  function targetGameRoleId() {
+    const candidates = [state.character.role?.id, controller.roleId, controller.roleHint,
+      storage.getItem('tl-cli:gameRoleId')];
+    for (const value of candidates) {
+      const id = Number(value);
+      if (Number.isSafeInteger(id) && id > 0) return id;
+    }
+    return null;
+  }
+
+  async function importConfig(file, choices, { overwriteSettings = false, sourceFileName,
+    allowCrossSiteSettings = false, allowOtherRoles = false, expectedTargetRoleId } = {}) {
     if (file === undefined) throw new Error('缺少配置文件');
-    const parsed = parseConfigImport(file);
+    const source = parseConfigImport(file);
+    if (source.kind === 'full' && source.logs.some((entry) => !entry || typeof entry !== 'object' || Array.isArray(entry)))
+      throw new Error('全量配置日志格式不对');
+    const actualTargetRole = targetGameRoleId();
+    const expectedRole = Number(expectedTargetRoleId);
+    if (Number.isSafeInteger(expectedRole) && expectedRole > 0 && actualTargetRole !== expectedRole)
+      throw new Error('目标游戏角色已变化，请重新预览配置文件');
+    if (source.kind === 'config' && !targetGameRoleId() && controller.prefs.roleConfig === 'per-role')
+      throw new Error('目标账号按角色保存策略，请先加载游戏角色后再导入精简配置');
+    const parsed = prepareConfigImport(source, {
+      targetSite: account.site,
+      targetRoleId: actualTargetRole,
+      allowCrossSiteSettings,
+      allowOtherRoles,
+    });
     if (parsed.kind === 'full') {
-      if (parsed.logs.some((entry) => !entry || typeof entry !== 'object' || Array.isArray(entry)))
-        throw new Error('全量配置日志格式不对');
-      const role = state.character.role?.id || controller.roleId || controller.roleHint || parsed.meta.roleId || 0;
+      const role = actualTargetRole;
       const local = controller.storageSnapshot();
-      const merge = TLPolicy.transferMerge(local, parsed, role);
+      const crossSite = configImportSite(source) !== account.site;
+      const mergeLocal = crossSite
+        ? { ...local, config: { ...(local.config || {}), roleConfig: 'per-role' } }
+        : local;
+      const merge = TLPolicy.transferMerge(mergeLocal, parsed, role);
       const selectedChoices = choices || (overwriteSettings
         ? { settings: merge.roles.filter(({ after }) => after)
           .map(({ role: roleId }) => roleId) }
@@ -808,7 +877,11 @@ async function runLocked() {
       const selectedSettings = new Set(Array.isArray(selectedChoices?.settings) ? selectedChoices.settings.map(Number) : []);
       const importedRoleIds = merge.roles.filter(({ before, after, role: roleId }) =>
         after && (!before || selectedSettings.has(roleId))).map(({ role: roleId }) => roleId);
-      const { data } = TLPolicy.transferMergeData(local, parsed, role, selectedChoices);
+      const mergeResult = TLPolicy.transferMergeData(mergeLocal, parsed, role, selectedChoices);
+      const data = crossSite
+        ? Object.fromEntries(Object.entries(mergeResult.data)
+          .filter(([key]) => key === 'config' || key === `config:${role}`))
+        : mergeResult.data;
       const sharedSettingsImported = importedRoleIds.length === 0 && local.config === undefined && data.config !== undefined;
       const importRecords = importedRoleIds.length || sharedSettingsImported
         ? configImportRecords(parsed, sourceFileName, { roleIds: importedRoleIds, all: sharedSettingsImported })
@@ -820,8 +893,15 @@ async function runLocked() {
       await verifyPersistence();
       controller.reloading = true;
       try {
-        await controller.mergeTransferLogs(parsed.logs);
         for (const callback of exitCallbacks) callback();
+        let importedLogs = [];
+        if (controller.prefs.storage.indexedDB && logStore.supported) {
+          await controller.logReady;
+          await controller.flushLogs();
+          await Promise.all(Array.from(controller.logBatches, (batch) => batch.write));
+          importedLogs = TLPolicy.logMissing(parsed.logs, await logStore.read(Infinity));
+        }
+        await controller.mergeTransferLogs(parsed.logs);
         const before = controller.storageSnapshot();
         const affected = Object.keys(data).filter(TLPolicy.transferKey);
       const beforeImportRecords = importRecords.map(({ key }) => [key, storage.getItem(key)]);
@@ -842,20 +922,27 @@ async function runLocked() {
           }
           storage.flush();
         } catch (error) {
+          const rollbackFailures = [];
+          const restore = (key, value) => {
+            try {
+              if (value === null) storage.removeItem(key);
+              else storage.setItem(key, value);
+            } catch (failure) {
+              rollbackFailures.push(failure);
+            }
+          };
           for (const key of affected) {
             const fullKey = `${TLRuntime.PREFIX}:${key}`;
-            if (Object.hasOwn(before, key)) storage.setItem(fullKey, JSON.stringify(before[key]));
-            else storage.removeItem(fullKey);
+            restore(fullKey, Object.hasOwn(before, key) ? JSON.stringify(before[key]) : null);
           }
-          for (const [key, value] of beforeRunning) {
-            if (value === null) storage.removeItem(key);
-            else storage.setItem(key, value);
+          for (const [key, value] of [...beforeRunning, ...beforeImportRecords]) restore(key, value);
+          try { storage.flush(); } catch (failure) { rollbackFailures.push(failure); }
+          if (importedLogs.length) {
+            try { await logStore.remove(importedLogs); }
+            catch (failure) { rollbackFailures.push(failure); }
           }
-          for (const [key, value] of beforeImportRecords) {
-            if (value === null) storage.removeItem(key);
-            else storage.setItem(key, value);
-          }
-          try { storage.flush(); } catch {}
+          if (rollbackFailures.length)
+            throw new Error(`配置保存失败，且回滚失败：${rollbackFailures.map(messageOf).join('；')}`, { cause: error });
           throw error;
         }
         controller.log('已导入全量配置');
@@ -865,7 +952,7 @@ async function runLocked() {
       }
       return { reloading: true };
     }
-    const currentRoleId = state.character.role?.id || controller.roleId || controller.roleHint || parsed.meta.roleId;
+    const currentRoleId = targetGameRoleId() || parsed.meta.roleId;
     const importRecords = configImportRecords(parsed, sourceFileName,
       { roleIds: currentRoleId ? [currentRoleId] : [], all: !currentRoleId });
     const previousConfig = controller.prefs;
@@ -962,7 +1049,9 @@ async function runLocked() {
       case 'ackNotice': return connection.acknowledgeNotice();
       case 'stopBattle': return controller.stopBattle();
       case 'preview': return controller.preview();
-      case 'previewConfigImport': return previewConfigImport(args.file, { targetSite: account.site });
+      case 'previewConfigImport': return previewConfigImport(args.file, {
+        targetSite: account.site, targetRoleId: targetGameRoleId(), local: controller.storageSnapshot(),
+      });
       case 'status': return status();
       case 'statistics': return controller.stats?.summary() ?? null;
       case 'inventory': return inventory();
@@ -980,6 +1069,9 @@ async function runLocked() {
         return controller.exportData(controller.prefs);
       case 'importConfig': return importConfig(args.file, args.choices, {
         overwriteSettings: Boolean(args.overwriteSettings), sourceFileName: args.sourceFileName,
+        allowCrossSiteSettings: Boolean(args.allowCrossSiteSettings),
+        allowOtherRoles: Boolean(args.allowOtherRoles),
+        expectedTargetRoleId: args.expectedTargetRoleId,
       });
       default: throw new Error('未知指令：' + name);
     }
@@ -1048,6 +1140,9 @@ async function runLocked() {
         value = await importConfig(workerData.importOnly.file, workerData.importOnly.choices, {
           overwriteSettings: Boolean(workerData.importOnly.overwriteSettings),
           sourceFileName: workerData.importOnly.sourceFileName,
+          allowCrossSiteSettings: Boolean(workerData.importOnly.allowCrossSiteSettings),
+          allowOtherRoles: Boolean(workerData.importOnly.allowOtherRoles),
+          expectedTargetRoleId: workerData.importOnly.expectedTargetRoleId,
         });
       } catch (error) {
         failure = error;

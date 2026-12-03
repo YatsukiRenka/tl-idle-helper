@@ -221,7 +221,7 @@ export function ShopScreen({ model = {}, columns = 76, rows: terminalRows = 18, 
           return html`<${Selectable} key=${String(row.id)} zone="shop-rows" selected=${index === activeIndex}
             width=${listColumns - 2} hint=${canPurchase(row) ? `购买 ${row.name}` : row.unavailableReason || '下一版本提供'}
             onWheel=${(delta) => moveSelection(delta * 3)} onClick=${() => {
-              if (index === activeIndex) handleBuy();
+              if (index === activeIndex && rowsFocused) handleBuy();
               else setSelectedIndex(index);
             }} onRightClick=${() => {
               setSelectedIndex(index);

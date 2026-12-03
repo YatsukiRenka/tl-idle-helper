@@ -1,6 +1,7 @@
 import { TLPolicy } from '../core/policy.mjs';
 
 const PAGE_SIZE = 50;
+const STORE_PAGE_CACHE_LIMIT = 8;
 
 function matchesLog(entry, level, query) {
   if (level && level !== 'all') {
@@ -81,34 +82,40 @@ export function createAutopilotView(controller, logStore, { getConfigImport = ()
         if (session && session.role === role && session.level === level && session.query === query) {
           if (pageCursor) {
             const offset = Number(pageCursor[2]);
-            const cacheKey = `p:${offset}`;
-            if (session.pages.has(cacheKey)) return session.pages.get(cacheKey);
             const entries = session.entries.slice(offset, offset + PAGE_SIZE);
             const nextOffset = offset + entries.length;
             const nextCursor = nextOffset < session.entries.length
               ? `mix1:${session.id}:p:${nextOffset}`
               : session.storeHasMore ? `mix1:${session.id}:s:${session.storeCursor}` : null;
-            const page = publicLogPage(entries, nextCursor);
-            session.pages.set(cacheKey, page);
-            return page;
+            return publicLogPage(entries, nextCursor);
           }
 
           const position = storeCursor[2];
-          const cacheKey = `s:${position}`;
-          if (session.pages.has(cacheKey)) return session.pages.get(cacheKey);
-          const stored = await logStore.readPage(PAGE_SIZE, role, position, predicate);
+          const cached = session.pages.get(position);
+          if (cached) return cached;
+          const stored = await logStore.readPage(PAGE_SIZE, role, position, predicate, session.storeThrough);
+          // Remember only pages that consumed a duplicate from the initial memory buffer.
+          const advancing = session.nextStorePosition === position;
+          const counts = advancing ? session.suppressCounts : new Map(session.suppressedByPage.get(position));
+          const suppressed = new Map();
           const entries = [];
           for (const entry of stored.entries) {
-            const key = logIdentity(entry), count = session.suppressCounts.get(key) || 0;
+            const key = logIdentity(entry), count = counts.get(key) || 0;
             if (count > 0) {
-              if (count === 1) session.suppressCounts.delete(key);
-              else session.suppressCounts.set(key, count - 1);
+              if (count === 1) counts.delete(key);
+              else counts.set(key, count - 1);
+              if (advancing) suppressed.set(key, (suppressed.get(key) || 0) + 1);
             } else entries.push(entry);
           }
-          const nextPosition = stored.position ?? stored.cursor;
-          const nextCursor = stored.cursor && nextPosition ? `mix1:${session.id}:s:${nextPosition}` : null;
+          const nextPosition = stored.cursor ? stored.position ?? stored.cursor : null;
+          if (advancing) {
+            if (suppressed.size) session.suppressedByPage.set(position, suppressed);
+            session.nextStorePosition = nextPosition;
+          }
+          const nextCursor = nextPosition ? `mix1:${session.id}:s:${nextPosition}` : null;
           const page = publicLogPage(entries, nextCursor);
-          session.pages.set(cacheKey, page);
+          session.pages.set(position, page);
+          if (session.pages.size > STORE_PAGE_CACHE_LIMIT) session.pages.delete(session.pages.keys().next().value);
           return page;
         }
       }
@@ -136,7 +143,10 @@ export function createAutopilotView(controller, logStore, { getConfigImport = ()
         id: ++nextLogSession, role, level, query, entries,
         storeHasMore: Boolean(stored.cursor),
         storeCursor: stored.position ?? stored.cursor,
+        storeThrough: stored.through,
+        nextStorePosition: stored.cursor ? stored.position ?? stored.cursor : null,
         suppressCounts: countLogs(missing),
+        suppressedByPage: new Map(),
         pages: new Map(),
       };
       logSessions.set(session.id, session);
@@ -149,7 +159,6 @@ export function createAutopilotView(controller, logStore, { getConfigImport = ()
       cachedFirstPage = publicLogPage(firstEntries, nextCursor);
       cachedFirstKey = cacheKey;
       cachedFirstLogs = sourceLogs;
-      session.pages.set('p:0', cachedFirstPage);
       return cachedFirstPage;
     } catch {
       return pageLogs(current, params);

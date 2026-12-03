@@ -145,7 +145,7 @@ export function qinhuangEligibility(state, connection, action, mapId, partyId = 
   if (!QINHUANG_MAPS.has(Number(map?.id))) return '请选择秦皇地宫地图';
   const mapError = mapEntryError(state, map);
   if (mapError) return mapError;
-  if (state.qinhuang?.myParty) return '你已经在队伍中';
+  if (!create && state.qinhuang?.myParty) return '你已经在队伍中';
   if (!create) {
     const party = state.qinhuang?.parties?.find((entry) => String(entry.id) === String(partyId));
     if (!party) return '队伍不存在，请刷新队伍列表';
@@ -187,7 +187,7 @@ function actionPlan(name, args, state, connection, now, storage) {
       if (offline) return { error: offline };
       const skill = frame(state)?.player?.skills?.find((entry) => Number(entry.id) === Number(args.skillId));
       if (!skill) return { error: '技能不存在' };
-      if (skill.stanceBlocked) return { error: '姿态不足，无法施展该技能' };
+      if (skill.stanceBlocked) return { error: '当前姿态不可用' };
       const serverOffset = Number(state.serverTimeOffset ?? now - Number(frame(state)?.serverTime || now));
       if (Number(skill.nextAvailableAt || 0) + serverOffset > now) return { error: '技能冷却中' };
       if (Number(frame(state)?.player?.currentMp || 0) < Number(skill.mpCost || 0)) return { error: '内力不足' };
@@ -334,14 +334,16 @@ function actionPlan(name, args, state, connection, now, storage) {
       const retainsRequestId = [98001, 98002].includes(itemTemplateId(item)) && currentRole;
       if (retainsRequestId) payload.requestId = retainedUseRequestId(currentRole.id, item.id, storage);
       else if (hasHatch) payload.requestId = randomUUID();
+      const clearRequestIdOnSuccess = retainsRequestId ? (packet) => {
+        if (packet.success === true) clearRetainedUseRequestId(currentRole.id, item.id, storage);
+      } : null;
       return { type: 'USE_ITEM', payload, responseType: 'USE_ITEM_RESPONSE', success: '道具使用成功',
         failure: '使用失败', data: { bagItemId: item.id }, potionKinds: [...potionKinds],
+        retainLateResponse: Boolean(retainsRequestId),
         onSent: () => {
           for (const kind of potionKinds) state.pendingPotionUses[kind] = now + POTION_PENDING_MS;
         },
-        ...(retainsRequestId && { onResponse: (packet) => {
-          if (packet.success === true) clearRetainedUseRequestId(currentRole.id, item.id, storage);
-        } }) };
+        ...(retainsRequestId && { onResponse: clearRequestIdOnSuccess, onLateResponse: clearRequestIdOnSuccess }) };
     }
     case 'sellItem': {
       const gear = args.kind === 'gear';
@@ -633,6 +635,11 @@ export class ResponseRegistry {
 
   conflicts(responseType, requestId, source) {
     return [...this.entries].some((entry) => {
+      if (entry.genericOnly) return false;
+      if (entry.lateUntil) {
+        return entry.responseType === responseType &&
+          (requestId == null || entry.requestId == null || String(entry.requestId) === String(requestId));
+      }
       // Manual responses can arrive as generic ERROR packets without a response type.
       // Keep them exclusive with other owners; autopilot reads still parallelize when keyed.
       if (entry.source !== source || source === 'manual' || entry.source === 'manual') return true;
@@ -641,7 +648,8 @@ export class ResponseRegistry {
     });
   }
 
-  async acquire(responseType, requestId = null, source = 'manual', cancelled = () => false, waitTimeout = 0) {
+  async acquire(responseType, requestId = null, source = 'manual', cancelled = () => false, waitTimeout = 0,
+    { commandType = null, genericError = true } = {}) {
     const deadline = waitTimeout > 0 ? Date.now() + waitTimeout : Infinity;
     while (this.conflicts(responseType, requestId, source)) {
       if (cancelled()) throw new Error('手动操作已关闭');
@@ -663,7 +671,8 @@ export class ResponseRegistry {
       if (!woke) throw new Error('托管正在执行操作，请稍候');
     }
     if (cancelled()) throw new Error('手动操作已关闭');
-    const entry = { responseType, requestId: requestId == null ? null : String(requestId), source, waiter: null };
+    const entry = { responseType, requestId: requestId == null ? null : String(requestId), source, waiter: null,
+      commandType, genericError };
     this.entries.add(entry);
     let released = false;
     return {
@@ -675,6 +684,35 @@ export class ResponseRegistry {
         this.wake();
       },
     };
+  }
+
+  trackGenericCommand(commandType, timeout = DEFAULT_TIMEOUT) {
+    const entry = { responseType: null, requestId: null, source: 'command', commandType,
+      genericError: true, genericOnly: true, waiter: null };
+    const release = () => {
+      clearTimeout(timer);
+      if (!this.entries.delete(entry)) return false;
+      this.wake();
+      return true;
+    };
+    entry.release = release;
+    this.entries.add(entry);
+    const timer = setTimeout(release, Math.max(1, Number(timeout) || DEFAULT_TIMEOUT));
+    timer.unref?.();
+    return release;
+  }
+
+  shouldSuppressBridgeError(packet) {
+    const decision = this.genericErrorDecision;
+    this.genericErrorDecision = '';
+    return packet?.type === 'ERROR' && requestIdOf(packet) == null &&
+      ['manual', 'ambiguous'].includes(decision);
+  }
+
+  clearGenericCommands(commandType = null) {
+    for (const entry of [...this.entries]) {
+      if (entry.genericOnly && (commandType == null || entry.commandType === commandType)) entry.release();
+    }
   }
 
   soleOwner(responseType, entry) {
@@ -690,7 +728,7 @@ export class ResponseRegistry {
 }
 
 function hasAutopilotRequest(bridge, responseRegistry) {
-  if ([...(responseRegistry?.entries ?? [])].some((entry) => entry.source === 'autopilot')) return true;
+  if ([...(responseRegistry?.entries ?? [])].some((entry) => entry.source === 'autopilot' && !entry.lateUntil)) return true;
   if (!bridge) return false;
   if (typeof bridge.pendingWaiters === 'function' && bridge.pendingWaiters().length) return true;
   return Boolean(bridge.waiter || bridge.queryWaiters?.size || bridge.manualResponse);
@@ -885,6 +923,7 @@ export class ManualActions {
       ? null : candidate.requestId ?? candidate.payload?.requestId ?? null;
     const reservation = await this.responseRegistry.acquire(
       plan.responseType, registryRequestId(plan), 'manual', () => this.closed, this.handoffTimeout,
+      { commandType: plan.type },
     );
     try {
       if (this.closed) throw new Error('手动操作已关闭');
@@ -898,6 +937,7 @@ export class ManualActions {
       }
       reservation.entry.requestId = registryRequestId(plan) == null
         ? null : String(registryRequestId(plan));
+      reservation.entry.retainLate = Boolean(plan.retainLateResponse);
 
       let packet;
       try {
@@ -932,6 +972,7 @@ export class ManualActions {
         requestId: plan.requestId ?? plan.payload?.requestId ?? null,
         reservation: reservation.entry,
         action: plan.payload?.action ?? null,
+        onLateResponse: plan.onLateResponse ?? null,
         resolve,
         reject,
         timer: null,
@@ -959,14 +1000,16 @@ export class ManualActions {
   }
 
   retainLateReservation(waiter, reservation) {
-    if (waiter.requestId != null || this.closed) return false;
+    if ((reservation.entry.requestId != null && !reservation.entry.retainLate) || this.closed) return false;
     const entry = reservation.entry;
-    const lateUntil = Date.now() + 120_000;
+    const sale = waiter.responseType === 'SHOP_SELL_RESPONSE';
+    const retainedRequest = reservation.entry.retainLate === true;
+    const lateUntil = sale || retainedRequest ? Infinity : Date.now() + 120_000;
     waiter.lateUntil = lateUntil;
     entry.waiter = waiter;
     entry.lateUntil = lateUntil;
-    const timer = setTimeout(() => this.releaseLateReservation(entry), lateUntil - Date.now());
-    timer.unref?.();
+    const timer = sale || retainedRequest ? null : setTimeout(() => this.releaseLateReservation(entry), lateUntil - Date.now());
+    timer?.unref?.();
     this.lateReservations.set(entry, { reservation, timer });
     return true;
   }
@@ -989,14 +1032,33 @@ export class ManualActions {
   receive(packet) {
     if (packet?.type === 'ERROR') {
       this.clearPotionUses(['hp', 'mp']);
+      this.responseRegistry.genericErrorDecision = '';
       const requestId = requestIdOf(packet);
       const entries = [...this.responseRegistry.entries]
-        .filter((entry) => entry.source === 'manual' && entry.waiter);
-      const matches = requestId == null ? entries : entries.filter((entry) =>
-        entry.waiter.requestId != null && String(entry.waiter.requestId) === requestId);
+        .filter((entry) => entry.genericError !== false &&
+          (entry.source === 'manual' ? Boolean(entry.waiter) :
+            entry.source === 'autopilot' || entry.genericOnly));
+      const matches = requestId == null ? entries : entries.filter((entry) => {
+        const ownerRequestId = entry.requestId ?? entry.waiter?.requestId;
+        return ownerRequestId != null && String(ownerRequestId) === requestId;
+      });
+      if (matches.length > 1) {
+        if (requestId == null) this.responseRegistry.genericErrorDecision = 'ambiguous';
+        return false;
+      }
       if (matches.length === 1) {
         const entry = matches[0];
-        const waiter = matches[0].waiter;
+        if (entry.genericOnly) {
+          if (requestId == null) this.responseRegistry.genericErrorDecision = 'manual';
+          entry.release();
+          return true;
+        }
+        if (entry.source !== 'manual') {
+          this.responseRegistry.genericErrorDecision = 'autopilot';
+          return false;
+        }
+        if (requestId == null) this.responseRegistry.genericErrorDecision = 'manual';
+        const waiter = entry.waiter;
         this.removeWaiter(waiter);
         if (this.lateReservations.has(entry)) {
           this.releaseLateReservation(entry);
@@ -1027,6 +1089,7 @@ export class ManualActions {
     if (!waiter) return false;
     this.removeWaiter(waiter);
     if (this.lateReservations.has(entry)) {
+      try { waiter.onLateResponse?.(packet); } catch {}
       this.releaseLateReservation(entry);
       return true;
     }

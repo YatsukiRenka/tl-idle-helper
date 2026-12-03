@@ -8,7 +8,7 @@ import { BagScreen } from './bag-screen.mjs';
 import { SkillsScreen } from './skills-screen.mjs';
 import { ShopScreen } from './shop-screen.mjs';
 import { AutopilotScreen } from './screens/autopilot.mjs';
-import { UiOverlay, helpPageSize, helpRows } from './ui-overlays.mjs';
+import { UiOverlay, configImportDisclosure, helpPageSize, helpRows } from './ui-overlays.mjs';
 import { displayWidth, formatLargeNumber, formatMoney, truncateDisplay } from './ui-format.mjs';
 import { ActionBarDividersContext, findMouseTarget, FocusContext, HoverContext, MouseContext, MouseLayer, MouseTarget, Panel,
   ScreenActionsContext, Selectable, SubTabs, listMove, useFocusZone, useListWindow, useRequestFocus } from './ui-layout.mjs';
@@ -493,6 +493,7 @@ export function ClientApp({
         : await onAction(targetRoleId, { name: action.name, args });
       const message = result?.message || (result?.ok === false ? '操作失败' : '操作已发送');
       if (!action.silent) toast(message, result?.ok === false ? 'warning' : 'success');
+      if (result?.ok === true) action.onSuccess?.();
       return result;
     } catch (error) {
       if (!action.silent) toast(sanitizeError(error), 'warning');
@@ -816,6 +817,12 @@ export function ClientApp({
     if (active.type === 'palette') return handlePaletteKey(input, key);
     if (active.type === 'addAccount') return handleAccountKey(input, key);
     if (active.type === 'confirm') {
+      if (active.scrollable && (key.upArrow || key.downArrow || key.pageUp || key.pageDown)) {
+        const step = key.pageUp || key.pageDown ? 8 : 1;
+        const direction = key.upArrow || key.pageUp ? -1 : 1;
+        setOverlay({ ...active, offset: Math.max(0, (active.offset || 0) + direction * step) });
+        return true;
+      }
       if (key.tab || key.leftArrow || key.rightArrow) {
         setOverlay({ ...active, selected: active.selected === 1 ? 0 : 1 });
         return true;
@@ -832,15 +839,22 @@ export function ClientApp({
     if (active.type === 'configPreview') {
       if (key.escape) {
         closeOverlay();
+      } else if (key.upArrow || key.downArrow || key.pageUp || key.pageDown) {
+        const step = key.pageUp || key.pageDown ? 8 : 1;
+        const direction = key.upArrow || key.pageUp ? -1 : 1;
+        setOverlay({ ...active, offset: Math.max(0, (active.offset || 0) + direction * step) });
       } else if (key.return) {
+        if (active.preview.scopeMatches === false) return true;
         const role = roles.find((entry) => String(entry.account?.id) === String(active.action.roleId));
         const roleName = role ? roleLabel(role) : active.roleName;
-        const { format, fileName, roles: importedRoles } = active.preview;
-        const roleSummary = importedRoles?.length ? `角色 ${importedRoles.join('、')}` : '文件未记录角色';
+        const disclosure = configImportDisclosure(active.preview, active.preview.fileName, roleName);
         setOverlay({
-          type: 'confirm', title: '确认导入配置',
-          text: `将 ${format}「${fileName}」导入 ${roleName}？\n${roleSummary}。文件中的设置会覆盖对应的现有设置。`,
-          action: active.action,
+          type: 'confirm', title: '确认导入配置', scrollable: true,
+          text: disclosure.confirmation,
+          action: { ...active.action, args: { ...active.action.args,
+            allowCrossSiteSettings: Boolean(active.preview.crossSite),
+            allowOtherRoles: !active.preview.crossSite,
+            expectedTargetRoleId: active.preview.targetRoleId } },
         });
       }
       return true;

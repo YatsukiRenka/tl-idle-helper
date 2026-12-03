@@ -351,6 +351,21 @@ function unitIsDead(unit) {
   return Boolean(unit?.isDead || Number.isFinite(unit?.currentHp) && unit.currentHp <= 0);
 }
 
+function battleDeadlineFields(unit, serverOffset, now) {
+  const stunUntil = convertDeadline(unit.stunUntil, serverOffset);
+  const petPotionReadyAt = convertDeadline(unit.petPotionReadyAt, serverOffset);
+  const qinhuangDanceEndsAt = convertDeadline(unit.qinhuangDanceEndsAt, serverOffset);
+  return {
+    stunUntil: stunUntil || null,
+    stunSeconds: stunUntil ? Math.max(0, Math.ceil((stunUntil - now) / 1000)) : null,
+    petPotionReadyAt: petPotionReadyAt || null,
+    petPotionSeconds: petPotionReadyAt ? Math.max(0, Math.ceil((petPotionReadyAt - now) / 1000)) : null,
+    qinhuangDanceEndsAt: qinhuangDanceEndsAt || null,
+    qinhuangDanceSeconds: qinhuangDanceEndsAt
+      ? Math.max(0, Math.ceil((qinhuangDanceEndsAt - now) / 1000)) : null,
+  };
+}
+
 function unitModel(unit, { ownId, serverOffset = 0, now = Date.now() } = {}) {
   if (!unit) return null;
   const hp = resource(number(unit.currentHp, NaN), number(unit.base?.hp, NaN));
@@ -370,6 +385,7 @@ function unitModel(unit, { ownId, serverOffset = 0, now = Date.now() } = {}) {
     dead: unitIsDead(unit),
     reviveAt: reviveDeadline || null,
     reviveSeconds: reviveDeadline ? Math.max(0, Math.ceil((reviveDeadline - now) / 1000)) : null,
+    ...battleDeadlineFields(unit, serverOffset, now),
     own: ownId != null && (String(ownId) === memberId || playerId === `role-${ownId}`),
   };
 }
@@ -515,6 +531,7 @@ function modelBattle(context) {
       dead,
       reviveAt: reviveAt || null,
       reviveSeconds: reviveAt ? Math.max(0, Math.ceil((reviveAt - now) / 1000)) : null,
+      ...battleDeadlineFields(player || {}, serverOffset, now),
     },
     party,
     monsters,
@@ -716,11 +733,13 @@ function modelRole(context) {
   let scoreState = context.scoring?.state;
   let scorePrefs = context.scoring?.prefs;
   const wornProfile = context.controller?.gearProfile?.worn;
-  if (scoreState && scorePrefs && TLPolicy.ASSAULT_IDS.includes(wornProfile) &&
-      TLPolicy.assaultAvailable(scoreState, scorePrefs, wornProfile)) {
-    const worn = TLPolicy.profileView(scoreState, scorePrefs, wornProfile);
-    scoreState = worn.state;
-    scorePrefs = worn.prefs;
+  if (scoreState && scorePrefs && TLPolicy.ASSAULT_IDS.includes(wornProfile)) {
+    const fullState = context.controller?.bridge?.state?.() || scoreState;
+    if (TLPolicy.assaultAvailable(fullState, scorePrefs, wornProfile)) {
+      const worn = TLPolicy.profileView(fullState, scorePrefs, wornProfile);
+      scoreState = worn.state;
+      scorePrefs = worn.prefs;
+    }
   }
   const combatScore = scoreState && scorePrefs
     ? TLPolicy.profileScoreInfo(character.finalAttributes, scoreState, scorePrefs) : null;
@@ -762,7 +781,7 @@ function modelBag(context) {
   const { state } = context;
   const character = state.character;
   const bagItems = array(character.bagItems);
-  const equipment = array(character.equipments);
+  const equipment = array(character.equipments).filter((item) => !item.isEquipped);
   const items = bagItems.filter((item) => Number(item.itemTmpl?.type) === 2);
   const materials = bagItems.filter((item) => [3, 4].includes(Number(item.itemTmpl?.type)));
   const warehouseEquipment = array(character.warehouseEquips);
@@ -884,7 +903,7 @@ function modelShop(context) {
       id: item.id,
       itemId: item.itemId ?? null,
       name: item.name || detail.name,
-      ...itemQuality(item, itemTemplate),
+      ...itemQuality(item, itemTemplate, item.equipTmpl || {}),
       type: item.type ?? null,
       typeName: ITEM_TYPE_NAMES[item.type ?? itemTemplate.type] || detail.typeName,
       category1: category,

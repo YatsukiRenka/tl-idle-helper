@@ -51,7 +51,7 @@ function skillState(skill) {
 
 function skillReason(skill, active) {
   if (!active) return '战斗中才能施展技能';
-  if (skill.stanceBlocked || skill.state === 'stance') return '姿态不足，无法施展该技能';
+  if (skill.stanceBlocked || skill.state === 'stance') return '当前姿态不可用';
   if (['cooldown', '冷却'].includes(skill.state) || Number(skill.cooldownSeconds) > 0) return '技能冷却中';
   if (['missingMp', 'no-mp', '缺蓝'].includes(skill.state)) return '内力不足';
   if (['missingRage', 'no-rage', '怒气不足'].includes(skill.state)) return '怒气不足';
@@ -260,10 +260,19 @@ export function BattleScreen({ model = {}, status = {}, onAction = () => {}, onN
   const partyScroll = useStaticPanelScroll('battle-party', party.length, partyCapacity);
   const monsterScroll = useStaticPanelScroll('battle-monsters', monsters.length, monsterCapacity);
   const statusCapacity = Math.max(1, (compact ? rowHeights[1] : rowHeights[2]) - 1);
+  const timedCues = [player, ...party, ...monsters].flatMap((unit) => {
+    const name = unit.name || '角色';
+    return [
+      unit.stunSeconds > 0 ? { text: `${name} 眩晕 · ${Math.ceil(unit.stunSeconds)}s`, color: 'yellow' } : null,
+      unit.petPotionSeconds > 0 ? { text: `${name} 宠物药水冷却 · ${Math.ceil(unit.petPotionSeconds)}s` } : null,
+      unit.qinhuangDanceSeconds > 0 ? { text: `${name} 即将施展舞蹈 · ${Math.ceil(unit.qinhuangDanceSeconds)}s`, color: 'yellow' } : null,
+    ].filter(Boolean);
+  });
   const statusLines = [
     ...(buffs.length ? buffs.map((buff) => ({
       text: `${buff.name || '未知状态'} ${Math.ceil(buff.remainingSeconds || 0)}s`,
     })) : [{ text: '状态 无' }]),
+    ...timedCues,
     ...(model.death?.isDead ? [{
       text: `阵亡 · ${Math.ceil(model.death.reviveSeconds || 0)} 秒后复活`, color: 'yellow',
     }] : []),
@@ -442,6 +451,7 @@ export function MapScreen({ model = {}, status = {}, onAction = () => {}, onPrev
   const inFlightDetails = useRef(new Set());
   const requestedDetails = useRef(new Set());
   const attemptedDetails = useRef(new Set());
+  const retryFailedDetails = useRef(false);
   const previewRef = useRef(onPreview);
   previewRef.current = onPreview;
   const requestFocus = useRequestFocus();
@@ -475,8 +485,14 @@ export function MapScreen({ model = {}, status = {}, onAction = () => {}, onPrev
   useEffect(() => {
     const reconnected = online && !previousOnline.current;
     previousOnline.current = online;
-    if (map && previewRef.current) requestMapDetails(map, previewRef.current,
-      inFlightDetails.current, requestedDetails.current, attemptedDetails.current, reconnected);
+    if (reconnected) retryFailedDetails.current = true;
+    if (!map || !previewRef.current) return undefined;
+    const timer = setTimeout(() => {
+      requestMapDetails(map, previewRef.current,
+        inFlightDetails.current, requestedDetails.current, attemptedDetails.current, retryFailedDetails.current);
+      retryFailedDetails.current = false;
+    }, 150);
+    return () => clearTimeout(timer);
   }, [map?.id, detailsSignature, online, Boolean(onPreview)]);
 
   const visitParty = (mapId = map?.id) => onNavigate('party', { parent: 'maps', mapId: qinhuangMapId(mapId) });
@@ -629,7 +645,7 @@ export function PartyScreen({ model = {}, status = {}, params = {}, onAction = (
   const filteredParties = parties.filter((party) => `${party.leaderName || ''} ${party.mapName || ''}`.toLocaleLowerCase().includes(filter.toLocaleLowerCase()));
   const index = filteredParties.length ? Math.min(selected, filteredParties.length - 1) : 0;
   const selectedParty = filteredParties[index];
-  const currentBattleTab = params.parent === 'maps' ? 1 : 2;
+  const currentBattleTab = 2;
   const battleStage = status.battle?.stage || model.battleStage || 'idle';
   const busyReason = connectedReason(status);
   const panelAreaRows = Math.max(2, rows - 4);

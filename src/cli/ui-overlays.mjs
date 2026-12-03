@@ -2,7 +2,7 @@ import React from 'react';
 import { Box, Text } from 'ink';
 import htm from 'htm';
 import { MouseTarget, Panel, Selectable } from './ui-layout.mjs';
-import { truncateDisplay, wrapDisplay } from './ui-format.mjs';
+import { wrapDisplay } from './ui-format.mjs';
 import { linuxDoCodeAddress } from './linuxdo.mjs';
 
 const html = htm.bind(React.createElement);
@@ -26,6 +26,58 @@ export function helpRows(overlay) {
 
 export function helpPageSize(rows, joinBottom) {
   return Math.max(1, rows - (joinBottom ? 2 : 3));
+}
+
+export function configImportDisclosure(preview, fileName, targetName) {
+  const list = (values, format) => values.map(format).join('、') || '无';
+  const roles = preview.roles?.length ? preview.roles.join('、') : '未记录';
+  const sourceSite = `来源 ${preview.sourceSite || '无法识别'}（${preview.site || '未记录'}）`;
+  const targetSite = `目标 ${preview.targetSite || '未记录'}`;
+  const roleMapping = preview.crossSite && preview.sourceRoleId && preview.targetRoleId
+    ? `来源角色 ${preview.sourceRoleId} → 目标角色 ${preview.targetRoleId}` : '';
+  const roleSettings = (preview.importedSettings || []).map(({ role, status, fields }) =>
+    status === 'new' ? `新增角色 ${role} 设置` : `覆盖角色 ${role} 设置：${fields.join('、') || '已确认设置'}`);
+  const sharedFields = [...new Set((preview.importedSettings || []).flatMap(({ fields }) => fields || []))];
+  const importedSettings = preview.settingsScope?.after === 'shared' && roleSettings.length
+    ? [`导入共享策略（所有角色）${sharedFields.length ? `：${sharedFields.join('、')}` : ''}`]
+    : roleSettings;
+  const scopeLabels = { shared: '所有角色共用一份', 'per-role': '每个角色各存一份' };
+  const scopeChange = preview.settingsScope && preview.settingsScope.before !== preview.settingsScope.after
+    ? `策略范围：${scopeLabels[preview.settingsScope.before] || preview.settingsScope.before} → ${scopeLabels[preview.settingsScope.after] || preview.settingsScope.after}`
+    : '';
+  const compactSettings = preview.compactSettings?.length
+    ? [preview.compactScope === 'role' && preview.targetRoleId
+      ? `覆盖角色 ${preview.targetRoleId} 设置：${preview.compactSettings.join('、')}`
+      : `覆盖共享策略（当前账号所有角色）：${preview.compactSettings.join('、')}`] : [];
+  const records = (preview.importedRecords || []).map((key) => `导入记录 ${key}`);
+  const globalRecords = (preview.importedGlobalRecords || []).map((key) => `导入共享记录 ${key}`);
+  const conflicts = (preview.preservedConflicts || []).map(({ role, key }) => `保留冲突记录 角色 ${role} ${key}`);
+  const globalConflicts = (preview.preservedGlobalRecords || []).map((key) => `保留共享记录冲突 ${key}`);
+  const logRoles = preview.importedLogRoles?.length ? `（角色 ${preview.importedLogRoles.join('、')}）` : '';
+  const exportedAt = Number.isFinite(preview.exportedAt)
+    ? new Date(preview.exportedAt).toLocaleString('zh-CN', { hour12: false }) : '未记录';
+  const crossSite = preview.crossSite
+    ? preview.scopeMatches
+      ? `跨站或来源未识别，只导入角色 ${preview.targetRoleId} 设置，不导入角色记录和日志；其他角色策略保留。`
+      : `跨站导入不可用：${preview.scopeError || '无法确认目标角色'}。`
+    : '';
+  const lines = [
+    `文件：${fileName || '未知文件'} (${preview.format || '未知格式'})`,
+    `导出时间：${exportedAt}`,
+    `站点：${sourceSite} → ${targetSite}`,
+    `文件角色：${roles}`,
+    `目标角色：${preview.targetRoleId || '未记录'}${roleMapping ? `；${roleMapping}` : ''}`,
+    `策略变更：${list([...importedSettings, ...compactSettings], (entry) => entry)}`,
+    ...(scopeChange ? [scopeChange] : []),
+    ...records,
+    ...globalRecords,
+    ...conflicts,
+    ...globalConflicts,
+    `文件日志：${preview.fileLogCount || 0} 条，导入时与本地去重${logRoles}`,
+    ...(crossSite ? [`范围：${crossSite}`] : []),
+  ];
+  const confirmation = [`确认导入「${fileName || '未知文件'}」到 ${targetName || '当前账号'}。`, ...lines].join('\n');
+  return { lines, confirmation };
 }
 
 export function UiOverlay({ overlay, columns, rows, joinBottom, wide, onRow, onWheel, onKey }) {
@@ -78,39 +130,38 @@ export function UiOverlay({ overlay, columns, rows, joinBottom, wide, onRow, onW
   if (overlay.type === 'confirm') {
     const cancel = overlay.selected === 1;
     const maxLines = Math.max(1, rows - (joinBottom ? 2 : 3));
-    const lines = wrapDisplay(overlay.text, width);
-    if (lines.length > maxLines) {
-      lines.length = maxLines;
-      lines[maxLines - 1] = truncateDisplay(`${lines[maxLines - 1]}…`, width);
-    }
+    const allLines = wrapDisplay(overlay.text, width);
+    const available = Math.max(1, maxLines - (overlay.scrollable ? 1 : 0));
+    const offset = overlay.scrollable ? Math.max(0, Math.min(allLines.length - available, overlay.offset || 0)) : 0;
+    const lines = allLines.slice(offset, offset + available);
     return card(overlay.title || '请确认', html`<${React.Fragment}>
       <${Text}>${lines.join('\n')}</${Text}>
       <${Box} gap=${1}>
         <${Selectable} selected=${!cancel} onClick=${() => onRow(0)}>［Enter 确认］</${Selectable}>
         <${Selectable} selected=${cancel} onClick=${() => onKey('', { escape: true })}>［Esc 取消］</${Selectable}>
       </${Box}>
+      ${overlay.scrollable ? hints(`${offset ? '↑' : ''}　${offset + available < allLines.length ? '↓ 滚动详情' : 'End'}`) : null}
     </${React.Fragment}>`);
   }
 
   if (overlay.type === 'configPreview') {
     const preview = overlay.preview || {};
-    const roles = Array.isArray(preview.roles) && preview.roles.length ? preview.roles.join('、') : '未记录';
-    const exportedAt = Number.isFinite(preview.exportedAt)
-      ? new Date(preview.exportedAt).toLocaleString('zh-CN', { hour12: false }) : '未记录';
-    const fields = [
-      ['文件', preview.fileName || '未知文件'],
-      ['格式', preview.format || '未知'],
-      ['角色', roles],
-      ['导出时间', exportedAt],
-      ['导出站点', preview.site || '未记录'],
-      ['目标站点', preview.targetSite || '未记录'],
-    ];
+    const disclosure = configImportDisclosure(preview, preview.fileName, overlay.roleName);
+    const lines = disclosure.lines.flatMap((line) => wrapDisplay(line, width));
+    const available = Math.max(1, rows - (joinBottom ? 5 : 4));
+    const offset = Math.max(0, Math.min(lines.length - available, overlay.offset || 0));
+    const visible = lines.slice(offset, offset + available);
     return card('配置文件内容', html`<${React.Fragment}>
-      ${fields.map(([label, value]) => html`<${Text} key=${label} wrap="truncate-end">${`${label}：${value}`}</${Text}>`)}
+      <${Box} flexDirection="column">
+        ${visible.map((line, index) => html`<${Text} key=${offset + index} wrap="truncate-end">${line}</${Text}>`)}
+      </${Box}>
       <${Box} gap=${1}>
-        <${Selectable} selected onClick=${() => onRow(0)}>［Enter 继续确认］</${Selectable}>
+        ${preview.scopeMatches === false
+          ? html`<${Text} color="yellow">${preview.scopeError || '导入范围无法确认'}</${Text}>`
+          : html`<${Selectable} selected onClick=${() => onRow(0)}>［Enter 继续确认］</${Selectable}>`}
         <${Selectable} onClick=${() => onRow(1)}>［Esc 取消］</${Selectable}>
       </${Box}>
+      ${lines.length > available ? hints(`${offset ? '↑' : ''}　${offset + available < lines.length ? '↓' : 'End'} 滚动详情`) : null}
     </${React.Fragment}>`);
   }
 

@@ -932,7 +932,6 @@ import { TLRuntime } from '../core/runtime.mjs';
               ...(this.controller.bridge.noBatchSell ? { batchSell: false } : {}),
               skills: copy(field('skills')),
               characterSkills: copy(field('characterSkills')),
-              artifactSkills: copy(Array.from(field('artifactSkillConfigs')?.values() || [])),
               maps: field('maps'),
               finalAttributes: copy(field('finalAttributes')),
               pets: this.controller.bridge.petListRequired ? null : this.controller.bridge.cache.pets?.state ?? null,
@@ -1661,6 +1660,11 @@ import { TLRuntime } from '../core/runtime.mjs';
         this.toast(message, 'warning');
         return null;
       }
+      refuseLocked(equip) {
+        if (!equip?.isLocked) return false;
+        this.toast('装备已锁定，请先按住 Shift 左键点击装备解锁', 'warning');
+        return true;
+      }
       bagEquipment() {
         return P.array(this.bridge.character()?.equipments).filter(e => e?.id != null && !e.isEquipped);
       }
@@ -1718,6 +1722,7 @@ import { TLRuntime } from '../core/runtime.mjs';
         const lookup = () => this.bridge.character()?.warehouseEquips?.find(e => e?.id === id);
         const equip = lookup();
         if (!equip?.equipTmpl) return false;
+        if (this.refuseLocked(equip)) return false;
         if (!(equip.equipTmpl.price > 0)) {
           this.toast('该装备无法出售', 'warning');
           return false;
@@ -1725,7 +1730,9 @@ import { TLRuntime } from '../core/runtime.mjs';
         if (!await this.confirmSale(equip)) return this.saleActive() ? false : null;
         if (this.busy(withdraw) && !await this.waitReady(withdraw, timeout)) return null;
         if (!this.saleActive()) return null;
-        if (!lookup()) return false;
+        const current = lookup();
+        if (!current) return false;
+        if (this.refuseLocked(current)) return false;
         const oldIds = new Set(this.bagEquipment().map(e => e.id));
         const packet = await this.send(withdraw, { roleEquipId: id });
         if (!this.saleActive() || packet === false) return null;
@@ -1737,7 +1744,9 @@ import { TLRuntime } from '../core/runtime.mjs';
       async sellFromBag(id, name) {
         if (this.busy('SHOP_SELL') && !await this.waitReady('SHOP_SELL', '仓库操作没有回应，已停止')) return null;
         if (!this.saleActive()) return null;
-        if (!this.bagEquipment().some(e => e.id === id)) return false;
+        const item = this.bagEquipment().find(e => e.id === id);
+        if (!item) return false;
+        if (this.refuseLocked(item)) return false;
         const money = () => P.num(this.bridge.character()?.role?.money), before = money();
         const sale = await this.send('SHOP_SELL', { roleEquipId: id, count: 1 });
         if (!this.open() || sale === false) return null;

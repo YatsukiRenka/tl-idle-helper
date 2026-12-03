@@ -20,12 +20,15 @@ import { TLRuntime } from '../core/runtime.mjs';
       const id = Number((url.match(/^https:\/\/(?:update\.)?greasyfork\.org\/(?:[\w-]+\/)?scripts\/(\d+)/) || [])[1]) || 0;
       return { url, greasyFork: id > 0, greasyForkId: id };
     }
-    const valid = (v) => typeof v === 'string' && /^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(v);
+    const valid = (v) => typeof v === 'string' && /^\d+(?:\.\d+)*$/.test(v);
     function compare(left, right) {
       if (!valid(left) || !valid(right)) throw new Error('版本格式无法识别');
-      const a = left.split('.').map(Number),
-        b = right.split('.').map(Number);
-      for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return Math.sign(a[i] - b[i]);
+      const a = left.split('.').map(BigInt),
+        b = right.split('.').map(BigInt);
+      for (let i = 0; i < Math.max(a.length, b.length); i++) {
+        const lhs = a[i] ?? 0n, rhs = b[i] ?? 0n;
+        if (lhs !== rhs) return lhs > rhs ? 1 : -1;
+      }
       return 0;
     }
     function parseNotes(body) {
@@ -86,7 +89,7 @@ import { TLRuntime } from '../core/runtime.mjs';
           dialog: order >= 0 && important && cache.dialogVersion !== cache.version && cache.dismissedVersion !== cache.version,
           notes: cache.notes || null,
           error: cache.error || this.localError,
-          dismissed: cache.dismissedVersion === cache.version,
+          dismissed: valid(cache.version) && cache.dismissedVersion === cache.version,
           page: PAGE,
           greasyForkPage: greasyForkPage(this.source.greasyForkId || GREASYFORK_ID),
           installUrl: this.source.url || INSTALL,
@@ -172,9 +175,12 @@ import { TLRuntime } from '../core/runtime.mjs';
             let data;
             try { data = await response.json(); }
             catch { throw new Error('GitHub 版本信息格式异常'); }
-            if (!data || typeof data.tag_name !== 'string' ||
-              !/^v\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(data.tag_name) ||
-              data.draft === true || data.prerelease === true ||
+            if (typeof data?.tag_name !== 'string' || !data.tag_name.startsWith('v') || !valid(data.tag_name.slice(1))) {
+              next.version = null;
+              next.notes = null;
+              return;
+            }
+            if (data.draft === true || data.prerelease === true ||
               typeof data.html_url !== 'string' || !data.html_url.startsWith(PAGE + '/'))
               throw new Error('GitHub 版本信息格式异常');
             next.version = data.tag_name.slice(1);

@@ -76,6 +76,35 @@ function mergeLogEntries(account, previous, incoming) {
   return sortRecentLogs(entries);
 }
 
+export function createConfigImportCommand(sendRequest) {
+  return async (roleId, name, args = {}) => {
+    if (!['previewConfigImport', 'importConfig'].includes(name) || typeof args.path !== 'string')
+      return sendRequest(roleId, { type: 'command', name, args });
+    const filePath = normalizeConfigImportPath(args.path);
+    let bytes;
+    try {
+      bytes = readFileSync(filePath);
+    } catch (error) {
+      throw new Error(`读取配置文件失败：${error.message}`, { cause: error });
+    }
+    const hash = createHash('sha256').update(bytes).digest('hex');
+    const file = bytes.toString('utf8');
+    if (name === 'previewConfigImport') {
+      const preview = await sendRequest(roleId, { type: 'command', name, args: { file } });
+      return { ...preview, fileName: path.basename(filePath), previewHash: hash };
+    }
+    if (!args.previewHash || args.previewHash !== hash)
+      throw new Error('配置文件在预览后已变化，请重新预览');
+    const result = await sendRequest(roleId, { type: 'command', name, args: {
+      file, overwriteSettings: true, sourceFileName: args.sourceFileName || path.basename(filePath),
+      allowCrossSiteSettings: Boolean(args.allowCrossSiteSettings),
+      allowOtherRoles: Boolean(args.allowOtherRoles),
+      expectedTargetRoleId: args.expectedTargetRoleId,
+    } });
+    return { ...result, message: result?.reloading ? '已导入全量配置，正在重启工作线程' : '配置已导入' };
+  };
+}
+
 export async function runClient(accounts, home, io, { linuxDoLogin, spawnWorker, renderClient = render } = {}) {
   const preferencesFile = path.join(home, 'cli.json');
   const preferences = readPreferences(preferencesFile);
@@ -158,6 +187,7 @@ export async function runClient(accounts, home, io, { linuxDoLogin, spawnWorker,
       reject(new Error('角色工作线程尚未就绪'));
     });
   }
+  const configImportCommand = createConfigImportCommand(sendRequest);
 
   function subscribeToView() {
     if (selectedRoleId !== null) {
@@ -255,28 +285,7 @@ export async function runClient(accounts, home, io, { linuxDoLogin, spawnWorker,
     mouse: terminal.mouse,
     onPreparing: (id, active) => supervisor.send(id, { type: 'preparing', active }),
     onAction: (id, { name, args }) => sendRequest(id, { type: 'action', name, args }),
-    onCommand: async (id, name, args = {}) => {
-      if (!['previewConfigImport', 'importConfig'].includes(name) || typeof args.path !== 'string')
-        return sendRequest(id, { type: 'command', name, args });
-      const filePath = normalizeConfigImportPath(args.path);
-      let file;
-      try {
-        file = readFileSync(filePath, 'utf8');
-      } catch (error) {
-        throw new Error(`读取配置文件失败：${error.message}`, { cause: error });
-      }
-      const hash = createHash('sha256').update(file).digest('hex');
-      if (name === 'previewConfigImport') {
-        const preview = await sendRequest(id, { type: 'command', name, args: { file } });
-        return { ...preview, fileName: path.basename(filePath), previewHash: hash };
-      }
-      if (args.previewHash && args.previewHash !== hash)
-        throw new Error('配置文件在预览后已变化，请重新预览');
-      const result = await sendRequest(id, { type: 'command', name, args: {
-        file, overwriteSettings: true, sourceFileName: args.sourceFileName || path.basename(filePath),
-      } });
-      return { ...result, message: result?.reloading ? '已导入全量配置，正在重启工作线程' : '配置已导入' };
-    },
+    onCommand: configImportCommand,
     onQuit: () => stop(),
   };
 

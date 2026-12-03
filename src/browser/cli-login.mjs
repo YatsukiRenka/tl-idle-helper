@@ -13,12 +13,12 @@
     return queryValue === null || queryValue === '' ? hashParams.get(name) : queryValue;
   }
 
-  function replaceAddressInSearchAndHash(parameter) {
-    const searchParams = new URLSearchParams(search);
-    searchParams.delete(parameter);
+  function replaceAddressInSearchAndHash(...parameters) {
     const route = hashQuery < 0 ? hash : hash.slice(0, hashQuery);
-    const hashParams = new URLSearchParams(hashQuery < 0 ? '' : hash.slice(hashQuery + 1));
-    hashParams.delete(parameter);
+    for (const parameter of parameters) {
+      searchParams.delete(parameter);
+      hashParams.delete(parameter);
+    }
     const query = searchParams.toString();
     const hashParamsText = hashParams.toString();
     history.replaceState({}, document.title,
@@ -119,6 +119,31 @@
     }
   }
 
+  function finishPendingLogin(ticket) {
+    if (!ticket) return false;
+    let pending;
+    try {
+      pending = JSON.parse(sessionStorage.getItem(storageKey));
+    } catch {
+      return false;
+    }
+    const age = typeof pending?.at === 'number' ? Date.now() - pending.at : NaN;
+    const fresh = Number.isFinite(age) && age >= 0 && age < maxAge;
+    if (pending?.mode === 'code') {
+      replaceAddressInSearchAndHash('ticket', 'tl-cli');
+      sessionStorage.removeItem(storageKey);
+      if (fresh) showLoginCode(location.host + ':' + ticket);
+      return true;
+    }
+    if (!fresh || !Number.isInteger(pending?.port) || pending.port < 1024 || pending.port > 65535) return false;
+    history.replaceState({}, document.title, location.pathname + '#/login');
+    sessionStorage.removeItem(storageKey);
+    location.replace(`http://127.0.0.1:${pending.port}/linuxdo?ticket=${encodeURIComponent(ticket)}`);
+    return true;
+  }
+
+  if (finishPendingLogin(handoffParam('ticket'))) return;
+
   const rawCli = handoffParam('tl-cli');
   if (rawCli === 'code') {
     if (confirm('命令行版 TL挂机助手 请求用 linux.do 登录，并在本页显示登录码。继续吗？')) {
@@ -138,34 +163,5 @@
     } else {
       replaceAddressInSearchAndHash('tl-cli');
     }
-    return;
   }
-
-  const ticket = handoffParam('ticket');
-  if (!ticket) return;
-
-  let pending;
-  try {
-    pending = JSON.parse(sessionStorage.getItem(storageKey));
-  } catch {
-    return;
-  }
-  if (pending?.mode === 'code') {
-    sessionStorage.removeItem(storageKey);
-    replaceAddressInSearchAndHash('ticket');
-    const age = typeof pending.at === 'number' ? Date.now() - pending.at : NaN;
-    if (Number.isFinite(age) && age >= 0 && age < maxAge) {
-      showLoginCode(location.host + ':' + ticket);
-    }
-    return;
-  }
-
-  const age = typeof pending?.at === 'number' ? Date.now() - pending.at : NaN;
-  if (!Number.isFinite(age) || age < 0 || age >= maxAge) return;
-
-  if (!Number.isInteger(pending?.port) || pending.port < 1024 || pending.port > 65535) return;
-
-  sessionStorage.removeItem(storageKey);
-  history.replaceState({}, document.title, location.pathname + '#/login');
-  location.replace(`http://127.0.0.1:${pending.port}/linuxdo?ticket=${encodeURIComponent(ticket)}`);
 })();

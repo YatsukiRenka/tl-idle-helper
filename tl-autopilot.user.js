@@ -70,6 +70,10 @@
       16: 'fireDef',
       17: 'poisonDef',
       18: 'holyDef',
+      19: 'iceIgnoreDef',
+      20: 'fireIgnoreDef',
+      21: 'poisonIgnoreDef',
+      22: 'holyIgnoreDef',
     };
     const STAT_KEYS = Object.keys(WEIGHTS);
     const ENHANCE = [0, 10, 20, 30, 45, 65, 90, 120, 155, 195],
@@ -661,16 +665,16 @@
       if (e?.crafterName || num(e?.creatorId) > 0 || array(ledger?.keptEquipIds).includes(num(e?.id))) return '打造武器';
       return '';
     }
-    function warehouseEligible(e, p, setIds) {
+    function warehouseEligible(e, p, setIds, allowLocked = false) {
       return (
-        !e.isEquipped && !e.hiddenWeapon && num(e.equipTmpl?.slotType) !== 12 && e.equipTmpl &&
+        (allowLocked || !e.isLocked) && !e.isEquipped && !e.hiddenWeapon && num(e.equipTmpl?.slotType) !== 12 && e.equipTmpl &&
         ((p.warehouse.sets && setIds.has(num(e.tmplId || e.equipTmpl.id))) ||
           equipQuality(e) >= p.warehouse.minQuality ||
           (p.warehouse.perfect && e.isAppraisal && doublePerfect(e)))
       );
     }
-    function sellPlan(s, prefs, ledger, now = Date.now()) {
-      return withScoringPass(s, () => sellPlanFrom(s, prefs, ledger, now));
+    function sellPlan(s, prefs, ledger, now = Date.now(), onLocked) {
+      return withScoringPass(s, () => sellPlanFrom(s, prefs, ledger, now, onLocked));
     }
     function loadoutProtection(s) {
       const reasons = new Map(), profile = s.gearProfile;
@@ -679,7 +683,7 @@
       for (const id of array(profile?.pending)) reasons.set(num(id), longLabel(profile.worn) + '的装备');
       return reasons;
     }
-    function sellPlanFrom(s, prefs, ledger, now) {
+    function sellPlanFrom(s, prefs, ledger, now, onLocked) {
       const p = config(prefs), sell = [], keep = [],
         scores = new Map(),
         provisional = p.gear.scoring === 'combat' && combatWeights(s, p) === null,
@@ -727,10 +731,10 @@
         if (eq.isEquipped) continue;
         const t = eq.equipTmpl, id = num(eq.id), tid = num(eq.tmplId || t?.id);
         // The first matching protection explains why this bag item cannot be sold.
-        const reason = protection.get(id) || reserve.get(id) || (provisional ? '实战评分还没有数据，暂不出售'
+        const reasonWithoutLock = protection.get(id) || reserve.get(id) || (provisional ? '实战评分还没有数据，暂不出售'
           : protectedGear.has(id) ? '换装核对中或在换回名单'
           : eq.hiddenWeapon || num(t?.slotType) === 12 ? '暗器'
-          : p.warehouse.enabled && warehouseEligible(eq, p, setIds) ? '符合存仓条件'
+          : p.warehouse.enabled && warehouseEligible(eq, p, setIds, true) ? '符合存仓条件'
           : num(eq.quality, 1) > p.sell.maxQuality ? '品质高于上限'
           : num(eq.enhanceLevel) !== 0 ? '已强化'
           : num(eq.starLevel) !== 0 ? '有星级'
@@ -744,6 +748,8 @@
           : backups.has(id) ? '该部位最佳备用'
           : p.sell.keepCrafted && array(ledger?.keptEquipIds).includes(id) ? '托管新打造'
           : '');
+        if (eq.isLocked && !reasonWithoutLock) reportLockedEquipment(onLocked, eq, '不出售');
+        const reason = eq.isLocked ? '已上锁，不出售' : reasonWithoutLock;
         if (reason) keep.push({ eq, reason });
         else sell.push(eq);
       }
@@ -753,10 +759,20 @@
     }
     function slots(eq) {
       const s = parse(eq?.gemSlots, [-1, -1, -1]);
-      return Array.isArray(s) && s.length ? s.map((v) => integer(v, -1)) : [-1, -1, -1];
+      if (!Array.isArray(s)) return [-1, -1, -1];
+      const length = Math.max(3, Math.min(4, s.length));
+      return Array.from({ length }, (_, index) => integer(s[index], -1));
     }
     function template(eq) {
       return eq?.equipTmpl || eq?.tmpl || eq || {};
+    }
+    function lockedEquipmentMessage(eq, reason) {
+      const name = template(eq).name || String(eq?.id ?? '装备');
+      return '「' + name + '」已上锁，' + reason;
+    }
+    function reportLockedEquipment(onLocked, eq, reason) {
+      if (!eq?.isLocked || !onLocked) return;
+      onLocked({ key: num(eq.id) + ':' + reason, text: lockedEquipmentMessage(eq, reason) });
     }
     // Fashion (时装, slot 13): the game refuses to enhance it, and the gem rules here fit no gem type to it.
     function isFashion(eq) {
@@ -809,9 +825,19 @@
       }
       for (const id of slots(eq)) {
         if (id <= 0) continue;
-        const gem = gemOf(eq, gemInfos, id),
-          attr = GEM_ATTR[num(gem?.subType)];
-        if (attr) out[attr] = (out[attr] || 0) + num(gem.value);
+        const gem = gemOf(eq, gemInfos, id);
+        addStats(out, gemAttributeStats(gem));
+      }
+      return out;
+    }
+    function gemAttributeStats(gem) {
+      if (!gem || typeof gem !== 'object') return {};
+      const source = gem.gemAttributes ?? { [gem.subType]: gem.value };
+      if (!source || typeof source !== 'object' || Array.isArray(source)) return {};
+      const out = {};
+      for (const [id, value] of Object.entries(source)) {
+        const attr = GEM_ATTR[Number(id)];
+        if (attr && Number.isFinite(value)) out[attr] = (out[attr] || 0) + value;
       }
       return out;
     }
@@ -848,7 +874,7 @@
         eq?.enhanceLevel, eq?.gemSlots, eq?.isAppraisal, eq?.appraisalStats, eq?.extraStats,
         eq?.quality, t.qualityBase, !!eq?.inscribed, eq?.bloodJade, slots(eq).filter((id) => id > 0).map((id) => {
           const gem = gemOf(eq, state.gemInfos, id);
-          return [id, gem?.id, gem?.subType, gem?.value];
+          return [id, gem?.id, gem?.subType, gem?.value, copyScoringInput(gem?.gemAttributes)];
         })];
     }
     function wornSignature(state) {
@@ -927,25 +953,26 @@
       const slot = num(template(candidate).slotType), id = num(candidate?.id);
       const others = worn.filter((e) => !(id && num(e.id) === id));
       const same = others.filter((e) => num(template(e).slotType) === slot);
-      if (same.length < slotCapacity(slot)) return [{ replaced: null, rest: others }];
+      const capacity = slotCapacity(slot);
+      if (same.length < capacity) return [{ replaced: null, rest: others }];
+      const replaceable = same.filter((e) => !e.isLocked);
+      if (!replaceable.length) return [];
       // A one-slot type replaces everything worn of its type, as before.
-      if (slotCapacity(slot) === 1) return [{ replaced: same[0], rest: others.filter((v) => !same.includes(v)) }];
-      return same.map((e) => ({ replaced: e, rest: others.filter((v) => v !== e) }));
+      if (capacity === 1) return [{ replaced: replaceable[0], rest: others.filter((v) => !replaceable.includes(v)) }];
+      return replaceable.map((e) => ({ replaced: e, rest: others.filter((v) => v !== e) }));
     }
     // EQUIP_ITEM leaves the slot to the server, so a full two-slot type has the outgoing item taken off first.
     function takeOffFirst(s, candidate, outgoingId) {
       const slot = num(template(candidate).slotType);
       if (slotCapacity(slot) < 2 || wornOfSlot(s.equipments, slot).length < slotCapacity(slot)) return {};
-      const out = wornOfSlot(s.equipments, slot).find((e) => num(e.id) === num(outgoingId));
+      const out = wornOfSlot(s.equipments, slot).find((e) => num(e.id) === num(outgoingId) && !e.isLocked);
       return out ? { unequipFirst: num(out.id), unequipName: template(out).name || String(out.id) } : {};
     }
     const positiveValue = (value) => Number.isFinite(value) && value > 0;
     function gemScoreOrder(state, prefs, tie = () => 0, gems = array(state.bagItems).filter((b) => b.itemTmpl)) {
       const scores = new Map();
       for (const gem of gems)
-        scores.set(gem, statScore({
-          [GEM_ATTR[gem.itemTmpl.subType]]: num(gem.itemTmpl.value),
-        }, state, prefs));
+        scores.set(gem, statScore(gemAttributeStats(gem.itemTmpl), state, prefs));
       return (a, b) => scores.get(b) - scores.get(a) || tie(a, b);
     }
     function statScore(values, state, prefs) {
@@ -1188,7 +1215,7 @@
       if (d?.stage !== 'running' || !p || p.isDead || p.queuedSkillId != null || !Array.isArray(book?.skills)) return null;
       const defs = new Map(book.skills.map((e) => [num(e?.definition?.id), e.definition]));
       const now = num(d.serverTime), skills = array(p.skills).filter((s) => defs.has(num(s?.id)));
-      const ready = (s) => num(s.nextAvailableAt) <= now && num(p.currentMp) >= num(s.mpCost);
+      const ready = (s) => !s.stanceBlocked && num(s.nextAvailableAt) <= now && num(p.currentMp) >= num(s.mpCost);
       const rageSkill = skills.find((s) => num(defs.get(num(s.id)).rage) > 0);
       if (rageSkill && num(p.rage ?? p.characterState?.rage) >= num(defs.get(num(rageSkill.id)).rage) && ready(rageSkill)) return null;
       const alive = array(d.monsterSlots).filter((m) => m && !m.isDead && m.base);
@@ -1762,6 +1789,25 @@
       );
     }
     const gemTemplate = (s, id) => lookup(s.gemInfos, id) || bagItem(s, id)?.itemTmpl || null;
+    function canInlayGemType(s, holes, candidate) {
+      const gem = candidate?.itemTmpl || candidate || {},
+        gemType = gem.gemType,
+        firstOpen = holes.findIndex((id) => id === 0);
+      if (firstOpen === 3 && /^(红宝石|血精石)\(\d+级\)$/.test(String(gem.name || ''))) return false;
+      const current = holes.filter((id) => id > 0).map((id) => gemTemplate(s, id));
+      const sameTypeCount = current.filter((gem) => gem?.gemType === gemType).length;
+      if (sameTypeCount === 0) return true;
+      if (current.some((gem) => !gem)) return false;
+      return (
+        sameTypeCount === 1 &&
+        firstOpen === 3 &&
+        holes.slice(0, 3).every((id) => id > 0)
+      );
+    }
+    function requiresAdvancedGemRemoval(gem) {
+      const template = gem?.itemTmpl || gem;
+      return !!template && (num(template.gemLevel) <= 1 || !!template.gemAttributes);
+    }
     function materialSupports(bag, kind, level) {
       const range = itemRange(bag?.itemTmpl, kind);
       if (range) return level >= range.min && level <= range.max;
@@ -1784,12 +1830,14 @@
       const embedded =
         kind === 'remove' &&
         gem?.itemTmpl &&
-        num(gem.itemTmpl.gemLevel) >= 1 &&
-        num(gem.itemTmpl.gemLevel) <= 6 &&
-        !!GEM_ATTR[num(gem.itemTmpl.subType)];
+        (!!gem.itemTmpl.gemAttributes ||
+          (num(gem.itemTmpl.gemLevel) >= 1 &&
+            num(gem.itemTmpl.gemLevel) <= 6 &&
+            !!GEM_ATTR[num(gem.itemTmpl.subType)]));
       if (
         gemCharmKind(s, bag) !== kind ||
         !(embedded || gemUsable(s, gem)) ||
+        (kind === 'remove' && materialId(bag) === 5055 && requiresAdvancedGemRemoval(gem)) ||
         !materialSupports(bag, '宝石', num(gem.itemTmpl.gemLevel))
       )
         return false;
@@ -1812,7 +1860,7 @@
       const raw = parse(eq?.gemSlots, eq?.gemSlots == null || eq.gemSlots === '' ? [] : null);
       if (
         !Array.isArray(raw) ||
-        (raw.length && raw.length !== 3) ||
+        (raw.length && ![3, 4].includes(raw.length)) ||
         raw.some(
           (v) =>
             !['number', 'string'].includes(typeof v) ||
@@ -1848,12 +1896,39 @@
           )[0]?.bag || null
       );
     }
+    function equipmentLockRefusal(a, s) {
+      const payload = a.payload || {}, bagEquipment = (id) => array(s.equipments).find((e) => String(e.id) === String(id)),
+        storedEquipment = (id) => array(s.warehouseEquips).find((e) => String(e.id) === String(id)),
+        reasons = [];
+      const add = (eq, reason) => { if (eq?.isLocked) reasons.push(lockedEquipmentMessage(eq, reason)); };
+      if (a.unequipFirst != null) add(bagEquipment(a.unequipFirst), '不换下');
+      if (a.type === 'EQUIP_ITEM') add(bagEquipment(payload.roleEquipId), '不换装');
+      if (a.type === 'WAREHOUSE_WITHDRAW') add(storedEquipment(payload.roleEquipId), '不取出穿戴');
+      if (a.type === 'WAREHOUSE_DEPOSIT') add(bagEquipment(payload.roleEquipId), '不存入仓库');
+      if (a.type === 'SHOP_SELL') add(bagEquipment(payload.roleEquipId), '不出售');
+      if (a.type === 'SHOP_SELL_BATCH')
+        for (const id of array(payload.roleEquipIds)) add(bagEquipment(id), '不出售');
+      if (a.type === 'SMITHY_SMELT_START') add(bagEquipment(payload.roleEquipId), '不用于冶炼');
+      if (a.type === 'GEM_TRANSFER') {
+        add(bagEquipment(payload.sourceEquipId), '不转移宝石');
+        add(bagEquipment(payload.targetEquipId), '不接收宝石');
+      }
+      if (['SMITHY_INSCRIBE', 'YANHOU_REROLL', 'YANHOU_BLOOD_JADE'].includes(a.type))
+        add(bagEquipment(payload.roleEquipId), '不修改装备');
+      if (a.type === 'ARTIFACT_ADVANCE') add(bagEquipment(payload.equipId), '不进阶');
+      if (a.type === 'MARKET_COMMAND' && payload.action === 'create')
+        for (const asset of array(payload.assets))
+          if (asset?.kind === 'EQUIP') add(bagEquipment(asset.id), '不上架');
+      return reasons.length ? { ok: false, reason: reasons[0] } : null;
+    }
     function materialCheck(a, s, prefs = DEFAULTS) {
       const fail = (reason) => ({ ok: false, reason }),
         ok = { ok: true, reason: '' },
         payload = a.payload || {},
         byId = (id) => array(s.bagItems).find((b) => num(b.id) === num(id));
       const equipment = (id) => array(s.equipments).find((e) => num(e.id) === num(id));
+      const lockRefusal = equipmentLockRefusal(a, s);
+      if (lockRefusal) return lockRefusal;
       if (a.type.startsWith('GEM_')) {
         if (a.type === 'GEM_SYNTH') {
           const ids = payload.gemBagItemIds;
@@ -1932,7 +2007,8 @@
         if (a.type === 'GEM_DRILL') {
           const bag = byId(payload.materialBagItemId),
             range = drillRange(bag?.itemTmpl);
-          if (!holes.includes(-1)) return fail('装备已经没有可打孔的位置');
+          if (payload.fourth === true) return fail('自动托管不会消耗秦皇珠开启第四孔');
+          if (!holes.slice(0, 3).includes(-1)) return fail('装备已经没有可打孔的位置');
           return bagUsable(s, bag) &&
             num(bag.itemTmpl.functionType) === 2 &&
             MATERIAL_TYPES.includes(num(bag.itemTmpl.type, 3)) &&
@@ -1957,7 +2033,7 @@
           )
             return fail('镶嵌需要开放孔位、足够宝石及适用部位/等级');
           const current = holes.filter((id) => id > 0).map((id) => gemTemplate(s, id));
-          if (current.some((g) => !g) || current.some((g) => g.gemType === gem.itemTmpl.gemType))
+          if (current.some((g) => !g) || !canInlayGemType(s, holes, gem.itemTmpl))
             return fail('已镶宝石数据不完整或与新宝石类型重复');
           const charm = byId(payload.charmBagItemId);
           return charmCompatible(s, charm, 'inlay', gem) && materialSupports(charm, '装备', level)
@@ -1967,12 +2043,14 @@
         if (a.type === 'GEM_REMOVE') {
           const index = num(payload.gemSlotIndex, -1),
             old =
-              Number.isInteger(index) && index >= 0 && index < 3
+              Number.isInteger(index) && index >= 0 && index < holes.length
                 ? gemTemplate(s, holes[index])
                 : null;
           if (!old || holes[index] <= 0) return fail('摘除孔位中没有可确认的宝石');
           const oldBag = { id: 1, itemId: old.id, count: 1, itemTmpl: old },
             remove = byId(payload.charmBagItemId);
+          if (materialId(remove) === 5055 && requiresAdvancedGemRemoval(oldBag))
+            return fail('1级宝石和冥晶石请使用高级摘除符');
           if (
             !charmCompatible(s, remove, 'remove', oldBag) ||
             !materialSupports(remove, '装备', level)
@@ -1982,9 +2060,8 @@
             if (!prefs.gems.inlay) return fail('自动镶嵌已关闭，保留原宝石');
             const gem = byId(a.replacement.bagId),
               inlay = gemCharm(s, 'inlay', gem),
-              remaining = holes
-                .filter((_, i) => i !== index && holes[i] > 0)
-                .map((id) => gemTemplate(s, id));
+              remainingHoles = holes.map((id, i) => (i === index ? 0 : id));
+            const remaining = remainingHoles.filter((id) => id > 0).map((id) => gemTemplate(s, id));
             if (
               !gemUsable(s, gem) ||
               !types.includes(gem.itemTmpl.gemType) ||
@@ -1994,7 +2071,8 @@
               !inlay ||
               !materialSupports(inlay, '装备', level) ||
               !materialSupports(gem, '装备', level) ||
-              remaining.some((g) => !g || g.gemType === gem.itemTmpl.gemType)
+              remaining.some((existing) => !existing) ||
+              !canInlayGemType(s, remainingHoles, gem.itemTmpl)
             )
               return fail('替换宝石、镶嵌符或后续镶嵌条件不足，保留原宝石');
           }
@@ -3781,10 +3859,10 @@
       if (w.currency === 'YUANBAO' && num(s.role?.yuanbao) < cost) return blocked('元宝不足');
       return { ...result, ready: true };
     }
-    function plans(s, prefs, ledger, now = Date.now()) {
+    function plans(s, prefs, ledger, now = Date.now(), onLocked) {
       const p = config(prefs), name = s?.gearProfile?.worn;
       const view = profileView(s, p, ASSAULT_IDS.includes(name) && assaultAvailable(s, p, name) ? name : 'farm');
-      return withScoringPass(view.state, () => plansFrom(view.state, view.prefs, ledger, now, s, p));
+      return withScoringPass(view.state, () => plansFrom(view.state, view.prefs, ledger, now, s, p, onLocked));
     }
     // Right after a start the bag and the potions come first (the user's rule of 2026-12-01): selling, storing and
     // restocking, and the reads they wait for (the potion list, the monster data the sale scores need).
@@ -3793,10 +3871,10 @@
     const upkeepRead = (a) => ['GET_POTION_LIST', 'GET_MONSTER_TMPL'].includes(a?.type);
     // Selling equipment and restocking potions: both work in battle and away from town, so they also run during a
     // rings run (live 2026-12-01: a long run filled the bag and emptied the potions).
-    function upkeepPlans(s, p, ledger, now, farmState, farmPrefs, add) {
+    function upkeepPlans(s, p, ledger, now, farmState, farmPrefs, add, onLocked) {
       const role = s.role;
       if (p.sell.enabled) {
-        const sellable = sellPlan(farmState, farmPrefs, ledger, now).sell;
+        const sellable = sellPlan(farmState, farmPrefs, ledger, now, onLocked).sell;
         const batch = s.batchSell !== false, items = sellable.slice(0, 20);
         if (sellable.length >= (batch ? p.sell.batchMin : 1))
           add(
@@ -3871,7 +3949,7 @@
         }
       }
     }
-    function plansFrom(s, p, ledger, now, farmState, farmPrefs) {
+    function plansFrom(s, p, ledger, now, farmState, farmPrefs, onLocked) {
       if (!s?.role || !num(s.role.id)) return [];
       const out = warehouseItemPlans(s, p, now), materials = !ASSAULT_IDS.includes(s?.gearProfile?.worn);
       const add = (a) => {
@@ -3886,7 +3964,7 @@
       const ringsDaily = ledger.rings?.day === s.rings?.day ? ledger.rings : null;
       const ring = ringsPlan(s, p, ringsDaily, now);
       if (p.rings?.enabled && num(role.level) >= 56 && s.rings?.run) {
-        upkeepPlans(s, p, ledger, now, farmState, farmPrefs, add);
+        upkeepPlans(s, p, ledger, now, farmState, farmPrefs, add, onLocked);
         return ring ? [ring, ...out] : out;
       }
       const protection = loadoutProtection(s), pending = array(s.gearProfile?.pending);
@@ -4173,8 +4251,11 @@
             action('TRIAL_COMMAND', { action: name,
               ...(trial ? { revision: trial.revision } : {}), ...payload },
             '暗器：' + name, 'trial', { responseType: 'TRIAL_RESPONSE', ...options });
+          const hiddenCandidates = array(s.equipments).filter((e) => !e.isEquipped && num(template(e).slotType) === 12);
+          if (townSafe && !equipped.some((e) => num(template(e).slotType) === 12))
+            hiddenCandidates.filter((e) => e.isLocked).forEach((e) => reportLockedEquipment(onLocked, e, '不穿戴'));
           const hiddenEquip = townSafe && !equipped.some((e) => num(template(e).slotType) === 12) &&
-            array(s.equipments).find((e) => !e.isEquipped && num(template(e).slotType) === 12);
+            hiddenCandidates.find((e) => !e.isLocked);
           if (hiddenEquip && !profileLocked(s) && !pending.length)
             add(action('EQUIP_ITEM', { roleEquipId: num(hiddenEquip.id) },
               '穿戴暗器「' + template(hiddenEquip).name + '」', 'trial', { inBattle: true }));
@@ -4224,7 +4305,9 @@
       if (pending.length && !profileLocked(s)) {
         const id = num(pending[0]), bag = array(s.equipments).find((e) => num(e.id) === id),
           warehouse = p.gear.fromWarehouse && array(s.warehouseEquips).find((e) => num(e.id) === id), eq = bag || warehouse;
-        if (profileWearable(eq, s, p) && !eq.isEquipped) {
+        if (eq?.isLocked) {
+          reportLockedEquipment(onLocked, eq, bag ? '不换装' : '不取出穿戴');
+        } else if (profileWearable(eq, s, p) && !eq.isEquipped) {
           gearChosenId = id;
           // A full ring or amulet pair gives up an item the profile does not list.
           const loadout = array(s.gearProfile.loadouts?.[s.gearProfile.worn]).map(num),
@@ -4237,19 +4320,21 @@
         }
       // A manual profile switch (profileRun) picks by the profile's score even during a field check, which it ends.
       } else if (p.gear.enabled && (!s.gearCheck || s.profileRun) && !profileLocked(s)) {
-        const candidatesFrom = (items) => array(items)
-          .filter(
-            (e) =>
-              !e.isEquipped &&
-              !rejected.has(num(e.id)) &&
-              e.equipTmpl &&
-              num(e.equipTmpl.reqLevel) <= num(role.level) &&
-              num(e.equipTmpl.slotType) > 0 &&
-              (!(!e.isBound && num(e.equipTmpl.bindOnEquip) === 1) || p.gear.allowBinding),
-          )
+        const wearableCandidate = (e) => !e.isEquipped && !rejected.has(num(e.id)) && e.equipTmpl &&
+          num(e.equipTmpl.reqLevel) <= num(role.level) && num(e.equipTmpl.slotType) > 0 &&
+          (!(!e.isBound && num(e.equipTmpl.bindOnEquip) === 1) || p.gear.allowBinding);
+        const candidatesFrom = (items) => {
+          const eligible = array(items).filter(wearableCandidate);
+          for (const eq of eligible.filter((e) => e.isLocked)) {
+            const gain = projectedGain(eq, s, p);
+            if (gain.gain > 0 && gain.percent >= p.gear.minGainPercent)
+              reportLockedEquipment(onLocked, eq, '不换装');
+          }
+          return eligible.filter((e) => !e.isLocked)
           .map((e) => ({ eq: e, gain: projectedGain(e, s, p) }))
           .filter((v) => v.gain.gain > 0 && v.gain.percent >= p.gear.minGainPercent)
           .sort((a, b) => b.gain.gain - a.gain.gain);
+        };
         const candidates = candidatesFrom(array(s.equipments)
           .filter((e) => num(template(e).slotType) !== 12));
         const runFlag = s.profileRun ? { profileSwitch: s.gearProfile?.worn || 'farm' } : {},
@@ -4282,9 +4367,11 @@
         }
       }
       if (p.warehouse.enabled && num(s.warehouseEquipCount) < WAREHOUSE_CAPACITY) {
-        const e = array(s.equipments).find(
-          (e) => num(e.id) !== gearChosenId && !protectedGear.has(num(e.id)) && warehouseEligible(e, p, warehouseSetIds),
-        );
+        const candidates = array(s.equipments).filter((e) =>
+          num(e.id) !== gearChosenId && !protectedGear.has(num(e.id)));
+        candidates.filter((e) => e.isLocked && warehouseEligible(e, p, warehouseSetIds, true))
+          .forEach((e) => reportLockedEquipment(onLocked, e, '不存入仓库'));
+        const e = candidates.find((e) => warehouseEligible(e, p, warehouseSetIds));
         if (e)
           add(
             action(
@@ -4296,7 +4383,7 @@
             ),
           );
       }
-      upkeepPlans(s, p, ledger, now, farmState, farmPrefs, add);
+      upkeepPlans(s, p, ledger, now, farmState, farmPrefs, add, onLocked);
       for (const trade of tradePlans(s, p, now)) add(trade);
       if (materials && p.gems.enabled) {
         if (p.gems.synth) {
@@ -4366,12 +4453,18 @@
         }
         for (const eq of equipped) {
           const all = slots(eq),
+            firstThree = all.slice(0, 3),
             types = ATTACK_SLOTS.includes(num(eq.equipTmpl?.slotType))
               ? GEM_TYPES.attack
               : DEFENSE_SLOTS.includes(num(eq.equipTmpl?.slotType))
                 ? GEM_TYPES.defense
                 : [];
-          if (p.gems.drill && !isFashion(eq) && all.filter((v) => v >= 0).length < p.gems.maxHoles) {
+          if (
+            p.gems.drill &&
+            !isFashion(eq) &&
+            firstThree.includes(-1) &&
+            firstThree.filter((v) => v >= 0).length < p.gems.maxHoles
+          ) {
             const material = drillMaterial(s, eq);
             if (material)
               add(
@@ -4384,21 +4477,17 @@
                 ),
               );
           }
-          const occupied = all
-            .filter((v) => v > 0)
-            .map((id) => gemTemplate(s, id))
-            .filter(Boolean);
           const candidates = array(s.bagItems)
             .filter(
               (b) =>
                 gemUsable(s, b) &&
                 num(b.itemTmpl.gemLevel) <= p.gems.maxLevel &&
-                types.includes(b.itemTmpl.gemType),
+                types.includes(b.itemTmpl.gemType) &&
+                canInlayGemType(s, all, b.itemTmpl),
             );
           candidates.sort(gemScoreOrder(s, p, undefined, candidates));
           if (p.gems.inlay && all.includes(0))
             for (const gem of candidates) {
-              if (occupied.some((g) => g.gemType === gem.itemTmpl.gemType)) continue;
               const inlay = gemCharm(s, 'inlay', gem);
               if (
                 inlay &&
@@ -4790,16 +4879,24 @@
         return { items, message: items.length ? '已放入 ' + items.map((b) => b.itemTmpl?.name || template(b).name || String(b.id)).join('、') : message };
       };
       if (mode === 'GEM_DRILL') {
-        const eq = current.selectedEquip || equipped.filter((e) => !isFashion(e) && slots(e).filter((n) => n >= 0).length < 3)
-          .sort((a, b) => slots(a).filter((n) => n >= 0).length - slots(b).filter((n) => n >= 0).length)[0];
+        const firstThreeNeedDrilling = (e) =>
+          !isFashion(e) && slots(e).slice(0, 3).filter((n) => n >= 0).length < 3;
+        const eq = current.selectedEquip || equipped.filter(firstThreeNeedDrilling)
+          .sort((a, b) => slots(a).slice(0, 3).filter((n) => n >= 0).length - slots(b).slice(0, 3).filter((n) => n >= 0).length)[0];
+        if (!eq || !firstThreeNeedDrilling(eq)) return result([], '没有可用的打孔材料或装备');
         const chosen = eq && drillMaterial({ ...s, bagItems: bags }, eq);
         const material = chosen && bags.find((b) => drillMaterial({ ...s, bagItems: [b] }, eq) && drillRange(b.itemTmpl).max === drillRange(chosen.itemTmpl).max && num(b.itemTmpl.price) === num(chosen.itemTmpl.price));
         return material ? result([eq, material]) : result([], '没有可用的打孔材料或装备');
       }
       if (mode === 'GEM_INLAY') {
         const fitting = (e) => {
-          const list = gems.filter((b) => (ATTACK_SLOTS.concat(12).includes(num(template(e).slotType)) ? GEM_TYPES.attack : DEFENSE_SLOTS.includes(num(template(e).slotType)) ? GEM_TYPES.defense : []).includes(b.itemTmpl.gemType))
-            .filter((b) => !slots(e).some((n) => gemTemplate(s, n)?.gemType === b.itemTmpl.gemType));
+          const holes = slots(e),
+            types = ATTACK_SLOTS.concat(12).includes(num(template(e).slotType))
+              ? GEM_TYPES.attack
+              : DEFENSE_SLOTS.includes(num(template(e).slotType))
+                ? GEM_TYPES.defense
+                : [];
+          const list = gems.filter((b) => types.includes(b.itemTmpl.gemType) && canInlayGemType(s, holes, b.itemTmpl));
           return list.sort(gemScoreOrder(s, p, bound, list));
         };
         const eq = current.selectedEquip && slots(current.selectedEquip).includes(0) ? current.selectedEquip : equipped.find((e) => slots(e).includes(0) && fitting(e).length);
@@ -4824,9 +4921,12 @@
       }
       if (mode === 'GEM_REMOVE') {
         if (!current.selectedEquip) return result([], '请先放入装备并点选要摘除的宝石');
-        const low = gemTemplate(s, slots(current.selectedEquip)[current.selectedRemoveGemIndex])?.gemLevel === 1;
+        const old = gemTemplate(s, slots(current.selectedEquip)[current.selectedRemoveGemIndex]);
         const remove = charms.filter((b) => b.itemTmpl.functionType === 4 || id(b) === 5069 || id(b) === 5055);
-        return result([low ? remove.find((b) => id(b) !== 5055) : remove.find((b) => id(b) === 5055) || remove[0]]);
+        const preferred = requiresAdvancedGemRemoval(old)
+          ? remove.find((b) => id(b) !== 5055)
+          : remove.find((b) => id(b) === 5055) || remove[0];
+        return result([preferred]);
       }
       if (mode === 'GEM_POLISH') {
         const gem = gems.filter((b) => ['智慧宝石', '魅力宝石'].includes(b.itemTmpl.gemType) && !String(b.itemTmpl.name).startsWith('纯净')).sort((a, b) => level(b) - level(a))[0];
@@ -4864,13 +4964,19 @@
         }
       }
       if (kind === 'equip') {
-        if (mode === 'GEM_DRILL') return eqs.filter((e) => slots(e).filter((n) => n >= 0).length < 3);
+        if (mode === 'GEM_DRILL') return eqs.filter((e) => slots(e).slice(0, 3).filter((n) => n >= 0).length < 3);
         if (mode === 'GEM_INLAY') return eqs.filter((e) => slots(e).includes(0));
         if (mode === 'GEM_REMOVE') return eqs.filter((e) => slots(e).some((n) => n > 0));
       }
       if (kind === 'material' && mode === 'GEM_DRILL') return bags.filter((b) => num(b.itemTmpl.functionType) === 2 && (!eq || materialSupports(b, '装备', num(template(eq).reqLevel))));
       if (kind === 'gem' && mode === 'GEM_INLAY') {
-        const list = gems.filter((b) => !eq || ((ATTACK_SLOTS.concat(12).includes(num(template(eq).slotType)) ? GEM_TYPES.attack : GEM_TYPES.defense).includes(b.itemTmpl.gemType) && !slots(eq).some((n) => gemTemplate(s, n)?.gemType === b.itemTmpl.gemType)));
+        const holes = eq && slots(eq),
+          types = eq && (ATTACK_SLOTS.concat(12).includes(num(template(eq).slotType))
+            ? GEM_TYPES.attack
+            : DEFENSE_SLOTS.includes(num(template(eq).slotType))
+              ? GEM_TYPES.defense
+              : []);
+        const list = gems.filter((b) => !eq || (types.includes(b.itemTmpl.gemType) && canInlayGemType(s, holes, b.itemTmpl)));
         return list.sort(gemScoreOrder(s, p, bound, list));
       }
       if (kind === 'gem' && mode === 'GEM_SYNTH') {
@@ -4881,9 +4987,10 @@
       if (kind === 'charm') {
         const fn = { GEM_INLAY: 1, GEM_SYNTH: 3, GEM_REMOVE: 4, GEM_POLISH: 5 }[mode];
         const known = { GEM_INLAY: [5053, 5052], GEM_SYNTH: [5058, 5059], GEM_REMOVE: [5055, 5069], GEM_POLISH: [5060] }[mode] || [];
-        const low = eq && gemTemplate(s, slots(eq)[current.selectedRemoveGemIndex])?.gemLevel === 1;
+        const oldGem = eq && gemTemplate(s, slots(eq)[current.selectedRemoveGemIndex]);
+        const requiresAdvanced = requiresAdvancedGemRemoval(oldGem);
         const preferred = mode === 'GEM_SYNTH' && level(current.selectedSynthGems?.[0] || {}) === 5 ? 5059 : known[0];
-        return array(s.bagItems).filter((b) => charmUsable(s, b) && (known.includes(id(b)) || fn && num(b.itemTmpl.functionType) === fn) && !(mode === 'GEM_REMOVE' && low && id(b) === 5055))
+        return array(s.bagItems).filter((b) => charmUsable(s, b) && (known.includes(id(b)) || fn && num(b.itemTmpl.functionType) === fn) && !(mode === 'GEM_REMOVE' && requiresAdvanced && id(b) === 5055))
           .sort((a, b) => Number(id(b) === preferred) - Number(id(a) === preferred) || bound(a, b));
       }
       if (kind !== 'any') return [];
@@ -5357,6 +5464,9 @@
     function scoringState(c, bridge, prefs = P.DEFAULTS, untracked = false, now = bridge.scoringNow?.() ?? Date.now()) {
       const field = (k) => untracked ? storeField(c, k) : c[k];
       const role = field('role');
+      const artifactConfigs = field('artifactSkillConfigs');
+      const artifactSkills = Array.isArray(artifactConfigs)
+        ? artifactConfigs : Array.from(artifactConfigs?.values?.() || []);
       bridge.syncTargetRole?.(P.num(role?.id));
       const s = { role, maps: field('maps'), bagItems: field('bagItems'),
         potionTemplates: bridge.cache.potions, monsterTemplates: bridge.cache.monsterTemplates,
@@ -5382,7 +5492,9 @@
             alive: bridge.cache.profileTargets?.rings?.alive ?? 1 };
         profileStats.rings = bridge.ringsHold;
       }
-      return { ...(untracked ? {} : { profileStats }), aoeTargets: bridge.scoringHold.aoeTargets, monsters: selected.list, scoreTargets: { source: selected.source, mapIds: selected.mapIds },
+      return { artifactSkills, towerFloors: bridge.towerFloors?.(P.num(role?.id)) || [],
+        ...(untracked ? {} : { profileStats }), aoeTargets: bridge.scoringHold.aoeTargets, monsters: selected.list,
+        scoreTargets: { source: selected.source, mapIds: selected.mapIds },
         monsterTemplates: s.monsterTemplates, monsterTemplatesAt: bridge.cache.monsterTemplatesAt,
         survivalReason: !heal ? 'potions' : pressure?.battle < 1800000 ? 'data' : undefined,
         survival: bridge.scoringHold.survival, petShare: bridge.scoringHold.petShare ?? null,
@@ -5586,6 +5698,7 @@
         this.write = write;
         this.buckets = {};
         this.window = [];
+        this.channelFrame = null;
         this.lastTick = now();
         this.lastWrite = now();
         const saved = read();
@@ -5663,6 +5776,8 @@
         this.lastLowHpAt = this.lastDeathAt = 0;
         this.buckets = {};
         this.window = [];
+        this.channelFrame = null;
+        this.channelElapsed = null;
         this.previous = null;
         this.exp = this.money = undefined;
         this.lastTick = this.now();
@@ -5702,6 +5817,8 @@
           this.mapId = context.mapId;
           this.previous = null;
           this.window = [];
+          this.channelFrame = null;
+          this.channelElapsed = null;
         }
         if (packet.type === 'COMBAT_STATE') this.combat(d, b);
         if (typeof role?.currentExp === 'number') {
@@ -5723,6 +5840,7 @@
         if (effects.length) b.potion += context.potionPrice((d.message || '').replace(/^使用了 /, ''));
       }
       combat(d, b) {
+        const logs = this.newChannelLogs(d);
         const dead = d.player && (d.player.isDead || !(d.player.currentHp > 0));
         if (d.player) {
           if (dead && this.deathState?.sessionId === d.sessionId && !this.deathState.dead) this.death(this.mapId);
@@ -5731,7 +5849,7 @@
         if (dead) { this.previous = null; return; }
         // A 秦皇地宫 party shows the leader's logs and everyone's damage numbers: own hits and ticks are unknown there.
         const party = d.party > 0;
-        if (!party) this.channels(d, b);
+        if (!party) this.channels(d, b, logs);
         else this.channelElapsed = null;
         const low = d.player?.base.hp > 0 && d.player.currentHp / d.player.base.hp < P.HP_LINE;
         if (d.stage === 'running' && low) this.lastLowHpAt = d.serverTime;
@@ -5785,7 +5903,22 @@
       // the log: 「你施展【金顶绵掌】(第1击)，对…」 has one line per target (every tick is 第1击 since 2026-11-28), and a tick
       // that kills the last target leaves activeChannels empty in the same state (live on 2026-11-24). A log name maps to
       // the id of a channel active now or in the state before, through the combat state's skills (id and old id).
-      channels(d, b) {
+      newChannelLogs(d) {
+        const logs = P.array(d.logs), signatures = logs.map((line) => JSON.stringify(line)), previous = this.channelFrame;
+        const available = new Map();
+        if (previous?.sessionId === d.sessionId) {
+          for (const key of previous.logs) available.set(key, (available.get(key) || 0) + 1);
+        }
+        const fresh = [];
+        for (let i = 0; i < logs.length; i++) {
+          const key = signatures[i], count = available.get(key) || 0;
+          if (count) available.set(key, count - 1);
+          else fresh.push(logs[i]);
+        }
+        this.channelFrame = { sessionId: d.sessionId, logs: signatures };
+        return fresh;
+      }
+      channels(d, b, logs) {
         const count = (id, i) => { ((b.channel ||= {})[id] ||= [0, 0])[i]++; };
         const elapsed = new Map(), ticks = new Set(), before = this.channelElapsed || new Map();
         for (const c of d.stage === 'running' ? P.array(d.activeChannels) : []) {
@@ -5801,7 +5934,7 @@
             Object.keys(P.CHANNEL_SKILLS).find((k) => P.CHANNEL_SKILLS[k].name === name);
         };
         const dodged = new Set();
-        for (const line of P.array(d.logs)) {
+        for (const line of logs) {
           const text = typeof line?.text === 'string' ? line.text : '';
           const m = /你施展【([^】]+)】\(第(\d+)击\)/.exec(text), miss = !m && /^你施展【([^】]+)】，被【[^】]*】闪避了/.exec(text);
           const id = (m || miss) && channelId((m || miss)[1]);
@@ -6628,7 +6761,6 @@
           welfareHistory: this.cache.welfareHistory || null,
           combat: this.statsRates?.() || null,
           arenaMatch: this.cache.arenaMatch || null,
-          towerFloors: this.towerFloors(r.id),
           arenaLosses: this.arenaLosses(r.id),
           trial: this.cache.trial ? { ...this.cache.trial.trial, at: this.cache.trial.at } : null,
           rings: this.cache.rings ? { ...this.cache.rings.rings, at: this.cache.rings.at } : null,
@@ -6647,7 +6779,6 @@
           bagItems: copy(c.bagItems) || [],
           skills: copy(c.skills) || [],
           characterSkills: copy(c.characterSkills),
-          artifactSkills: copy(Array.from(c.artifactSkillConfigs?.values() || [])),
           maps: copy(c.maps) || [],
           equipSets: copy(c.equipSets) || [],
           levelTmpls: c.levelTmpls,
@@ -6949,6 +7080,7 @@
         this.action = null;
         this.arenaCloseUntil = 0;
         this.suppressed = new Map();
+        this.lockedNoticeKeys = new Set();
         this.id = crypto.randomUUID?.() || Math.random().toString(36).slice(2);
         this.ledger = null;
         this.roleId = 0;
@@ -7641,6 +7773,7 @@
           if (this.roleId !== id) {
             this.invasionAwaitPush = false;
             this.invasionVisit = null;
+            this.lockedNoticeKeys = new Set();
           }
           this.roleId = id;
           // Recruiting teams and two-hour rounds can span local midnight.
@@ -8117,11 +8250,19 @@
         try {
           const context = prefs.trade?.enabled ? this.tradeContext(state) : { ...state, warehouseSuppressed: this.suppressed };
           const s = this.gearState(context, now);
-          if (!prefs.rings?.enabled && !prefs.invasion?.enabled) return P.plans(s, prefs, this.ledger, now);
+          const onLocked = (notice) => {
+            if (!notice?.key || !notice.text) return;
+            const key = P.num(state?.role?.id) + ':' + notice.key;
+            const seen = this.lockedNoticeKeys ||= new Set();
+            if (seen.has(key)) return;
+            seen.add(key);
+            this.log(notice.text, 'warning');
+          };
+          if (!prefs.rings?.enabled && !prefs.invasion?.enabled) return P.plans(s, prefs, this.ledger, now, onLocked);
           return P.plans({ ...s, invasionVisit: this.invasionVisit, invasionPriorRefused: this.invasionPriorRefused,
             activity: this.activity || this.arenaPending || s.activity,
             ...this.ringsTiming(s, now) }, prefs,
-          { ...this.ledger, rings: this.ringsDaily(s.rings) }, now);
+          { ...this.ledger, rings: this.ringsDaily(s.rings) }, now, onLocked);
         } finally {
           const ended = clock(), ms = Math.max(0, ended - started), at = this.now?.() ?? Date.now();
           this.nextPlanAt = ended + 4 * ms;
@@ -8337,7 +8478,18 @@
             this.ringsPotionAt = Date.now();
             this.ringsPotionLast = { attr: a.potionAttr, field, value: this.bridge.ringsCombatState?.[field], pending: true };
           }
-          if (a.unequipFirst && !(await this.takeOff(a))) return;
+          if (a.unequipFirst) {
+            if (!(await this.takeOff(a))) return;
+            const current = this.bridge.state() || before,
+              check = P.materialCheck({ ...a, unequipFirst: null }, current, this.prefs);
+            if (!check.ok) {
+              this.reason = a.label + '：' + check.reason;
+              this.log(this.reason, 'warning');
+              this.suppress(a, 60000);
+              this.paint();
+              return;
+            }
+          }
           const result = await this.bridge.request(a, this.responseTimeout());
           if (trade) { await this.tradeResult(a, before, result, buyFunds); return; }
           if (a.warehouseMove) {
@@ -10044,7 +10196,6 @@
               ...(this.controller.bridge.noBatchSell ? { batchSell: false } : {}),
               skills: copy(field('skills')),
               characterSkills: copy(field('characterSkills')),
-              artifactSkills: copy(Array.from(field('artifactSkillConfigs')?.values() || [])),
               maps: field('maps'),
               finalAttributes: copy(field('finalAttributes')),
               pets: this.controller.bridge.petListRequired ? null : this.controller.bridge.cache.pets?.state ?? null,
@@ -10773,6 +10924,11 @@
         this.toast(message, 'warning');
         return null;
       }
+      refuseLocked(equip) {
+        if (!equip?.isLocked) return false;
+        this.toast('装备已锁定，请先按住 Shift 左键点击装备解锁', 'warning');
+        return true;
+      }
       bagEquipment() {
         return P.array(this.bridge.character()?.equipments).filter(e => e?.id != null && !e.isEquipped);
       }
@@ -10830,6 +10986,7 @@
         const lookup = () => this.bridge.character()?.warehouseEquips?.find(e => e?.id === id);
         const equip = lookup();
         if (!equip?.equipTmpl) return false;
+        if (this.refuseLocked(equip)) return false;
         if (!(equip.equipTmpl.price > 0)) {
           this.toast('该装备无法出售', 'warning');
           return false;
@@ -10837,7 +10994,9 @@
         if (!await this.confirmSale(equip)) return this.saleActive() ? false : null;
         if (this.busy(withdraw) && !await this.waitReady(withdraw, timeout)) return null;
         if (!this.saleActive()) return null;
-        if (!lookup()) return false;
+        const current = lookup();
+        if (!current) return false;
+        if (this.refuseLocked(current)) return false;
         const oldIds = new Set(this.bagEquipment().map(e => e.id));
         const packet = await this.send(withdraw, { roleEquipId: id });
         if (!this.saleActive() || packet === false) return null;
@@ -10849,7 +11008,9 @@
       async sellFromBag(id, name) {
         if (this.busy('SHOP_SELL') && !await this.waitReady('SHOP_SELL', '仓库操作没有回应，已停止')) return null;
         if (!this.saleActive()) return null;
-        if (!this.bagEquipment().some(e => e.id === id)) return false;
+        const item = this.bagEquipment().find(e => e.id === id);
+        if (!item) return false;
+        if (this.refuseLocked(item)) return false;
         const money = () => P.num(this.bridge.character()?.role?.money), before = money();
         const sale = await this.send('SHOP_SELL', { roleEquipId: id, count: 1 });
         if (!this.open() || sale === false) return null;
@@ -11160,12 +11321,12 @@
     return queryValue === null || queryValue === '' ? hashParams.get(name) : queryValue;
   }
 
-  function replaceAddressInSearchAndHash(parameter) {
-    const searchParams = new URLSearchParams(search);
-    searchParams.delete(parameter);
+  function replaceAddressInSearchAndHash(...parameters) {
     const route = hashQuery < 0 ? hash : hash.slice(0, hashQuery);
-    const hashParams = new URLSearchParams(hashQuery < 0 ? '' : hash.slice(hashQuery + 1));
-    hashParams.delete(parameter);
+    for (const parameter of parameters) {
+      searchParams.delete(parameter);
+      hashParams.delete(parameter);
+    }
     const query = searchParams.toString();
     const hashParamsText = hashParams.toString();
     history.replaceState({}, document.title,
@@ -11266,6 +11427,31 @@
     }
   }
 
+  function finishPendingLogin(ticket) {
+    if (!ticket) return false;
+    let pending;
+    try {
+      pending = JSON.parse(sessionStorage.getItem(storageKey));
+    } catch {
+      return false;
+    }
+    const age = typeof pending?.at === 'number' ? Date.now() - pending.at : NaN;
+    const fresh = Number.isFinite(age) && age >= 0 && age < maxAge;
+    if (pending?.mode === 'code') {
+      replaceAddressInSearchAndHash('ticket', 'tl-cli');
+      sessionStorage.removeItem(storageKey);
+      if (fresh) showLoginCode(location.host + ':' + ticket);
+      return true;
+    }
+    if (!fresh || !Number.isInteger(pending?.port) || pending.port < 1024 || pending.port > 65535) return false;
+    history.replaceState({}, document.title, location.pathname + '#/login');
+    sessionStorage.removeItem(storageKey);
+    location.replace(`http://127.0.0.1:${pending.port}/linuxdo?ticket=${encodeURIComponent(ticket)}`);
+    return true;
+  }
+
+  if (finishPendingLogin(handoffParam('ticket'))) return;
+
   const rawCli = handoffParam('tl-cli');
   if (rawCli === 'code') {
     if (confirm('命令行版 TL挂机助手 请求用 linux.do 登录，并在本页显示登录码。继续吗？')) {
@@ -11285,36 +11471,7 @@
     } else {
       replaceAddressInSearchAndHash('tl-cli');
     }
-    return;
   }
-
-  const ticket = handoffParam('ticket');
-  if (!ticket) return;
-
-  let pending;
-  try {
-    pending = JSON.parse(sessionStorage.getItem(storageKey));
-  } catch {
-    return;
-  }
-  if (pending?.mode === 'code') {
-    sessionStorage.removeItem(storageKey);
-    replaceAddressInSearchAndHash('ticket');
-    const age = typeof pending.at === 'number' ? Date.now() - pending.at : NaN;
-    if (Number.isFinite(age) && age >= 0 && age < maxAge) {
-      showLoginCode(location.host + ':' + ticket);
-    }
-    return;
-  }
-
-  const age = typeof pending?.at === 'number' ? Date.now() - pending.at : NaN;
-  if (!Number.isFinite(age) || age < 0 || age >= maxAge) return;
-
-  if (!Number.isInteger(pending?.port) || pending.port < 1024 || pending.port > 65535) return;
-
-  sessionStorage.removeItem(storageKey);
-  history.replaceState({}, document.title, location.pathname + '#/login');
-  location.replace(`http://127.0.0.1:${pending.port}/linuxdo?ticket=${encodeURIComponent(ticket)}`);
 })();
 
   const TLUpdates = (() => {
@@ -11337,12 +11494,15 @@
       const id = Number((url.match(/^https:\/\/(?:update\.)?greasyfork\.org\/(?:[\w-]+\/)?scripts\/(\d+)/) || [])[1]) || 0;
       return { url, greasyFork: id > 0, greasyForkId: id };
     }
-    const valid = (v) => typeof v === 'string' && /^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(v);
+    const valid = (v) => typeof v === 'string' && /^\d+(?:\.\d+)*$/.test(v);
     function compare(left, right) {
       if (!valid(left) || !valid(right)) throw new Error('版本格式无法识别');
-      const a = left.split('.').map(Number),
-        b = right.split('.').map(Number);
-      for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return Math.sign(a[i] - b[i]);
+      const a = left.split('.').map(BigInt),
+        b = right.split('.').map(BigInt);
+      for (let i = 0; i < Math.max(a.length, b.length); i++) {
+        const lhs = a[i] ?? 0n, rhs = b[i] ?? 0n;
+        if (lhs !== rhs) return lhs > rhs ? 1 : -1;
+      }
       return 0;
     }
     function parseNotes(body) {
@@ -11403,7 +11563,7 @@
           dialog: order >= 0 && important && cache.dialogVersion !== cache.version && cache.dismissedVersion !== cache.version,
           notes: cache.notes || null,
           error: cache.error || this.localError,
-          dismissed: cache.dismissedVersion === cache.version,
+          dismissed: valid(cache.version) && cache.dismissedVersion === cache.version,
           page: PAGE,
           greasyForkPage: greasyForkPage(this.source.greasyForkId || GREASYFORK_ID),
           installUrl: this.source.url || INSTALL,
@@ -11489,9 +11649,12 @@
             let data;
             try { data = await response.json(); }
             catch { throw new Error('GitHub 版本信息格式异常'); }
-            if (!data || typeof data.tag_name !== 'string' ||
-              !/^v\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(data.tag_name) ||
-              data.draft === true || data.prerelease === true ||
+            if (typeof data?.tag_name !== 'string' || !data.tag_name.startsWith('v') || !valid(data.tag_name.slice(1))) {
+              next.version = null;
+              next.notes = null;
+              return;
+            }
+            if (data.draft === true || data.prerelease === true ||
               typeof data.html_url !== 'string' || !data.html_url.startsWith(PAGE + '/'))
               throw new Error('GitHub 版本信息格式异常');
             next.version = data.tag_name.slice(1);

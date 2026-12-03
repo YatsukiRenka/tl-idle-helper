@@ -204,7 +204,11 @@ export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onActio
   const [sortIndex, setSortIndex] = useState(0);
   const [query, setQuery] = useState('');
   const [filtering, setFiltering] = useState(false);
-  const [marked, setMarked] = useState(() => new Set());
+  const [markedItems, setMarked] = useState(() => new Set());
+  const equipment = model.lists?.equipment;
+  const saleableIds = React.useMemo(() => new Set((equipment || [])
+    .filter((item) => !item.worn && !item.locked).map((item) => item.id)), [equipment]);
+  const marked = new Set([...markedItems].filter((id) => saleableIds.has(id)));
   const [settingsDraft, setSettingsDraft] = useState(null);
   const [recoveryIndex, setRecoveryIndex] = useScreenCursor('bag-recovery-row', 0);
   const [autoSellCursor, setAutoSellCursor] = useScreenCursor('bag-auto-sell-row', 0);
@@ -231,6 +235,12 @@ export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onActio
     setQuery('');
     setFiltering(false);
   }, [roleId]);
+  useEffect(() => {
+    setMarked((current) => {
+      const remaining = [...current].filter((id) => saleableIds.has(id));
+      return remaining.length === current.size ? current : new Set(remaining);
+    });
+  }, [saleableIds]);
   const autoSellDraftKey = JSON.stringify(settingsDraft?.autoSell || {});
   useEffect(() => {
     if (tab !== 'settings' || !settingsDraft || typeof previewHandler.current !== 'function') return undefined;
@@ -302,7 +312,9 @@ export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onActio
       onToast(selected.useHint || '该道具无法直接使用，请在对应功能中使用');
       return;
     }
-    onAction(action);
+    const reason = itemActionReason(selected, action);
+    if (reason) onToast(reason);
+    else onAction(action);
   }
 
   function openSettings() {
@@ -311,6 +323,29 @@ export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onActio
     setTab('settings');
     setDetailId(null);
     if (!(model.settings?.potions?.length)) onAction({ name: 'potionList', args: {} });
+  }
+
+  function toggleMarked() {
+    if (!selected || selected.worn) return onToast('已穿戴装备不能批量出售');
+    if (selected.locked) return onToast('装备已锁定，请先按住 Shift 左键点击装备解锁');
+    setMarked((current) => {
+      const next = new Set(current);
+      if (next.has(selected.id)) next.delete(selected.id); else next.add(selected.id);
+      return next;
+    });
+  }
+
+  function requestBatchSale(roleEquipIds, confirmation) {
+    if (!roleEquipIds.length) return onToast('请选择要出售的装备');
+    const sellingRole = roleId;
+    const sold = new Set(roleEquipIds);
+    onAction({
+      name: 'sellBatch', args: { roleEquipIds }, ...confirmation,
+      onSuccess: () => {
+        if (!mounted.current || String(activeRoleId.current) !== String(sellingRole)) return;
+        setMarked((current) => new Set([...current].filter((id) => !sold.has(id))));
+      },
+    });
   }
 
   async function sellAutoSaleCandidates() {
@@ -345,7 +380,7 @@ export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onActio
       return;
     }
     const proceeds = money(preview.proceeds);
-    onAction({ name: 'sellBatch', args: { roleEquipIds: preview.roleEquipIds || [] },
+    requestBatchSale(preview.roleEquipIds, {
       confirm: `确定要立即售卖背包中符合条件的 ${count} 件装备吗？预计可获得 ${proceeds}。`,
       confirmTitle: '立即售卖确认' });
   }
@@ -475,11 +510,7 @@ export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onActio
           : action.key === 'l' ? selected?.locked ? '解锁' : '锁定'
             : action.key === 'd' ? '存仓'
               : action.key === 'w' ? '取出' : action.label,
-    reason: itemActionReason(selected, action) || action.reason || (selected?.locked &&
-      (action.name === 'takeOff' || action.name === 'sellItem' && action.args?.kind === 'gear' ||
-        action.name === 'deposit' && action.args?.kind === 'gear' || action.name === 'withdraw' && action.args?.kind === 'warehouse')
-      ? '装备已锁定，请先按住 Shift 左键点击装备解锁'
-      : action.name === 'deposit' && selected?.worn ? '已穿戴的装备无法存入仓库' : null),
+    reason: itemActionReason(selected, action),
     run: () => onAction(action),
   }));
   const settingsActionButtons = [
@@ -500,19 +531,9 @@ export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onActio
     ...(tab === 'equipment' ? [
       { key: 'x', label: marked.has(selected?.id) ? '取消标记' : '标记', reason: selected?.worn
         ? '已穿戴装备不能批量出售' : selected?.locked ? '装备已锁定，请先按住 Shift 左键点击装备解锁' : null,
-        run: () => {
-          if (!selected || selected.worn) return onToast('已穿戴装备不能批量出售');
-          if (selected.locked) return onToast('装备已锁定，请先按住 Shift 左键点击装备解锁');
-          setMarked((current) => {
-            const next = new Set(current);
-            if (next.has(selected.id)) next.delete(selected.id); else next.add(selected.id);
-            return next;
-          });
-        } },
+        run: toggleMarked },
       { key: 'S', label: '批量出售', reason: marked.size ? null : '请选择要出售的装备',
-        run: () => marked.size
-          ? onAction({ name: 'sellBatch', args: { roleEquipIds: [...marked] } })
-          : onToast('请选择要出售的装备') },
+        run: () => requestBatchSale([...marked]) },
     ] : []),
     { key: 'g', label: '设置', run: openSettings },
     { key: 'f', label: '切换绑定筛选', run: () => setBoundFilter((value) =>
@@ -670,21 +691,11 @@ export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onActio
     if (input === 'f') { setBoundFilter((value) => value === 'all' ? 'bound' : value === 'bound' ? 'unbound' : 'all'); return true; }
     if (input === 'o') { setSortIndex((value) => (value + 1) % SORT_OPTIONS.length); return true; }
     if (input === 'x' && selected && tab === 'equipment') {
-      if (selected.worn) {
-        onToast('已穿戴装备不能批量出售');
-        return true;
-      }
-      setMarked((value) => {
-        const next = new Set(value);
-        if (next.has(selected.id)) next.delete(selected.id); else next.add(selected.id);
-        return next;
-      });
+      toggleMarked();
       return true;
     }
     if (input === 'S') {
-      const roleEquipIds = [...marked];
-      if (!roleEquipIds.length) onToast('请选择要出售的装备');
-      else onAction({ name: 'sellBatch', args: { roleEquipIds } });
+      requestBatchSale([...marked]);
       return true;
     }
     if (key.return) { if (selected) setDetailId(selected.id); return true; }
@@ -763,11 +774,7 @@ export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onActio
           : action.key === 'l' ? item.locked ? '解锁' : '锁定'
             : action.key === 'd' ? '存仓'
               : action.key === 'w' ? '取出' : action.label,
-    reason: itemActionReason(item, action) || action.reason || (item.locked &&
-      (action.name === 'takeOff' || action.name === 'sellItem' && action.args?.kind === 'gear' ||
-        action.name === 'deposit' && action.args?.kind === 'gear' || action.name === 'withdraw' && action.args?.kind === 'warehouse')
-      ? '装备已锁定，请先按住 Shift 左键点击装备解锁'
-      : action.name === 'deposit' && item.worn ? '已穿戴的装备无法存入仓库' : null),
+    reason: itemActionReason(item, action),
     run: () => onAction(action),
   }));
   const statusLine = `${tab.startsWith('warehouse') ? '仓库 200格' : `容量 装备 ${capacity.equip ?? 72} 道具 ${capacity.prop ?? 72} 材料 ${capacity.mat ?? 72}`}` +

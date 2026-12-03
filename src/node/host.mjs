@@ -361,10 +361,11 @@ export function fileLogStore(filePath, { onWarning = (message) => console.warn(m
       }
       return rows;
     },
-    async readPage(limit = 50, role = 0, cursor = null, predicate = null) {
+    async readPage(limit = 50, role = 0, cursor = null, predicate = null, through = null) {
       await open();
       await waitForWrites();
       const maximum = Math.max(0, Math.floor(Number(limit) || 0));
+      const throughOrder = through ?? nextOrder - 1;
       const boundary = parsePageCursor(cursor);
       const sources = pageSources(role);
       const positions = sources.map((records) => startBefore(records, boundary));
@@ -381,7 +382,7 @@ export function fileLogStore(filePath, { onWarning = (message) => console.warn(m
         }
         if (sourceIndex < 0) break;
         const record = sources[sourceIndex][positions[sourceIndex]--];
-        if (!predicate || predicate(record.entry)) rows.push(record);
+        if (record.order <= throughOrder && (!predicate || predicate(record.entry))) rows.push(record);
       }
 
       const hasMore = rows.length > maximum;
@@ -392,6 +393,7 @@ export function fileLogStore(filePath, { onWarning = (message) => console.warn(m
         entries: rows.map(({ entry }) => ({ ...entry })),
         cursor: hasMore && last ? position : null,
         position,
+        through: throughOrder,
       };
     },
     async summary() {
@@ -410,6 +412,22 @@ export function fileLogStore(filePath, { onWarning = (message) => console.warn(m
       await open();
       return enqueueWrite(async () => {
         await replaceEntries(role ? entries.filter((item) => !visibleLog(item.entry, role)) : []);
+      });
+    },
+    async remove(batch) {
+      await open();
+      const key = (entry) => JSON.stringify([entry.role, entry.at, entry.time, entry.level, entry.text]);
+      const counts = new Map();
+      for (const entry of batch) counts.set(key(entry), (counts.get(key(entry)) || 0) + 1);
+      return enqueueWrite(async () => {
+        const remaining = new Map(counts);
+        const kept = [];
+        for (const record of entries) {
+          const id = key(record.entry), count = remaining.get(id) || 0;
+          if (count) remaining.set(id, count - 1);
+          else kept.push(record);
+        }
+        if (kept.length !== entries.length) await replaceEntries(kept);
       });
     },
     async flush() {
