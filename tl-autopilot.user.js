@@ -92,6 +92,8 @@
       camp: 'npc_xiaowei',
       wushuang: 'npc_wushuang',
       lottery: 'npc_kuaihuosan',
+      cottonFair: 'npc_cotton_immortal',
+      mithrilFair: 'npc_mithril_immortal',
     };
     // Native TailorShop/YuciExchangeDialog recipes, verified in the post-migration frontend.
     const TAILOR_DEFENSE = [
@@ -134,6 +136,7 @@
         lotteryDraw: true,
         lotteryBatch: 12,
         tianlingUse: false,
+        materialFair: true,
       },
       welfare: { enabled: false, currency: 'GOLD', multiplier: 1, betsPerDraw: 1,
         dailyCost: 1000000, pick: 'random', numbers: '' },
@@ -3661,6 +3664,34 @@
       for (let i = 0; i < 3; i++) numbers.push(pool.splice(pick(pool.length), 1)[0]);
       return numbers.sort((a, b) => a - b);
     }
+    // 苏州 limited event of 2026-12-03 (12-03 to 12-13 UTC+8): 棉布仙人 and 秘银仙人, MATERIAL_FAIR_COMMAND {kind, action}.
+    // `state` reads anywhere, in battle too; 赐福 (drop rate doubled for 24 h, `limit` claims) and 赠礼 (once per account)
+    // are given only at the NPC in 苏州 (「请到苏州找棉布仙人领取」, live 2026-12-03). A running 赐福 is never claimed
+    // again: the client offers 刷新赐福 then, which would spend a claim on the hours left.
+    const FAIR_KINDS = { COTTON: ['棉布', NPC.cottonFair], MITHRIL: ['秘银', NPC.mithrilFair] };
+    function fairPlans(s, p, now) {
+      const out = [], settings = parse(s.role?.settings, null);
+      for (const [kind, [name, npc]] of Object.entries(FAIR_KINDS)) {
+        // Without the NPC in 苏州 (the event is over or not yet there) nothing is asked.
+        if (!townFor(s, npc)) continue;
+        const fair = s.materialFair?.[kind], serverNow = fair ? num(fair.serverNow) + now - num(fair.at) : 0;
+        if (fair && serverNow >= num(fair.endAt)) continue;
+        if (!fair || now - num(fair.at) > 3600000) {
+          out.push(action('MATERIAL_FAIR_COMMAND', { kind, action: 'state' }, '查询' + name + '仙人活动', 'read',
+            { readOnly: true, responseType: 'MATERIAL_FAIR_RESPONSE' }));
+          continue;
+        }
+        if (serverNow < num(fair.startAt) || arenaRush(p, now)) continue;
+        const claim = (payload, label) => action('MATERIAL_FAIR_COMMAND', { kind, ...payload }, label, 'activity',
+          { requiresTown: true, npc, responseType: 'MATERIAL_FAIR_RESPONSE' });
+        if (!fair.giftClaimed) out.push(claim({ action: 'gift' }, '领取' + name + '仙人赠礼'));
+        const expires = Math.max(num(fair.expiresAt), num(settings?.suzhouMaterials?.[kind]?.expiresAt));
+        if (expires <= serverNow && num(fair.buffClaims) < num(fair.limit))
+          out.push(claim({ action: 'buff', buffClaims: num(fair.buffClaims) },
+            '领取' + name + '赐福（第 ' + (num(fair.buffClaims) + 1) + '/' + num(fair.limit) + ' 次）'));
+      }
+      return out;
+    }
     function welfareStatus(s, p, ledger, now = Date.now()) {
       const w = p.welfare, state = s?.welfare,
         cost = (w.currency === 'GOLD' ? 100000 : 100) * w.multiplier,
@@ -3882,6 +3913,7 @@
             add(action('USE_ITEM', { bagItemId: pill.id, count: 1 },
               '使用天灵丹（双倍经验 2 小时）', 'activity', { doubleExp: true }));
         }
+        if (p.activities.materialFair) fairPlans(s, p, now).forEach(add);
         if (p.activities.lotteryDraw && townFor(s, NPC.lottery)) {
           if (!s.lottery || now - s.lottery.at > 600000)
             add(action('ONLINE_LOTTERY_COMMAND', { action: 'open', page: 0 }, '查询在线抽奖次数', 'read', {
@@ -4957,6 +4989,7 @@
       'BEAR_ENTER',
       'ONLINE_LOTTERY_COMMAND',
       'WELFARE_LOTTERY_COMMAND',
+      'MATERIAL_FAIR_COMMAND',
     ]);
     const readStorage = (key, fallback) => {
       try {
@@ -5302,7 +5335,7 @@
       return ALLOWED.has(action?.type) || (action?.type === 'USE_ITEM' &&
         (action.petHatch === true || action.doubleExp === true || action.ringsPotion === true));
     }
-    const responseHasId = (action) => ['ARENA_COMMAND', 'PET_COMMAND', 'RINGS_COMMAND', 'XIAOXIAO_COMMAND', 'ONLINE_LOTTERY_COMMAND', 'WELFARE_LOTTERY_COMMAND', 'MARKET_COMMAND'].includes(action.type) || action.petHatch;
+    const responseHasId = (action) => ['ARENA_COMMAND', 'PET_COMMAND', 'RINGS_COMMAND', 'XIAOXIAO_COMMAND', 'ONLINE_LOTTERY_COMMAND', 'WELFARE_LOTTERY_COMMAND', 'MARKET_COMMAND', 'MATERIAL_FAIR_COMMAND'].includes(action.type) || action.petHatch;
     const responseType = (action) => action.responseType || action.type + '_RESPONSE';
     const responseKey = (action) => JSON.stringify([responseType(action),
       responseHasId(action) ? action.requestId ?? action.payload?.requestId ?? null : null]);
@@ -5975,7 +6008,8 @@
         this.authFailed = false;
         this.manualUntil = 0;
         this.packetTypes = [];
-        this.cache = { potions: [], activityStatus: {}, forgePreviews: {}, market: new Map(), marketVersion: 0, viewedPlayers: new Map() };
+        this.cache = { potions: [], activityStatus: {}, forgePreviews: {}, market: new Map(), marketVersion: 0, viewedPlayers: new Map(),
+          materialFair: {} };
         const potions = readStorage(PREFIX + ':potions', null);
         if (Number.isFinite(potions?.at) && Array.isArray(potions.list) && potions.list.every((p) => p && typeof p === 'object' && !Array.isArray(p)))
           this.cache.potions = potions.list;
@@ -6147,6 +6181,8 @@
         this.cache.welfare = null;
         this.cache.welfareHistory = null;
         this.welfareRequests.clear();
+        this.cache.materialFair = {};
+        this.fairRequests.clear();
         this.cache.arena = null;
         this.cache.arenaMatch = null;
         this.cache.trial = null;
@@ -6231,12 +6267,16 @@
               this.ringsRequestAt.set(packet.payload?.requestId, Date.now());
               if (packet.payload?.action !== 'status') this.invalidateRings();
             }
+            if (packet.type === 'MATERIAL_FAIR_COMMAND' && packet.payload?.requestId) {
+              this.fairRequests.set(packet.payload.requestId, packet.payload.kind);
+              if (this.fairRequests.size > 20) this.fairRequests.delete(this.fairRequests.keys().next().value);
+            }
             if (packet.type === 'WELFARE_LOTTERY_COMMAND' && packet.payload?.requestId) {
               this.welfareRequests.set(packet.payload.requestId, { action: packet.payload.action, page: packet.payload.page });
               if (this.welfareRequests.size > 100)
                 this.welfareRequests.delete(this.welfareRequests.keys().next().value);
             }
-            if (!this.sending && this.waiter && !this.waiter.petHatch && packet.type === this.waiter.type && !['ARENA_COMMAND', 'PET_COMMAND', 'RINGS_COMMAND', 'XIAOXIAO_COMMAND', 'WELFARE_LOTTERY_COMMAND', 'MARKET_COMMAND'].includes(packet.type))
+            if (!this.sending && this.waiter && !this.waiter.petHatch && packet.type === this.waiter.type && !['ARENA_COMMAND', 'PET_COMMAND', 'RINGS_COMMAND', 'XIAOXIAO_COMMAND', 'WELFARE_LOTTERY_COMMAND', 'MARKET_COMMAND', 'MATERIAL_FAIR_COMMAND'].includes(packet.type))
               this.waiter.interference = true;
           } catch {}
         }
@@ -6248,6 +6288,8 @@
         this.sessionReady = false;
         this.authFailed = false;
         this.welfareRequests = new Map();
+        // MATERIAL_FAIR_RESPONSE does not name its kind: the request id of the command does (the 苏州 panel's too).
+        this.fairRequests = new Map();
         this.ringsRequests = new Map();
         this.ringsRequestAt = new Map();
         this.hookedSockets ||= new WeakSet();
@@ -6420,6 +6462,12 @@
           type === 'ONLINE_LOTTERY_RESPONSE' ? data?.state : null;
         if (lottery && typeof lottery.balance !== 'undefined')
           this.cache.lottery = { ...copy(lottery), at: Date.now() };
+        if (type === 'MATERIAL_FAIR_RESPONSE') {
+          const kind = this.fairRequests.get(data?.requestId);
+          this.fairRequests.delete(data?.requestId);
+          if (packet.success && kind && Number.isFinite(data?.state?.endAt))
+            (this.cache.materialFair ||= {})[kind] = { ...copy(data.state), at: Date.now() };
+        }
         if (type === 'WELFARE_LOTTERY_RESPONSE') {
           const request = this.welfareRequests.get(data?.requestId);
           this.welfareRequests.delete(data?.requestId);
@@ -6807,6 +6855,7 @@
           petHall: copy(this.cache.petHall),
           arena: this.cache.arena || null,
           lottery: this.cache.lottery || null,
+          materialFair: copy(this.cache.materialFair || {}),
           welfare: this.cache.welfare || null,
           welfareHistory: this.cache.welfareHistory || null,
           combat: this.statsRates?.() || null,
@@ -6896,6 +6945,7 @@
         ];
         const nested = [
           'ARENA_RESPONSE', 'PET_RESPONSE', 'TRIAL_RESPONSE', 'RINGS_RESPONSE', 'XIAOXIAO_RESPONSE', 'XIAOXIAO_STATE', 'ONLINE_LOTTERY_RESPONSE', 'WELFARE_LOTTERY_RESPONSE',
+          'MATERIAL_FAIR_RESPONSE',
           'USE_ITEM_RESPONSE',
           'CALC_MONSTER_DROP_RESPONSE',
           'CALC_MAP_DROP_RESPONSE',
@@ -9643,6 +9693,9 @@
         const trialClaim = a.type === 'TRIAL_COMMAND' && a.payload.action === 'claim';
         const lotteryDraw = a.type === 'ONLINE_LOTTERY_COMMAND' && a.payload.action === 'draw';
         const welfareBet = a.type === 'WELFARE_LOTTERY_COMMAND' && a.payload.action === 'bet';
+        // A failed or unanswered 苏州 claim drops the cached state of its kind: the claim count is read again first.
+        const fairClaim = a.type === 'MATERIAL_FAIR_COMMAND' && a.payload.action !== 'state',
+          fairForget = () => { if (this.bridge.cache.materialFair) delete this.bridge.cache.materialFair[a.payload.kind]; };
         const trialAction = a.type === 'TRIAL_COMMAND' && a.payload.action !== 'status',
           trialSignature = () => JSON.stringify(['revision', 'balances', 'inbox', 'weapon', 'level']
             .map((key) => this.bridge.cache.trial?.trial?.[key])),
@@ -9857,9 +9910,10 @@
             // Logged and remembered; hatching waits for room.
           } else if (!success) {
             this.log(a.label + '：' + (result.message || '操作未成功'), 'warning');
+            if (fairClaim) fairForget();
             // A full bag must not cause a town trip every five minutes.
             this.suppress(a, market ? this.prefs.trade.scanSeconds * 1000 :
-              lotteryDraw || a.type === 'GET_MONSTER_TMPL' ? 1800000 : 300000);
+              lotteryDraw || fairClaim || a.type === 'GET_MONSTER_TMPL' ? 1800000 : 300000);
           } else {
             if (queryBatch?.multiple) queryBatch.completed.add(a);
             else if (!a.quiet) this.log(a.label + '：完成', 'success');
@@ -9867,7 +9921,8 @@
             if (reward) this.log('抽奖获得：' + (reward.kind === 'GOLD' ? P.coins(reward.amount)
               : reward.kind === 'GIFT' ? P.num(reward.amount).toLocaleString() + ' ' + reward.name
               : reward.name + ' ×' + reward.count + (reward.bound ? '（绑定）' : '（不绑定）')), 'success');
-            if (!lotteryDraw && !a.readOnly && !a.activity &&
+            if (fairClaim && result.data?.notice) this.log(safeMessage(result.data.notice), 'success');
+            if (!lotteryDraw && !fairClaim && !a.readOnly && !a.activity &&
                 !(a.family === 'arena' && ['open', 'list', 'challenge'].includes(a.payload.action)) &&
                 (a.type === 'PET_COMMAND' ? petBefore === petSignature() :
                   trialAction ? trialBefore === trialSignature() : P.signature(before) === P.signature(after))) {
@@ -9946,8 +10001,9 @@
             return;
           }
           // A lottery request costs at most one chance; an unanswered arena claim costs nothing and must not stop the autopilot.
-          if (a.type === 'ONLINE_LOTTERY_COMMAND' || a.type === 'GET_MONSTER_TMPL' || arenaClaim) {
+          if (a.type === 'ONLINE_LOTTERY_COMMAND' || a.type === 'GET_MONSTER_TMPL' || fairClaim || arenaClaim) {
             this.log(safeMessage(e.message), 'warning');
+            if (fairClaim) fairForget();
             if (arenaClaim) this.ledger.arena.claimFailed = true;
             else this.suppress(a, 1800000);
             this.saveLedger();
@@ -12585,6 +12641,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             f('自动使用天灵丹', 'activities.tianlingUse', { help: '没有双倍经验时使用' }) +
             f('自动在线抽奖', 'activities.lotteryDraw', { help: '需回苏州' }) +
             f('攒够多少次抽一次', 'activities.lotteryBatch', { unit: '次', help: '当天次数发完时也会抽', dependsOn: 'activities.lotteryDraw' }) +
+            f('领取苏州仙人赐福', 'activities.materialFair', { help: '苏州限时活动，需回苏州。棉布、秘银赐福（掉率翻倍 24 小时）到期后再领，不会提前刷新；赠礼每个账号领一次。活动结束后不再查询' }) +
             '', false, { help: HELP.activities }) +
             g('快活叁福彩',
             f('自动投注', 'welfare.enabled', { help: '需回苏州' }) +
