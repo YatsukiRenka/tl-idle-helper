@@ -5333,6 +5333,13 @@
         v.length === 2 && v.every((n) => Number.isInteger(n) && n >= 0));
       return kept.length ? Object.fromEntries(kept) : undefined;
     }
+    // Fragment drops (棉布碎片, 秘银碎片) are counted since 2026-12-03. A bucket saved before that has no counts, and its
+    // time stays out of the fragment rates.
+    function savedFragments(b) {
+      const kept = ['cotton', 'mithril'].every((k) => Number.isFinite(b[k]) && b[k] >= 0);
+      return { cotton: kept ? b.cotton : undefined, mithril: kept ? b.mithril : undefined };
+    }
+    const dropCount = (drops, name) => (drops || []).filter((v) => v.name === name).reduce((sum, v) => sum + Number(v.count || 0), 0);
     const statsNumber = P.statsNumber;
     const statsDuration = (ms) => {
       const m = Math.floor(ms / 60000);
@@ -5470,6 +5477,7 @@
             battle: saved.version === 1 && b.battle > 0 && b.hpLost === 0 && b.kills === 0 ? 0 : b.battle,
             low: saved.version === 1 ? 0 : b.low ?? 0,
             potionHp: Number.isFinite(b.potionHp) && b.potionHp >= 0 ? b.potionHp : undefined,
+            ...savedFragments(b),
             // Saved totals of before 2026-11-29 (petDmg, ownDmg) counted the orange numbers twice and are not read.
             // Damage totals count only with the battle time they cover.
             ...Object.fromEntries(['petHit', 'ownHit', 'hitMs'].map((k) =>
@@ -5520,7 +5528,7 @@
       bucket(mapId) {
         this.prune();
         const key = Math.floor(this.now() / 3600000) + ':' + (mapId || 0);
-        return this.buckets[key] ||= { ...statsTotals(), potionHp: 0 };
+        return this.buckets[key] ||= { ...statsTotals(), potionHp: 0, cotton: 0, mithril: 0 };
       }
       save() {
         if (this.now() - this.lastWrite >= 60000) this.flush();
@@ -5561,7 +5569,11 @@
           b.kills++;
           b.exp += exp;
           b.expBase += exp / (context.doubleExp ? 2 : 1);
-          b.gold += (d.drops || []).filter((v) => v.name === '金币').reduce((sum, v) => sum + Number(v.count || 0), 0);
+          b.gold += dropCount(d.drops, '金币');
+          if (b.cotton !== undefined) {
+            b.cotton += dropCount(d.drops, '棉布碎片');
+            b.mithril += dropCount(d.drops, '秘银碎片');
+          }
         }
         if (packet.type === 'USE_ITEM_RESPONSE' && ok) this.potions(d, context, b);
         if (packet.type === 'SHOP_SELL_RESPONSE' && ok && this.money !== undefined)
@@ -5744,19 +5756,27 @@
       }
       summary() {
         this.prune();
-        const hour = statsTotals(), previous = statsTotals(), today = statsTotals(), day24 = statsTotals(), maps = {};
+        // fragmentWall and fragmentBattle: the time of the buckets that counted fragments, the base of their rates.
+        const totals = () => ({ ...statsTotals(), cotton: 0, mithril: 0, fragmentWall: 0, fragmentBattle: 0 });
+        const hour = totals(), previous = totals(), today = totals(), day24 = totals(), maps = {};
         const h = Math.floor(this.now() / 3600000), date = new Date(this.now()).toDateString();
-        const add = (target, b) => statsFields.forEach((k) => target[k] += b[k]);
+        const add = (target, b) => {
+          statsFields.forEach((k) => target[k] += b[k]);
+          if (b.cotton === undefined) return;
+          target.cotton += b.cotton;
+          target.mithril += b.mithril;
+          target.fragmentWall += b.wall;
+          target.fragmentBattle += b.battle;
+        };
         for (const [key, b] of Object.entries(this.buckets)) {
           const [time, mapId] = key.split(':');
           if (+time >= h - 24 && +time <= h) add(day24, b);
           if (+time === h) add(hour, b);
           if (+time === h - 1) add(previous, b);
           if (new Date(+time * 3600000).toDateString() === date) add(today, b);
-          add(maps[mapId] ||= { ...statsTotals(), mapId: Number(mapId) }, b);
+          add(maps[mapId] ||= { ...totals(), mapId: Number(mapId) }, b);
         }
-        const recent = { ...hour };
-        if (hour.wall < 600000) add(recent, previous);
+        const recent = hour.wall < 600000 ? Object.fromEntries(Object.keys(hour).map((k) => [k, hour[k] + previous[k]])) : { ...hour };
         return { hour, previous, today, recent, day24, maps: Object.values(maps).filter((b) => b.battle > 0).sort((a, b) => b.battle - a.battle) };
       }
     }
@@ -11223,7 +11243,7 @@
       reference: "评分参照的怪物越多，换地图时分数越稳定；怪物属性每天向服务器读取一次。战斗数据不足 30 分钟时生存权重用手动值。",
       defense: "自动生存权重按门槛计算：安全时只等于生命药费占金币收入的比例（接近 0，防御和抗性几乎不加分）。实战评分每 100 分约等于整体实战能力的 1%；人物面板的实战评分是全身装备的合计贡献，换一件装备后它的变化等于两件装备的分数差。",
       attributes: "分数按当前属性和参照怪物实时计算，每 100 分约等于整体实战能力的 1%。点数指装备上的点数，已计入被动技能的加成。抗性只在低于怪物对应元素攻击时有用，超出的部分不加分，所以抗性的“+100 点”远小于“+1 点”的 100 倍。",
-      stats: "经验按击杀前后的差值统计；“单倍经验”把天灵丹双倍时段折半，方便比较地图。每小时数值按在线时间折算，地图表按战斗时间折算。",
+      stats: "经验按击杀前后的差值统计；“单倍经验”把天灵丹双倍时段折半，方便比较地图。每小时数值按在线时间折算，地图表按战斗时间折算。\n\n棉布碎片、秘银碎片按击杀掉落计数；本功能加入前的时段没有碎片记录，不计入碎片每小时数值。",
       install: "在油猴管理面板打开本脚本的设置，启用“检查更新”。新版本由 Tampermonkey 自动安装；本页的开关控制版本检查和提醒。新版安装后需刷新游戏。",
       intro: "人物升级按目标等级与保留经验执行；技能升级和冶炼各自使用每日额度。",
       updates: "自动检查：打开或刷新页面时一次，之后每小时一次；手动检查间隔至少 60 秒。",
@@ -13783,9 +13803,13 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         if (!stats) return this.sectionHTML('收益统计', this.rangeSwitch() + this.infoBar('登录后显示'), true, help);
         const fmt = TLRuntime.statsNumber, duration = TLRuntime.statsDuration, range = this.uiState().range,
           cash = TLPolicy.statsCoins, rate = (n, time, show = fmt) => show(time ? n * 3600000 / time : 0),
-          b = stats.summary[range] || {}, net = (b.gold || 0) + (b.sell || 0) - (b.potion || 0);
+          b = stats.summary[range] || {}, net = (b.gold || 0) + (b.sell || 0) - (b.potion || 0),
+          // Fragments drop a few per hour: one decimal below 100. No counted time shows a dash, not 0.
+          fragments = (n, time, unit = '') => time ? rate(n, time, (v) => v < 100 ? v.toFixed(1) : fmt(v)) + unit : '—';
         const tiles = [
           ['经验', fmt(b.exp), rate(b.exp, b.wall) + '/时'], ['净金币', cash(net), rate(net, b.wall, cash) + '/时'],
+          ['棉布碎片', fmt(b.cotton), fragments(b.cotton, b.fragmentWall, '/时')],
+          ['秘银碎片', fmt(b.mithril), fragments(b.mithril, b.fragmentWall, '/时')],
           ['击杀金币', cash(b.gold)], ['出售收入', cash(b.sell)], ['药费', cash(b.potion)],
           ['击杀', fmt(b.kills)], ['阵亡', fmt(b.deaths)], ['战斗占比', (b.wall ? b.battle / b.wall * 100 : 0).toFixed(1) + '%'],
           ['低血量', duration(b.low || 0)], ['用药', '生命 ' + fmt(b.hpPotions) + ' · 内力 ' + fmt(b.mpPotions)],
@@ -13794,11 +13818,12 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
           (maps || []).find((m) => Number(m.id) === bucket.mapId)?.name || bucket.mapId,
           duration(bucket.battle), rate(bucket.exp, bucket.battle), rate(bucket.expBase, bucket.battle),
           rate(bucket.gold + bucket.sell, bucket.battle, cash), rate(bucket.potion, bucket.battle, cash),
-          rate(bucket.gold + bucket.sell - bucket.potion, bucket.battle, cash), fmt(bucket.deaths),
+          rate(bucket.gold + bucket.sell - bucket.potion, bucket.battle, cash),
+          fragments(bucket.cotton, bucket.fragmentBattle), fragments(bucket.mithril, bucket.fragmentBattle), fmt(bucket.deaths),
         ]);
         return this.sectionHTML('收益统计', this.rangeSwitch() + '<div class="stat-grid">' +
           tiles.map(([label, value, sub]) => this.statTile(label, value, sub)).join('') + '</div>' + this.trendHTML(stats), true, help) +
-          this.sectionHTML('按地图', this.scoreTableHTML(['地图', '战斗时长', '经验/时', '单倍经验/时', '金币/时', '药费/时', '净金币/时', '阵亡'], rows, true),
+          this.sectionHTML('按地图', this.scoreTableHTML(['地图', '战斗时长', '经验/时', '单倍经验/时', '金币/时', '药费/时', '净金币/时', '棉布碎片/时', '秘银碎片/时', '阵亡'], rows, true),
             false, { extra: this.chip('近 72 小时') }) +
           this.sectionHTML('当前消耗', this.consumptionHTML(stats, status) +
             '<button class="btn" type="button" data-action="clearStats">清空统计</button>');
