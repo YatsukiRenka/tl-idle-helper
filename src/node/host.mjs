@@ -161,6 +161,7 @@ export function fileLogStore(filePath, { onWarning = (message) => console.warn(m
   const target = path.resolve(filePath);
   let entries = [];
   let nextOrder = 0;
+  let revision = 0;
   let opened = false;
   let opening = null;
   let needsNewline = false;
@@ -200,6 +201,7 @@ export function fileLogStore(filePath, { onWarning = (message) => console.warn(m
           }
         }
         entries = loaded;
+        revision++;
         needsNewline = contents.length > 0 && !hasTrailingNewline;
         if (malformedLines) {
           warn(onWarning, `日志文件 ${target} 有 ${malformedLines} 行无法解析，已跳过`);
@@ -242,6 +244,7 @@ export function fileLogStore(filePath, { onWarning = (message) => console.warn(m
       throw fileOperationError('写入日志文件', target, error);
     }
     entries = nextEntries;
+    revision++;
     needsNewline = false;
   }
 
@@ -266,6 +269,7 @@ export function fileLogStore(filePath, { onWarning = (message) => console.warn(m
           throw fileOperationError('写入日志文件', target, error);
         }
         for (const { entry } of additions) entries.push({ entry, order: nextOrder++ });
+        revision++;
         needsNewline = false;
       });
     },
@@ -301,6 +305,7 @@ export function fileLogStore(filePath, { onWarning = (message) => console.warn(m
       await open();
       await waitForWrites();
     },
+    get revision() { return revision; },
     get error() { return writeError?.message ?? null; },
   };
 }
@@ -326,6 +331,7 @@ export function createHost({ storage = TLRuntime.memoryStorage(), site = '', pag
     indexedDB: null,
     IDBKeyRange: null,
     locks: null,
+    canSleep: false,
     site,
     reload,
     onExit,

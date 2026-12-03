@@ -38,6 +38,7 @@ import { TLPolicy } from './policy.mjs';
       indexedDB: null, // an IDBFactory for the full log history, with its IDBKeyRange
       IDBKeyRange: null,
       locks: null, // a LockManager, to keep the tab from sleeping
+      canSleep: true,
       site: '', // host:port of the game site, written into exports
       reload() {}, // reloads the game
       onExit() {}, // onExit(fn): fn runs when the page or the process goes away
@@ -3633,6 +3634,11 @@ import { TLPolicy } from './policy.mjs';
         }
       }
       syncKeepAwake() {
+        if (host.canSleep === false) {
+          this.keepAwake.set(false);
+          this.keepAwakeLogged = 'off';
+          return;
+        }
         const want = this.enabled && this.prefs.keepAwake;
         const held = this.keepAwake.set(want);
         const state = held ? 'held' : want && !this.keepAwake.supported ? 'unsupported' : 'off';

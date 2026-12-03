@@ -1,0 +1,217 @@
+import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import React, { useSyncExternalStore } from 'react';
+import { render } from 'ink';
+import htm from 'htm';
+import { addAccount } from '../node/accounts.mjs';
+import { atomicWriteSync } from '../node/host.mjs';
+import { VIEW_SCREENS } from '../node/view-publisher.mjs';
+import { createSupervisor, workerError } from './supervisor.mjs';
+import { ClientApp } from './ui.mjs';
+
+const html = htm.bind(React.createElement);
+
+function publicAccount(account) {
+  return {
+    id: account.id, site: account.site,
+    username: workerError(account, account.username),
+    name: account.name && workerError(account, account.name),
+  };
+}
+
+function readPreferences(file) {
+  try {
+    const values = JSON.parse(readFileSync(file, 'utf8'));
+    return values && typeof values === 'object' && !Array.isArray(values) ? values : {};
+  } catch {
+    return {};
+  }
+}
+
+export async function runClient(accounts, home, io, { linuxDoLogin, spawnWorker, renderClient = render } = {}) {
+  const preferencesFile = path.join(home, 'cli.json');
+  const preferences = readPreferences(preferencesFile);
+  const lastRole = accounts.find((account) => account.id === preferences.lastRoleId) || accounts[0];
+  let screen = 'battle', screenParams = {}, selectedRoleId = lastRole?.id ?? null;
+  let stopping = false;
+  const roles = new Map(accounts.map((account) => [
+    account.id, { account: publicAccount(account), status: null, models: {}, error: null },
+  ]));
+  const pending = new Map(), subscribers = new Set();
+  const abort = new AbortController();
+  let current = snapshot();
+
+  function snapshot() {
+    return { roles: [...roles.values()], selectedRoleId, screen, screenParams };
+  }
+
+  function publish() {
+    current = snapshot();
+    for (const listener of subscribers) listener();
+  }
+
+  function update(id, values) {
+    const role = roles.get(id);
+    roles.set(id, { ...role, ...values });
+    publish();
+  }
+
+  function failRequests(roleId) {
+    for (const [id, entry] of pending) {
+      if (entry.roleId !== roleId) continue;
+      pending.delete(id);
+      entry.reject(new Error('角色工作线程已退出'));
+    }
+  }
+
+  const supervisor = createSupervisor(home, {
+    spawnWorker, keepOpen: true,
+    onSpawn({ id }) {
+      if (id === selectedRoleId) subscribeToView();
+    },
+    onMessage(account, message) {
+      const { id } = account;
+      const role = roles.get(id);
+      if (message?.type === 'status') {
+        update(id, { status: message.status, error: message.status.connection.state === 'online' ? null : role.error });
+      } else if (message?.type === 'view' && id === selectedRoleId && message.screen === screen) {
+        const model = message.model || {};
+        const display = screen === 'battle' && !Array.isArray(model.logHistory)
+          ? { ...model, logHistory: [...(role.models.battle?.logHistory || []), ...(model.logs || [])].slice(-100) }
+          : model;
+        update(id, { models: { ...role.models, [screen]: display } });
+      } else if (message?.type === 'reply') {
+        const entry = pending.get(message.id);
+        if (!entry || entry.roleId !== id) return;
+        pending.delete(message.id);
+        if (message.ok) entry.resolve(message.value);
+        else entry.reject(new Error(workerError(account, message.error)));
+      }
+    },
+    onError({ id }, error) {
+      update(id, { error });
+    },
+    onExit({ id }) {
+      update(id, { status: null, models: {} });
+      failRequests(id);
+    },
+  });
+
+  function sendRequest(roleId, body) {
+    if (stopping) return Promise.reject(new Error('正在退出'));
+    const id = randomUUID();
+    return new Promise((resolve, reject) => {
+      pending.set(id, { roleId, resolve, reject });
+      if (supervisor.send(roleId, { ...body, id })) return;
+      pending.delete(id);
+      reject(new Error('角色工作线程尚未就绪'));
+    });
+  }
+
+  function subscribeToView() {
+    if (selectedRoleId !== null) {
+      supervisor.send(selectedRoleId, { type: 'view', screen: VIEW_SCREENS.has(screen) ? screen : null, params: screenParams });
+    }
+  }
+
+  function onSelectRole(id) {
+    if (!roles.has(id) || id === selectedRoleId) return;
+    if (selectedRoleId !== null) supervisor.send(selectedRoleId, { type: 'view', screen: null });
+    selectedRoleId = id;
+    screenParams = screenParams.parent ? { parent: screenParams.parent } : {};
+    publish();
+    subscribeToView();
+  }
+
+  function onNavigate(id, nextScreen, params = {}) {
+    if (id !== selectedRoleId) return;
+    screen = nextScreen;
+    screenParams = params;
+    publish();
+    subscribeToView();
+  }
+
+  async function onAddAccount(values, options = {}) {
+    if (stopping) throw new Error('正在退出');
+    const signal = options.signal ? AbortSignal.any([options.signal, abort.signal]) : abort.signal;
+    let account;
+    try {
+      account = values.linuxdo
+        ? await linuxDoLogin({
+          site: values.site, signal, onAddress: options.onAddress,
+          saveCredentials: (credentials) => addAccount(home, {
+            ...credentials, site: values.site, name: values.name?.trim(), linuxdo: true,
+          }),
+        })
+        : await addAccount(home, { ...values, username: values.username?.trim(), name: values.name?.trim() });
+    } catch (error) {
+      throw new Error(workerError(values, error.message));
+    }
+    const accountView = publicAccount(account);
+    if (!stopping) {
+      update(account.id, { account: accountView });
+      supervisor.add(account);
+      onSelectRole(account.id);
+      if (roles.get(account.id).status?.connection.state === 'failed') {
+        void sendRequest(account.id, { type: 'command', name: 'relogin', args: {} }).catch(() => {});
+      }
+    }
+    return accountView;
+  }
+
+  function stop(code = 0) {
+    if (stopping) return supervisor.done;
+    stopping = true;
+    abort.abort();
+    return supervisor.stop(code);
+  }
+
+  const subscribe = (listener) => {
+    subscribers.add(listener);
+    return () => subscribers.delete(listener);
+  };
+  const getSnapshot = () => current;
+  const callbacks = {
+    onSelectRole, onNavigate, onAddAccount,
+    onInput: (id) => supervisor.send(id, { type: 'input' }),
+    onAction: (id, { name, args }) => sendRequest(id, { type: 'action', name, args }),
+    onCommand: (id, name, args) => sendRequest(id, { type: 'command', name, args }),
+    onQuit: () => stop(),
+  };
+
+  function Session() {
+    const props = useSyncExternalStore(subscribe, getSnapshot);
+    return html`<${ClientApp} ...${props} ...${callbacks} />`;
+  }
+
+  const instance = renderClient(html`<${Session} />`, {
+    stdin: io.stdin, stdout: io.stdout, stderr: io.stderr,
+    interactive: true, alternateScreen: true, exitOnCtrlC: false, incrementalRendering: true,
+  });
+  const terminalExit = instance.waitUntilExit();
+  const interrupt = () => { void stop(130); };
+  const terminate = () => { void stop(143); };
+  io.process.on('SIGINT', interrupt);
+  io.process.on('SIGTERM', terminate);
+  try {
+    for (const account of accounts) supervisor.add(account);
+    const uiExit = terminalExit.then(() => stop(), (error) => {
+      void stop(1);
+      throw error;
+    });
+    const code = await Promise.race([supervisor.done, uiExit]);
+    if (selectedRoleId !== null && selectedRoleId !== preferences.lastRoleId) {
+      atomicWriteSync(preferencesFile, JSON.stringify({ ...preferences, lastRoleId: selectedRoleId }) + '\n');
+    }
+    return code;
+  } finally {
+    io.process.off('SIGINT', interrupt);
+    io.process.off('SIGTERM', terminate);
+    try { await stop(); }
+    finally {
+      instance.unmount();
+      await terminalExit.catch(() => {});
+    }
+  }
+}

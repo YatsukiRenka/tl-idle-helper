@@ -88,7 +88,7 @@ export function openSystemBrowser(address, { platform = process.platform, spawnP
   child.unref?.();
 }
 
-function requestJson(url, { httpsModule = https, timeoutMs = REQUEST_TIMEOUT } = {}) {
+function requestJson(url, { httpsModule = https, timeoutMs = REQUEST_TIMEOUT, signal } = {}) {
   return new Promise((resolve, reject) => {
     let request, settled = false;
     const finish = (error, value) => {
@@ -106,7 +106,7 @@ function requestJson(url, { httpsModule = https, timeoutMs = REQUEST_TIMEOUT } =
       failRequest(new Error('linux.do 登录信息请求超时'));
     }, Math.max(1, timeoutMs));
     try {
-      request = httpsModule.get(url, { timeout: timeoutMs, agent: new Agent() }, (response) => {
+      request = httpsModule.get(url, { timeout: timeoutMs, agent: new Agent(), signal }, (response) => {
         let body = '';
         response.setEncoding('utf8');
         response.on('data', (chunk) => {
@@ -141,13 +141,14 @@ export async function exchangeLinuxDoTicket(ticket, site, {
   siteHosts = SITE_HOSTS,
   httpsModule = https,
   timeoutMs = REQUEST_TIMEOUT,
+  signal,
 } = {}) {
   const host = siteHosts[site];
   if (!host) throw new Error('站点必须是 tl、tl2 或 tl3');
 
   const url = new URL('/api/auth/ticket', `https://${host}`);
   url.searchParams.set('ticket', ticket);
-  const result = await requestJson(url, { httpsModule, timeoutMs });
+  const result = await requestJson(url, { httpsModule, timeoutMs, signal });
   if (!result || typeof result !== 'object' || Array.isArray(result)) {
     throw new Error('linux.do 登录信息响应格式无效');
   }
@@ -177,8 +178,10 @@ export async function receiveLinuxDoLogin({
   saveCredentials = (credentials) => credentials,
   timeoutMs = HANDOFF_TIMEOUT,
   serverFactory = createServer,
+  signal,
 } = {}) {
   if (!SITE_HOSTS[site]) throw new Error('站点必须是 tl、tl2 或 tl3');
+  if (signal?.aborted) throw new Error('已取消');
 
   let accepted = false;
   let timeout;
@@ -219,7 +222,8 @@ export async function receiveLinuxDoLogin({
     void (async () => {
       let password = '';
       try {
-        const credentials = await exchangeTicket(ticket, site);
+        const credentials = await exchangeTicket(ticket, site, { signal });
+        if (signal?.aborted) return;
         if (!credentials || typeof credentials.username !== 'string' || !credentials.username.trim() ||
             typeof credentials.password !== 'string' || !credentials.password) {
           throw new Error('linux.do 登录信息不完整');
@@ -232,6 +236,7 @@ export async function receiveLinuxDoLogin({
         await sendPage(response, 200, SUCCESS_PAGE);
         resolveResult(saved);
       } catch (error) {
+        if (signal?.aborted) return;
         const detail = typeof error === 'string' ? error : error?.message;
         const message = safeMessage(detail, 'linux.do 登录失败', [ticket, password]);
         await sendPage(response, 502, message);
@@ -240,11 +245,14 @@ export async function receiveLinuxDoLogin({
     })();
   });
 
+  const cancel = () => rejectResult(new Error('已取消'));
   try {
     await new Promise((resolve, reject) => {
       server.once('error', reject);
       server.listen(0, '127.0.0.1', resolve);
     });
+    if (signal?.aborted) throw new Error('已取消');
+    signal?.addEventListener('abort', cancel, { once: true });
     const address = server.address();
     const browserAddress = `https://${SITE_HOSTS[site]}/?tl-cli=${address.port}`;
     timeout = setTimeout(() => rejectResult(new Error(LINUXDO_TIMEOUT_MESSAGE)), timeoutMs);
@@ -257,6 +265,7 @@ export async function receiveLinuxDoLogin({
     }
     return await result;
   } finally {
+    signal?.removeEventListener('abort', cancel);
     clearTimeout(timeout);
     await closeServer(server);
   }

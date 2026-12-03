@@ -6,12 +6,27 @@ import { GameConnection, SITE_HOSTS } from './connection.mjs';
 import { atomicWriteSync, fileLogStore, fileStorage, createHost } from './host.mjs';
 import { accountPaths, acquireAccountLock, readAccounts } from './accounts.mjs';
 import { GameState, createPage } from './state.mjs';
+import { ManualActions } from './manual-actions.mjs';
+import { buildGameView, createViewTracker } from './views.mjs';
+import { createAutopilotView } from './autopilot-view.mjs';
+import { createViewPublisher, VIEW_SCREENS } from './view-publisher.mjs';
 
 const { account, home, requireRegisteredAccount } = workerData;
 function redact(value) {
   const text = String(value ?? '');
   const password = String(account?.password ?? '');
   return password ? text.split(password).join('[已隐藏]') : text;
+}
+
+function publicData(value) {
+  if (typeof value === 'string') return redact(value);
+  if (Array.isArray(value)) return value.map(publicData);
+  if (!value || typeof value !== 'object') return value;
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) return value;
+  return Object.fromEntries(Object.entries(value)
+    .filter(([key]) => key !== 'password' && key !== 'sessionToken')
+    .map(([key, child]) => [key, publicData(child)]));
 }
 
 const messageOf = (error) => redact(error instanceof Error ? error.message : error);
@@ -138,6 +153,16 @@ async function runLocked() {
   TLRuntime.useHost(createHost({ storage, site: SITE_HOSTS[account.site], page,
     onExit: (callback) => exitCallbacks.push(callback), reload: requestReload }));
   controller = new HeadlessController({ logStore });
+  const manual = new ManualActions({ state, connection, controller, timeout: workerData.manualTimeoutMs });
+  const manualTasks = new Set();
+  const viewTracker = createViewTracker();
+  const autopilotView = createAutopilotView(controller, logStore);
+  const views = createViewPublisher((screen, params, now, immediate) => {
+    const context = { state, controller, status: status(), now, params, viewTracker, immediate };
+    return screen === 'autopilot' ? autopilotView(context) : buildGameView(screen, context);
+  }, (message) => parentPort.postMessage({ ...message, model: publicData(message.model) }), {
+    onError: (error) => controller.log(`画面更新失败：${messageOf(error)}`, 'warning'),
+  });
   const version = controller.status().version;
   let autostart = account.autostart !== false;
   let connectionStatus = { state: 'connecting', message: '' };
@@ -185,6 +210,7 @@ async function runLocked() {
   const controllerTick = controller.tick.bind(controller);
   controller.tick = async (...args) => {
     monitorPersistence();
+    if (manual.active) manual.input();
     if (persistenceError) {
       if (controller.enabled) controller.pause(`数据保存失败，托管已暂停：${persistenceError}`);
       return;
@@ -392,13 +418,17 @@ async function runLocked() {
   function status() {
     const role = state.character.role, { stage, player, party } = page.battle();
     const recent = role && controller.statsRoleId === role.id ? controller.stats?.summary().recent : null;
+    const hud = controller.hudStatus();
     return {
       connection: connectionStatus,
       role: role ? { id: role.id, name: role.nickname ?? '', level: role.level ?? null, sect: role.sect ?? '',
-        mapId: role.mapId ?? null, mapName: TLPolicy.roleMap(state.character)?.name ?? '' } : null,
+        mapId: role.mapId ?? null, mapName: TLPolicy.roleMap(state.character)?.name ?? '',
+        moneyCopper: TLPolicy.num(role.moneyCopper ?? role.money), yuanbao: TLPolicy.num(role.yuanbao) } : null,
       enabled: controller.enabled,
       busy: controller.busy,
-      reason: controller.hudStatus().reason,
+      reason: hud.reason,
+      pausedBySelf: Boolean(hud.pausedBySelf),
+      manualUntil: controller.manualUntil,
       persistenceError: persistenceError || revocationError || null,
       notice: connection.notice ?? null,
       reloginAt: revocation?.retryAt ?? null,
@@ -411,16 +441,20 @@ async function runLocked() {
 
   function publishStatus() {
     monitorPersistence();
-    const value = status(), serialized = JSON.stringify(value);
+    const value = publicData(status()), serialized = JSON.stringify(value);
     if (serialized === lastStatus) return;
     lastStatus = serialized;
     parentPort.postMessage({ type: 'status', status: value });
   }
 
-  const statusTimer = setInterval(publishStatus, 250);
+  const statusTimer = setInterval(() => {
+    publishStatus();
+    views.update();
+  }, 250);
   connection.addEventListener('socket', ({ detail }) => controller.bridge.attach(detail));
   connection.addEventListener('fresh-login', () => {
     state.resetForLogin();
+    viewTracker.reset();
     pendingRoleSync = false;
   });
   connection.addEventListener('packet', ({ detail }) => {
@@ -439,9 +473,43 @@ async function runLocked() {
       return;
     }
     if (response) sendReducerResponse(response);
+    viewTracker.recordPacket(detail, state, Date.now());
+    manual.receive(detail);
   });
+  let retryStartedAt = 0, retryCount = 0, loggedExtendedRetry = false;
   connection.addEventListener('state', ({ detail }) => {
     const { state: next, message, level } = detail;
+    if (next !== 'online' && connectionStatus.state === 'online') {
+      manual.clearPending('连接已断开，正在等待重连');
+    }
+    if (detail.retrying) {
+      if (!retryStartedAt) {
+        retryStartedAt = Date.now();
+        retryCount = 0;
+        loggedExtendedRetry = false;
+        controller.log('连接中断，正在重试', 'warning');
+      }
+      if (message === '服务器暂时无法连接，每分钟重试' && !loggedExtendedRetry) {
+        loggedExtendedRetry = true;
+        controller.log(message, 'warning');
+      }
+    }
+    if (retryStartedAt && detail.retryAttempt) retryCount += 1;
+    const recoveredRetry = next === 'online' && retryStartedAt > 0;
+    if (recoveredRetry) {
+      const elapsedSeconds = Math.round((Date.now() - retryStartedAt) / 1000);
+      controller.log(`已恢复连接：重试 ${retryCount} 次，用时 ${elapsedSeconds} 秒`, 'success');
+      retryStartedAt = 0;
+      retryCount = 0;
+      loggedExtendedRetry = false;
+    }
+    if (['failed', 'revoked'].includes(next)) {
+      retryStartedAt = 0;
+      retryCount = 0;
+      loggedExtendedRetry = false;
+    }
+    const quietRecovery = detail.retrying || detail.retryAttempt ||
+      retryStartedAt > 0 && next === 'recovering' || recoveredRetry;
     if (next === 'recovering' && connectionStatus.state === 'online') {
       resumeAfterReconnect = controller.enabled || lastOnlineEnabled;
     }
@@ -463,8 +531,10 @@ async function runLocked() {
     if (next !== connectionStatus.state || message !== connectionStatus.message) {
       const displayMessage = persistenceError && next === 'revoked' ? persistenceError : message;
       connectionStatus = { state: next, message: displayMessage };
-      controller.log(displayMessage, level ?? (next === 'online' ? 'success' :
-        ['recovering', 'revoked', 'failed'].includes(next) ? 'warning' : 'info'));
+      if (!quietRecovery) {
+        controller.log(displayMessage, level ?? (next === 'online' ? 'success' :
+          ['recovering', 'revoked', 'failed'].includes(next) ? 'warning' : 'info'));
+      }
     }
     if (next === 'revoked' || next === 'failed') {
       if (controller.enabled || lastOnlineEnabled) resumeAfterRelogin = true;
@@ -604,6 +674,8 @@ async function runLocked() {
 
   async function shutdown() {
     clearInterval(statusTimer);
+    views.select(null);
+    manual.close();
     controller.reloading = true;
     controller.timer.stop();
     clearInterval(controller.logPruneTimer);
@@ -625,6 +697,7 @@ async function runLocked() {
     connection.stop();
     clearTimeout(revocationTimer);
     try {
+      await Promise.all(manualTasks);
       await controller.logReady;
       for (const callback of exitCallbacks) callback();
       await Promise.all(Array.from(controller.logBatches, (batch) => batch.write));
@@ -692,12 +765,34 @@ async function runLocked() {
   }
 
   parentPort.on('message', (request) => {
-    if (request?.type !== 'command') return;
+    if (request?.type === 'input') {
+      if (!quitting && !reloadRequested) manual.input();
+      return;
+    }
+    if (request?.type === 'view') {
+      if (quitting || reloadRequested) return;
+      const { screen, params } = request;
+      if (screen !== null && !VIEW_SCREENS.has(screen)) return;
+      views.select(screen, params && typeof params === 'object' ? params : {});
+      if (screen === 'battle' && state.character.role && connection.state === 'online') {
+        try { connection.send('COMBAT_SYNC', {}); } catch {}
+      }
+      return;
+    }
+    if (request?.type !== 'command' && request?.type !== 'action') return;
     const { id, name, args = {} } = request;
     const reply = (ok, result) => parentPort.postMessage({ type: 'reply', id, ok,
-      ...(ok ? { value: result } : { error: messageOf(result) }) });
+      ...(ok ? { value: publicData(result) } : { error: messageOf(result) }) });
     if (quitting || reloadRequested) {
       reply(false, '工作线程即将退出');
+      return;
+    }
+    if (request.type === 'action') {
+      const task = manual.execute(name, args ?? {})
+        .then((value) => reply(true, value), (error) => reply(false, error))
+        .catch(fatal)
+        .finally(() => manualTasks.delete(task));
+      manualTasks.add(task);
       return;
     }
     if (name === 'quit') quitting = true;

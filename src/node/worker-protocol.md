@@ -4,12 +4,13 @@ Start `worker.mjs` with `workerData: { account, home }`. The worker owns its acc
 
 ## Worker to main
 
-- `{ type: 'status', status }` is a changed snapshot, published at most four times per second. `status` contains `connection: { state, message }`, `role: { id, name, level, sect, mapId, mapName } | null`, `enabled`, `busy`, `reason`, `battle: { stage, party, hpPct, mpPct }`, `rates`, and `version` (the script version). `party` is the member count. HP and MP are whole percentages or `null` when unavailable. The connection states are `connecting`, `login`, `entering`, `online`, `recovering`, `revoked`, `failed`, and `stopped`.
+- `{ type: 'status', status }` is a changed snapshot, published at most four times per second. `status` contains `connection: { state, message }`, `role: { id, name, level, sect, mapId, mapName, moneyCopper, yuanbao } | null`, `enabled`, `busy`, `reason`, `pausedBySelf`, `manualUntil`, `battle: { stage, party, hpPct, mpPct }`, `rates`, and `version` (the script version). `manualUntil` is an epoch millisecond timestamp. `party` is the member count. HP and MP are whole percentages or `null` when unavailable. The connection states are `connecting`, `login`, `entering`, `online`, `recovering`, `revoked`, `failed`, and `stopped`.
 - `status.persistenceError` is a string while a storage, log, or revocation write needs attention, otherwise `null`. A storage or log failure suspends automation. After writes recover, `start` resumes it on request.
 - `status.reloginAt` is the scheduled login time in epoch milliseconds, or `null`. `status.notice` is the current role's pending player notice, or `null`. Use `ackNotice` to acknowledge it explicitly.
 - `rates` is `null` below one minute of sampled wall time. It uses the core's `summary().recent` bucket. The numeric fields are `exp`, `gold` (drops plus sales), `net` (gold less potion costs), `kills`, and `potion` (cost), all per hour. Money is in copper.
 - `{ type: 'log', entry }` carries each new core log entry, including connection transitions. Entry fields are `at` (epoch milliseconds), `time`, `role`, `level`, and `text`. Use this stream for a complete chronological display of connection transitions.
 - `{ type: 'reply', id, ok: true, value }` or `{ type: 'reply', id, ok: false, error }` answers a command. `error` is a string.
+- `{ type: 'view', screen, model }` is a screen-specific model from the active subscription. It is sent once on subscription and again when it changes, at least 250 ms between updates to the same subscription.
 - `{ type: 'fatal', error }` precedes a worker crash when it can report one. The supervisor should also handle worker errors and unexpected exits.
 - `{ type: 'terminal', error }` precedes exit code `77`. Ownership contention and removal from the registry are terminal worker results.
 - `{ type: 'revoked', value }` carries the current revocation or `null` when relogin clears it. The worker also saves revocation to its account directory. A supervisor should pass the last `value` as `workerData.restoredRevocation` on replacement so revocation still holds if a disk write failed.
@@ -36,3 +37,51 @@ Send `{ type: 'command', id, name, args }` with a unique `id` for each pending c
 | `quit` | | Flushes data, leaves the saved running flag alone, replies, then exits with code `0` |
 
 When a full import or online core reload needs a fresh controller, the worker flushes and exits with code `75` if enabled or `76` if paused. Supervisors restart those workers immediately and pass the corresponding `autostart` value. Unexpected exits use crash backoff, which resets after ten continuous minutes online. Exit code `77` ends the worker slot. Once the supervisor is quitting, it does not restart workers.
+
+## Manual play
+
+Send `{ type: 'input' }` on each key press on a game screen. It has no reply. Both input and actions extend `manualUntil` to at least five seconds from receipt.
+
+Send `{ type: 'action', id, name, args }` with a unique reply ID. The normal response envelope has `ok: true` and `value: { ok, message, data }`. The inner `ok` records whether the game accepted the request or, for commands without a reply, whether it was sent. `data` is a small action-specific result or `null`. For battle commands it identifies the next battle frame as the source of confirmation. The worker logs each action result with prefix `手动：`.
+
+The worker checks guards against its current role, inventory and battle frame, and sends only known command types. It consumes a matching response after the state reducer runs, using the server request ID where the browser supplies one. Unkeyed operations consume the next response of that type. The worker uses a 15-second wait where the browser has no response deadline. Read results and character updates go to the subscribed view. Confirmations and quantity prompts are part of the UI before an action is sent.
+
+| Action | Args | Command |
+| --- | --- | --- |
+| `startBattle`, `stopBattle` | | `COMBAT_START`, `COMBAT_STOP` |
+| `queueSkill` | `skillId` | `COMBAT_QUEUE_SKILL` |
+| `travel`, `goToMap` | `mapId` | `ENTER_MAP`. `goToMap` sends `COMBAT_STOP` and waits for idle first if needed. |
+| `monsterDetails` | `mapId` and monster `refs: [{id, category}]` | `GET_MONSTER_TMPL` |
+| `qinhuangBrowse`, `qinhuangStart`, `qinhuangLeave` | | `QINHUANG_COMMAND` with `BROWSE`, `START` or `LEAVE` |
+| `qinhuangCreate` | `mapId`, `enterImmediately` | `QINHUANG_COMMAND` with `CREATE` |
+| `qinhuangJoin` | `partyId` and optional selected `mapId` | `QINHUANG_COMMAND` with `JOIN` |
+| `qinhuangSoloEnter`, `qinhuangSoloBattle` | `mapId` for entry | `ENTER_MAP` or `COMBAT_START` on floor one |
+| `equip`, `takeOff` | `roleEquipId` | `EQUIP_ITEM` |
+| `setEquipmentLock` | `roleEquipId`, `locked`, optional `kind: 'warehouse'` | `SET_EQUIPMENT_LOCK` |
+| `levelUp` | | `LEVEL_UP` |
+| `useItem` | `bagItemId` | `USE_ITEM` |
+| `sellItem`, `deposit`, `withdraw` | `id`, `kind` (gear or stack), `count` for stacks | `SHOP_SELL`, `WAREHOUSE_DEPOSIT`, `WAREHOUSE_WITHDRAW` |
+| `sellBatch` | `roleEquipIds` | `SHOP_SELL_BATCH` |
+| `potionList` | | `GET_POTION_LIST` |
+| `saveSettings` | `hp`, `mp`, `autoSell` | `UPDATE_SETTINGS`, preserving unrelated saved settings |
+| `upgradeHeart` | `id`, `expectedLevel` | `UPGRADE_SKILL` with `upgrade` |
+| `setStance`, `setRageSkill` | Skill `id`. Selecting the current skill clears it. | `UPGRADE_SKILL` with `stance` or `rage` |
+| `upgradeLegacySkill` | `roleSkillId`, `expectedLevel` | Legacy `UPGRADE_SKILL` |
+| `buyShopItem` | `shopItemId`, `count` | `SHOP_BUY` |
+| `sendChat` | `content` and optionally one of `roleEquipId` or `bagItemId` | `CHAT_SEND` in `world` |
+| `onlineList`, `leaderboard` | | `GET_ONLINE_LIST`, `GET_LEADERBOARD` |
+| `playerDetail` | `roleId` | `GET_PLAYER_INFO` |
+
+## Views
+
+Send `{ type: 'view', screen, params }` to replace this worker's subscription. Use `screen: null` to unsubscribe. A worker can be playing or receiving packets without any view subscribed. Parameters are optional and screen-specific. A fresh subscription sends its first model even if the data matches the previous subscription.
+
+- **`battle`**. `map`, `stage`, `partySize`, `battleSeconds`, `rates`, `player`, `party`, `monsters`, `skills`, `buffs`, `logs`, `drops`, and `death`. Unit rows contain identity, level, HP/MP resources (`current`, `max`, `percent`), rage and revival state. Skills carry bar slot, ID, name, level, cooldown seconds, guard state, and queued flag. Buffs and revival deadlines use the latest accepted frame's server clock offset. `logHistory` seeds the last 100 entries on subscription or battle-session change. Subsequent `logs` carry only new entries, and `drops` groups reward rows by receipt. Optional `params.skillOrder` supplies the role's local order of skill IDs.
+- **`maps`**. `currentMapId`, `regions: [{ name, maps }]`. Each map includes level, type, description, entry costs and owned counts, monsters, leaders, bosses, eligibility, and rates where measured. Monster reads update the map's detail rows.
+- **`party`**. Current map, latest `parties` from BROWSE, and `myParty`. Party rows contain ID, leader, floor/map, member count, capacity, started and leader flags, and members when supplied.
+- **`role`**. `profile`, `attributes`, `worn`, `combatPower`, `currentExp`, `upgradeExp`, `canLevelUp`. The profile includes nickname, gender, level, sect, and HP/MP. Attributes include base attack/defence, hit/dodge/critical, and elemental attack, resistance, and resistance-ignore fields. Worn rows carry slot and ordinal for equipment sharing a slot type.
+- **`bag`**. `lists` contains `equipment`, `items`, `materials`, `warehouseEquipment`, and `warehouseItems`. Rows contain item/instance identity, count, price, quality tag, binding, level, enhancement, sockets, inscription, set, appraisal, lock, worn state, and use information. `capacity` carries limits and usage. `settings` holds `hp`, `mp`, `autoSell` and the potion catalogue.
+- **`skills`**. `hearts` with level, cap, upgrade cost and availability, and learned/locked skill rows. `stance`, `rageSkill`, `movementPercent`, and `legacy` describe the role's selected abilities and any pre-heart skills.
+- **`shop`**. `categories` with name and rows, including both category labels, name, item/shop IDs, price, currency type, description and required level.
+- **`social`**. `chat`, `system`, `online`, `leaderboard`, `playerDetail`, and `shareItems`. Histories deduplicate by ID and retain up to 100 rows each. The read-only player detail is projected separately from the signed-in role.
+- **`autopilot`**. `connection`, `enabled`, `busy`, `reason`, `rates`, `log: { entries, cursor }`, `plan` (available while paused), `statistics`, and read-only `config`. Logs are newest first, at most 50 per page. Send `params: { cursor, query, level }` to page or filter. A null or omitted cursor requests the latest page. The returned cursor locates older entries, or is null when there are none. The statistics summary contains current hour, previous hour, today, recent, last 24 hours, and per-map totals.

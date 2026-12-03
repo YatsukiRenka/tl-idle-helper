@@ -138,6 +138,7 @@ export class GameConnection extends EventTarget {
     this.receivedRoleVersion = 0;
     this.channels = new Map();
     this.battleReady = false;
+    this.messagesReadyBefore = false;
     this.retryAttempts = 0;
     this.stopped = true;
     this.terminal = false;
@@ -381,16 +382,19 @@ export class GameConnection extends EventTarget {
 
   _openPrimary(mode) {
     if (this.stopped || this.terminal) return;
+    const retryAttempt = this.retryAttempts > 0;
     this._clearPrimaryTimers();
     this.battleReady = false;
+    this.messagesReadyBefore = false;
     this.localRoleId = null;
     this.receivedRoleVersion = 0;
     this._closeChannels();
 
     if (this.retryAttempts >= this.timings.primaryLimit)
-      this._setState('recovering', '服务器暂时无法连接，每分钟重试', 'warning');
+      this._setState('recovering', '服务器暂时无法连接，每分钟重试', 'warning', { retryAttempt });
     else if (!(mode === 'login' && this.retryAttempts === 0 && this.connectionState === 'connecting'))
-      this._setState('recovering', mode === 'login' ? '正在重新登录' : '正在恢复连接');
+      this._setState('recovering', mode === 'login' ? '正在重新登录' : '正在恢复连接', undefined,
+        { retryAttempt });
 
     let socket;
     try {
@@ -626,6 +630,8 @@ export class GameConnection extends EventTarget {
         this._sendOn(this.primary, 'COMBAT_SYNC', {});
         this._sendOn(this.primary, 'PLAYER_NOTICE_SYNC', {});
         this._sendOn(this.primary, 'GET_ARTIFACT_SKILLS', {});
+        this._sendOn(this.primary, 'CHAT_HISTORY', {});
+        this._sendOn(this.primary, 'SYSTEM_HISTORY', {});
         if (!entryMode) return;
         if (entryMode === 'reconnect') {
           this.recoveryRoleLoaded = true;
@@ -730,7 +736,7 @@ export class GameConnection extends EventTarget {
     const retryDelay = exhausted ? this.timings.primaryExtendedRetry : delay;
     if (!exhausted) this.retryAttempts += 1;
     this._setState('recovering', exhausted ? '服务器暂时无法连接，每分钟重试' : message,
-      exhausted ? 'warning' : level);
+      exhausted ? 'warning' : level, { retrying: true });
     clearTimeout(this.primaryTimer);
     this.primaryTimer = setTimeout(() => {
       this.primaryTimer = null;
@@ -916,7 +922,14 @@ export class GameConnection extends EventTarget {
     channel.requestTimer = null;
     channel.ready = true;
     channel.attempts = 0;
-    if (lane !== 'battle') return;
+    if (lane !== 'battle') {
+      if (this.messagesReadyBefore) {
+        this._sendOn(this.primary, 'CHAT_HISTORY', {});
+        this._sendOn(this.primary, 'SYSTEM_HISTORY', {});
+      }
+      this.messagesReadyBefore = true;
+      return;
+    }
     this.battleReady = true;
     this._sendOn(this.primary, 'COMBAT_SYNC', {});
   }

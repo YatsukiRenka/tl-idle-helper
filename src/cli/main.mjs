@@ -1,28 +1,26 @@
 #!/usr/bin/env node
 
-import { randomUUID } from 'node:crypto';
 import { readFileSync, realpathSync } from 'node:fs';
 import { createInterface } from 'node:readline/promises';
 import { StringDecoder } from 'node:string_decoder';
-import { Worker } from 'node:worker_threads';
 import { parseArgs } from 'node:util';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { addAccount, assertUniqueAccounts, findAccount, readAccounts, removeAccount, selectAccount, setAccount } from '../node/accounts.mjs';
 import { resolveHome } from '../node/home.mjs';
 import { receiveLinuxDoLogin } from './linuxdo.mjs';
+import { createSupervisor } from './supervisor.mjs';
 
 const packageFile = fileURLToPath(new URL('../../package.json', import.meta.url));
 const cliVersion = JSON.parse(readFileSync(packageFile, 'utf8')).version || '0.0.0';
-const workerUrl = new URL('../node/worker.mjs', import.meta.url);
 const sites = new Set(['tl', 'tl2', 'tl3']);
 const optionNames = ['help', 'version', 'site', 'username', 'name', 'yes', 'purge', 'autostart', 'relogin-after', 'linuxdo'];
-const stableOnlineMs = 10 * 60 * 1000;
 
 export function helpText() {
   return `TL挂机助手 CLI ${cliVersion}
 
 用法：
+  tl
   tl accounts list
   tl accounts add [--site tl|tl2|tl3] [--username 账号] [--name 显示名] [--relogin-after 分钟]
   tl accounts add --linuxdo [--site tl|tl2|tl3] [--name 显示名]
@@ -316,123 +314,29 @@ function printWorkerError(stdout, name, text) {
   stdout.write(`${timestamp()} ${name} ! ${String(text).replace(/[\r\n]+/g, ' ')}\n`);
 }
 
-function runWorkers(accounts, home, io, spawnWorker = (options) => new Worker(workerUrl, options)) {
-  return new Promise((resolve) => {
-    const records = accounts.map((account) => ({
-      account,
-      worker: null,
-      restartTimer: null,
-      onlineSince: null,
-      revocation: null,
-      attempt: 0,
-      generation: 0,
-    }));
-    let stopping = false;
-    let signalCount = 0;
-    let exitCode = 0;
-
-    const removeSignalHandlers = () => {
-      io.process.off('SIGINT', handleSignal);
-      io.process.off('SIGTERM', handleSignal);
-    };
-    const finishIfStopped = () => {
-      if (records.some((record) => record.worker || record.restartTimer)) return;
-      removeSignalHandlers();
-      resolve(exitCode);
-    };
-    const scheduleRestart = (record, delay, autostartOverride) => {
-      if (stopping) return finishIfStopped();
-      record.restartTimer = setTimeout(() => {
-        record.restartTimer = null;
-        spawn(record, autostartOverride);
-      }, delay);
-    };
-    const restartAfterCrash = (record) => {
-      const delay = Math.min(300000, 5000 * 2 ** Math.min(record.attempt, 6));
-      record.attempt++;
-      scheduleRestart(record, delay);
-    };
-    const recordOnlineTime = (record, online) => {
-      const now = Date.now();
-      if (record.onlineSince !== null && now - record.onlineSince >= stableOnlineMs) record.attempt = 0;
-      record.onlineSince = online ? (record.onlineSince ?? now) : null;
-    };
-    const spawn = (record, autostartOverride) => {
-      if (stopping) return finishIfStopped();
-      const account = autostartOverride === undefined
-        ? record.account
-        : { ...record.account, autostart: autostartOverride };
-      const generation = ++record.generation;
-      let worker;
-      try {
-        worker = spawnWorker({ workerData: { account, home, requireRegisteredAccount: true,
-          restoredRevocation: record.revocation } });
-      } catch (error) {
-        printWorkerError(io.stdout, accountLabel(record.account), `工作线程启动失败：${error.message}`);
-        return restartAfterCrash(record);
-      }
-      record.worker = worker;
-      let fatalReported = false;
-      worker.on('message', (message) => {
-        if (record.generation !== generation) return;
-        if (message?.type === 'log') printLog(io.stdout, accountLabel(record.account), message.entry);
-        else if (message?.type === 'status') recordOnlineTime(record, message.status.connection.state === 'online');
-        else if (message?.type === 'revoked') record.revocation = message.value;
-        else if (message?.type === 'fatal' || message?.type === 'terminal') {
-          fatalReported = true;
-          printWorkerError(io.stdout, accountLabel(record.account), message.error || '工作线程发生错误');
-        }
-      });
-      worker.on('error', (error) => {
-        if (record.generation === generation) {
-          fatalReported = true;
-          printWorkerError(io.stdout, accountLabel(record.account), `工作线程错误：${error.message}`);
-        }
-      });
-      worker.once('exit', (code) => {
-        if (record.generation !== generation) return;
-        record.worker = null;
-        recordOnlineTime(record, false);
-        if (stopping) return finishIfStopped();
-
-        if (code === 77) {
-          if (!fatalReported) printWorkerError(io.stdout, accountLabel(record.account), '工作线程结束');
-          exitCode = 1;
-          return finishIfStopped();
-        }
-
-        if (code === 75 || code === 76) {
-          scheduleRestart(record, 0, code === 75);
-          return;
-        }
-
-        if (!fatalReported) printWorkerError(io.stdout, accountLabel(record.account), `工作线程退出（代码 ${code}）`);
-        restartAfterCrash(record);
-      });
-    };
-    const handleSignal = (signal) => {
-      signalCount++;
-      if (signalCount > 1) io.process.exit(128 + (signal === 'SIGTERM' ? 15 : 2));
-      stopping = true;
-      exitCode = 128 + (signal === 'SIGTERM' ? 15 : 2);
-      for (const record of records) {
-        clearTimeout(record.restartTimer);
-        record.restartTimer = null;
-        if (record.worker) {
-          try {
-            record.worker.postMessage({ type: 'command', id: randomUUID(), name: 'quit', args: {} });
-          } catch {
-            // The exit event will settle the worker slot.
-          }
-        }
-      }
-      finishIfStopped();
-    };
-
-    io.process.on('SIGINT', handleSignal);
-    io.process.on('SIGTERM', handleSignal);
-    for (const record of records) spawn(record);
+async function runWorkers(accounts, home, io, spawnWorker) {
+  const supervisor = createSupervisor(home, {
+    spawnWorker,
+    onMessage(account, message) {
+      if (message?.type === 'log') printLog(io.stdout, accountLabel(account), message.entry);
+    },
+    onError(account, message) { printWorkerError(io.stdout, accountLabel(account), message); },
   });
+  let signalCount = 0;
+  function handleSignal(signal) {
+    const code = 128 + (signal === 'SIGTERM' ? 15 : 2);
+    if (++signalCount > 1) io.process.exit(code);
+    void supervisor.stop(code);
+  }
+  io.process.on('SIGINT', handleSignal);
+  io.process.on('SIGTERM', handleSignal);
+  try {
+    for (const account of accounts) supervisor.add(account);
+    return await supervisor.done;
+  } finally {
+    io.process.off('SIGINT', handleSignal);
+    io.process.off('SIGTERM', handleSignal);
+  }
 }
 
 async function runCommand(home, selectors, values, io, spawnWorker) {
@@ -450,7 +354,7 @@ export async function main(args = process.argv.slice(2), io = {
   stderr: process.stderr,
   process,
   env: process.env,
-}, { linuxDoLogin = receiveLinuxDoLogin, spawnWorker } = {}) {
+}, { linuxDoLogin = receiveLinuxDoLogin, spawnWorker, renderClient } = {}) {
   try {
     const { values, positionals } = parseCommandLine(args);
     if (values.help) {
@@ -462,8 +366,16 @@ export async function main(args = process.argv.slice(2), io = {
       return 0;
     }
     if (!positionals.length) {
-      io.stdout.write(`${helpText()}\n`);
-      return 0;
+      rejectUnexpectedOptions(values, new Set());
+      if (!io.stdin.isTTY || !io.stdout.isTTY) {
+        io.stdout.write(`${helpText()}\n`);
+        return 2;
+      }
+      const home = resolveHome(io.env);
+      const accounts = await readAccounts(home);
+      assertUniqueAccounts(accounts);
+      const { runClient } = await import('./client.mjs');
+      return await runClient(accounts, home, io, { linuxDoLogin, spawnWorker, renderClient });
     }
 
     const [command, ...argsAfterCommand] = positionals;

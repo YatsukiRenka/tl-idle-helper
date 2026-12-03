@@ -155,10 +155,13 @@ function duplicateAccountError({ site, username }) {
 
 export function assertUniqueAccounts(accounts) {
   const seen = new Set();
+  const ids = new Set();
   for (const account of accounts) {
     const key = accountKey(account);
     if (seen.has(key)) throw duplicateAccountError(account);
+    if (account.id != null && ids.has(account.id)) throw new Error(`重复账号 ID：${account.id}`);
     seen.add(key);
+    if (account.id != null) ids.add(account.id);
   }
 }
 

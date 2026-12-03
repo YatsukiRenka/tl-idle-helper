@@ -116,6 +116,36 @@ function initialCharacter() {
   };
 }
 
+function initialSocial() {
+  return { chat: [], system: [], online: [], leaderboard: [], playerInfo: null };
+}
+
+function mergeMessages(current, incoming, historyFirst = false) {
+  const existing = Array.isArray(current) ? current : [];
+  const received = Array.isArray(incoming) ? incoming : incoming == null ? [] : [incoming];
+  const combined = historyFirst ? [...received, ...existing] : [...existing, ...received];
+  const messages = [];
+  const indexes = new Map();
+
+  for (const message of combined) {
+    const id = message && typeof message === 'object' ? message.id ?? message.notificationId : null;
+    if (id == null) {
+      messages.push(message);
+      continue;
+    }
+
+    const index = indexes.get(id);
+    if (index === undefined) {
+      indexes.set(id, messages.length);
+      messages.push(message);
+    } else {
+      messages[index] = message;
+    }
+  }
+
+  return messages.slice(-100);
+}
+
 function normalizeCapacity(value) {
   const capacity = { ...DEFAULT_CAPACITY };
   for (const key of Object.keys(capacity)) {
@@ -522,6 +552,12 @@ function snapshotMutableState(state, data) {
     latestBattleFrame: state.latestBattleFrame,
     battleSessionId: state.battleSessionId,
     battleSequence: state.battleSequence,
+    battleReceivedAt: state.battleReceivedAt,
+    serverTimeOffset: state.serverTimeOffset,
+    social: { ...state.social },
+    qinhuang: { ...state.qinhuang },
+    monsterTemplates: new Map(state.monsterTemplates),
+    potionTemplates: [...state.potionTemplates],
     isLoaded: state.isLoaded,
     potionServerTime: state.potionServerTime,
     pendingPotionUses: { ...state.pendingPotionUses },
@@ -540,6 +576,13 @@ function restoreMutableState(state, snapshot) {
   state.latestBattleFrame = snapshot.latestBattleFrame;
   state.battleSessionId = snapshot.battleSessionId;
   state.battleSequence = snapshot.battleSequence;
+  state.battleReceivedAt = snapshot.battleReceivedAt;
+  state.serverTimeOffset = snapshot.serverTimeOffset;
+  state.social = snapshot.social;
+  state.qinhuang = snapshot.qinhuang;
+  state.monsterTemplates = snapshot.monsterTemplates;
+  state.potionTemplates = snapshot.potionTemplates;
+  state.potionList = state.potionTemplates;
   state.isLoaded = snapshot.isLoaded;
   state.potionServerTime = snapshot.potionServerTime;
   state.pendingPotionUses = snapshot.pendingPotionUses;
@@ -552,6 +595,13 @@ export class GameState {
     this.latestBattleFrame = null;
     this.battleSessionId = null;
     this.battleSequence = null;
+    this.battleReceivedAt = 0;
+    this.serverTimeOffset = 0;
+    this.social = initialSocial();
+    this.qinhuang = { parties: [], myParty: null };
+    this.monsterTemplates = new Map();
+    this.potionTemplates = [];
+    this.potionList = this.potionTemplates;
     this.isLoaded = false;
     this.autoSort = autoSort;
     this.potionServerTime = 0;
@@ -579,6 +629,13 @@ export class GameState {
     this.latestBattleFrame = null;
     this.battleSessionId = null;
     this.battleSequence = null;
+    this.battleReceivedAt = 0;
+    this.serverTimeOffset = 0;
+    this.social = initialSocial();
+    this.qinhuang = { parties: [], myParty: null };
+    this.monsterTemplates.clear();
+    this.potionTemplates = [];
+    this.potionList = this.potionTemplates;
     this.isLoaded = false;
     this.potionServerTime = 0;
     this.pendingPotionUses = {};
@@ -756,9 +813,93 @@ export class GameState {
     return { type: 'SHOP_SELL_BATCH', payload: { roleEquipIds: candidates.map((item) => item.id) } };
   }
 
+  autoSalePreview() {
+    const settings = autoSaleSettings(this.character.role);
+    const equipped = this.character.equipments.filter((item) => item.isEquipped);
+    const candidates = this.character.equipments.filter((item) =>
+      qualifiesForAutoSale(item, settings, this.character.gemInfos, equipped));
+    return {
+      roleEquipIds: candidates.map((item) => item.id),
+      count: candidates.length,
+      proceeds: candidates.reduce((total, item) => total + (item.equipTmpl?.price ?? 0), 0),
+    };
+  }
+
   receive(packet) {
     if (!packet || typeof packet !== 'object') return undefined;
     const { type, data } = packet;
+
+    if (type === 'CHAT_HISTORY_RESPONSE') {
+      if (Array.isArray(data))
+        this.social.chat = mergeMessages(this.social.chat, data, true);
+      return undefined;
+    }
+    if (type === 'CHAT_BROADCAST') {
+      this.social.chat = mergeMessages(this.social.chat, data);
+      return undefined;
+    }
+    if (type === 'SYSTEM_HISTORY_RESPONSE') {
+      if (Array.isArray(data))
+        this.social.system = mergeMessages(this.social.system, data, true);
+      return undefined;
+    }
+    if (type === 'SYSTEM_MSG') {
+      const row = typeof data === 'string' ? { content: data }
+        : data && typeof data === 'object' && !Array.isArray(data) ? data : {};
+      const message = {
+        ...row,
+        ...((row.id ?? packet.id ?? packet.notificationId) != null ? { id: row.id ?? packet.id ?? packet.notificationId } : {}),
+        ...((row.eventType ?? packet.eventType) != null ? { eventType: row.eventType ?? packet.eventType } : {}),
+        ...((row.occurredAt ?? packet.occurredAt ?? packet.time) != null
+          ? { occurredAt: row.occurredAt ?? packet.occurredAt ?? packet.time } : {}),
+        ...((row.content ?? row.text ?? row.message ?? packet.message) != null
+          ? { content: row.content ?? row.text ?? row.message ?? packet.message } : {}),
+        ...((row.message ?? packet.message) != null ? { message: row.message ?? packet.message } : {}),
+        ...((row.itemLinkStart ?? packet.itemLinkStart) != null
+          ? { itemLinkStart: row.itemLinkStart ?? packet.itemLinkStart } : {}),
+        ...((row.itemData ?? packet.itemData) != null ? { itemData: row.itemData ?? packet.itemData } : {}),
+      };
+      this.social.system = mergeMessages(this.social.system, message);
+      return undefined;
+    }
+    if (type === 'GET_ONLINE_LIST_RESPONSE') {
+      this.social.online = packet.success && Array.isArray(data) ? data : [];
+      return undefined;
+    }
+    if (type === 'GET_LEADERBOARD_RESPONSE') {
+      this.social.leaderboard = packet.success && Array.isArray(data) ? data : [];
+      return undefined;
+    }
+    if (type === 'GET_PLAYER_INFO_RESPONSE') {
+      if (packet.success && data) this.social.playerInfo = data;
+      return undefined;
+    }
+    if (type === 'GET_POTION_LIST_RESPONSE') {
+      if (packet.success && Array.isArray(data)) {
+        this.potionTemplates = data;
+        this.potionList = this.potionTemplates;
+      }
+      return undefined;
+    }
+    if (type === 'GET_MONSTER_TMPL_RESPONSE') {
+      if (packet.success && Array.isArray(data)) {
+        for (const entry of data) {
+          if (entry?.mapId == null || entry.id == null || !entry.category || !entry.template) continue;
+          const key = `${entry.mapId}:${entry.category}:${entry.id}`;
+          this.monsterTemplates.set(key, { ...entry.template, drops: entry.drops });
+        }
+      }
+      return undefined;
+    }
+    if (type === 'QINHUANG_RESPONSE') {
+      if (packet.success && data) {
+        this.qinhuang = {
+          parties: data.parties ?? this.qinhuang.parties,
+          myParty: data.myParty ?? this.qinhuang.myParty,
+        };
+      }
+      return undefined;
+    }
 
     if (type === 'COMBAT_STATE') {
       if (!packet.success || !data) return undefined;
@@ -774,6 +915,8 @@ export class GameState {
       this.battleSessionId = data.sessionId;
       this.battleSequence = data.sequence;
       this.latestBattleFrame = ownFrame;
+      this.battleReceivedAt = Date.now();
+      this.serverTimeOffset = Number.isFinite(data.serverTime) ? this.battleReceivedAt - data.serverTime : 0;
       return undefined;
     }
     if (type === 'COMBAT_REWARD') {
@@ -804,6 +947,10 @@ export class GameState {
         if (Array.isArray(data)) this.updateEquipments(data);
         else this.setCharacterData(data);
       }
+      return undefined;
+    }
+    if (type === 'SET_EQUIPMENT_LOCK_RESPONSE') {
+      if (packet.success && data) this.setCharacterData(data);
       return undefined;
     }
     if (type === 'SHOP_SELL_RESPONSE') {
