@@ -2,10 +2,11 @@ import React, { useState } from 'react';
 import { Box, Text } from 'ink';
 import htm from 'htm';
 import { TLPolicy } from '../core/policy.mjs';
+import { itemDetailLines } from './item-detail.mjs';
 import { useScreenInput } from './ui.mjs';
 import { MouseTarget, Panel, Selectable, SubTabs, listMove, useActionBarDividers, useFocusZone, useListWindow,
   useRequestFocus, useRowMenu, useScreenActions, useScreenCursor, useStaticPanelScroll, useZoneFocus } from './ui-layout.mjs';
-import { displayWidth, qualityName, truncateDisplay, wrapDisplay } from './ui-format.mjs';
+import { displayWidth, qualityName, truncateDisplay } from './ui-format.mjs';
 
 const html = htm.bind(React.createElement);
 
@@ -24,7 +25,8 @@ function costText(row, count = 1) {
 }
 
 function canPurchase(row) {
-  return row?.purchasable !== false && Number(row?.type) !== 24 && row?.category2 !== '发型图';
+  return row?.purchasable !== false && Number(row?.type) !== 24
+    && !['发型图', '时装店'].includes(row?.category2);
 }
 
 function buyAction(row) {
@@ -76,29 +78,36 @@ export function ShopScreen({ model = {}, columns = 76, rows: terminalRows = 18, 
   columns = Math.max(20, Number(columns) || 76);
   terminalRows = Math.max(5, Number(terminalRows) || 18);
   const [categoryIndex, setCategoryIndex] = useScreenCursor('shop-category', 0);
+  const [category2Positions, setCategory2Positions] = useScreenCursor('shop-category2', {});
   const [rowPositions, setRowPositions] = useScreenCursor('shop-rows', {});
-  const selectedIndex = rowPositions[categoryIndex] ?? 0;
+  const categories = model.categories || [];
+  const selectedCategory = categories[Math.min(categoryIndex, Math.max(0, categories.length - 1))] || null;
+  const allRows = selectedCategory?.rows || [];
+  const category2Names = [...new Set(allRows.map((row) => row.category2 || '其他'))];
+  const category2Index = Math.min(category2Positions[categoryIndex] ?? 0, Math.max(0, category2Names.length - 1));
+  const category2Name = category2Names[category2Index] || '全部';
+  const categoryRows = allRows.filter((row) => !category2Names.length || (row.category2 || '其他') === category2Name);
+  const rowPositionKey = `${categoryIndex}:${category2Name}`;
+  const selectedIndex = rowPositions[rowPositionKey] ?? rowPositions[categoryIndex] ?? 0;
   const setSelectedIndex = (nextValue) => setRowPositions((positions) => {
-    const current = positions[categoryIndex] ?? 0;
+    const storedPositions = positions && typeof positions === 'object' ? positions : {};
+    const current = storedPositions[rowPositionKey] ?? storedPositions[categoryIndex] ?? 0;
     const next = typeof nextValue === 'function' ? nextValue(current) : nextValue;
-    return { ...positions, [categoryIndex]: next };
+    return { ...storedPositions, [rowPositionKey]: next };
   });
   const [query, setQuery] = useState('');
   const [filtering, setFiltering] = useState(false);
   const requestFocus = useRequestFocus();
   const openRowMenu = useRowMenu();
   const rowsFocused = useZoneFocus('shop-rows');
-  const categories = model.categories || [];
-  const selectedCategory = categories[Math.min(categoryIndex, Math.max(0, categories.length - 1))] || null;
-  const allRows = selectedCategory?.rows || [];
-  const rows = visibleRows(allRows, query);
+  const rows = visibleRows(query ? allRows : categoryRows, query);
   const activeIndex = Math.min(selectedIndex, Math.max(0, rows.length - 1));
   const selected = rows[activeIndex] || null;
-  const categoryPanelRows = filtering ? 3 : 2;
+  const categoryPanelRows = filtering ? 4 : 3;
   const pageSize = Math.max(1, terminalRows - categoryPanelRows - 4);
   const { start, end } = useListWindow(rows.length, activeIndex, pageSize);
   const pageRows = rows.slice(start, end);
-  const totalItems = categories.reduce((total, category) => total + (category.rows?.length || 0), 0);
+  const totalItems = query ? allRows.length : categoryRows.length;
 
   React.useEffect(() => {
     if (!rowsFocused && filtering) setFiltering(false);
@@ -107,6 +116,16 @@ export function ShopScreen({ model = {}, columns = 76, rows: terminalRows = 18, 
   function changeCategory(index) {
     if (!categories.length) return;
     setCategoryIndex(Math.max(0, Math.min(categories.length - 1, index)));
+    setQuery('');
+    setFiltering(false);
+  }
+
+  function changeCategory2(index) {
+    if (!category2Names.length) return;
+    setCategory2Positions((positions) => ({
+      ...positions,
+      [categoryIndex]: Math.max(0, Math.min(category2Names.length - 1, index)),
+    }));
     setQuery('');
     setFiltering(false);
   }
@@ -166,16 +185,15 @@ export function ShopScreen({ model = {}, columns = 76, rows: terminalRows = 18, 
   const contentRows = Math.max(2, terminalRows - categoryPanelRows);
   const listColumns = Math.max(22, Math.floor(columns * 0.58));
   const detailColumns = Math.max(22, columns - listColumns);
-  const detail = selected ? [
-    selected.category2 && selected.category2 !== categoryName ? `分类 ${selected.category2}` : '',
-    `类型 ${typeName(selected)}  等级要求 Lv${selected.reqLevel ?? '—'}`,
-    `单价 ${costText(selected)}`,
-    selected.description || '',
-    canPurchase(selected) ? '' : (selected.unavailableReason || '下一版本提供'),
-  ].filter(Boolean).flatMap((line) => wrapDisplay(line, detailColumns - 1)) : [];
-  const scroll = useStaticPanelScroll('shop-detail', detail.length, contentRows - 2);
+  const detail = selected ? itemDetailLines({
+    ...selected,
+    kind: 'shop',
+    typeName: typeName(selected),
+    level: selected.reqLevel ?? null,
+  }, { width: Math.max(10, detailColumns - 1) }) : [];
+  const scroll = useStaticPanelScroll('shop-detail', detail.length, contentRows - 1);
   useFocusZone('shop-detail', { order: 2, staticPanel: true, onKey: scroll.onKey });
-  React.useEffect(() => { scroll.setStart(0); }, [selected?.id]);
+  React.useEffect(() => { scroll.setStart(0); }, [selected?.id, category2Name]);
   useActionBarDividers(listColumns - 1);
   const itemMenu = (row) => {
     if (!canPurchase(row)) return [{ key: 'Enter', label: `购买 ${row.name}`,
@@ -184,12 +202,15 @@ export function ShopScreen({ model = {}, columns = 76, rows: terminalRows = 18, 
   };
 
   return html`<${Box} flexDirection="column" flexGrow=${1}>
-    <${Panel} title=${`商店 · ${categoryName} · ${totalItems} 件 · ${rows.length ? `${activeIndex + 1}/${rows.length}` : `0/${rows.length}`}${filtering ? ` · 搜索 /${query}█` : query ? ` · 搜索 ${query}` : ''}`}
-      zone="shop-categories" columns=${columns} rows=${categoryPanelRows} joinTop joinBottom>
+    <${Panel} title=${`商店 · ${categoryName} · ${category2Name} · ${totalItems} 件 · ${rows.length ? `${activeIndex + 1}/${rows.length}` : `0/${rows.length}`}${filtering ? ` · 搜索 /${query}█` : query ? ` · 搜索 ${query}` : ''}`}
+      zone=${['shop-category1', 'shop-category2']} columns=${columns} rows=${categoryPanelRows} joinTop joinBottom>
       <${SubTabs} labels=${categories.length
         ? categories.map((category, index) => ({ label: category.name, key: index + 1 }))
           : [{ label: '暂无商品分类', key: '' }]}
-        active=${categoryIndex} onSelect=${changeCategory} columns=${columns - 2} zone="shop-categories" order=${-100} />
+        active=${categoryIndex} onSelect=${changeCategory} columns=${columns - 2} zone="shop-category1" order=${-100} />
+      <${SubTabs} labels=${category2Names.map((name) => ({ label: name, key: '' }))}
+        active=${category2Index} onSelect=${changeCategory2}
+        columns=${columns - 2} zone="shop-category2" order=${-90} primary=${false} />
       ${filtering ? html`<${Text} color="yellow" wrap="truncate-end">输入筛选 · Enter 完成 · Esc 取消</${Text}>` : null}
     </${Panel}>
     <${Box} flexDirection="row" flexGrow=${1} height=${contentRows}>
@@ -215,7 +236,6 @@ export function ShopScreen({ model = {}, columns = 76, rows: terminalRows = 18, 
         <${MouseTarget} flexDirection="column" flexGrow=${1} overflow="hidden" onClick=${() => requestFocus('shop-detail')}
           onWheel=${(delta) => scroll.setStart((value) => value + delta)}>
           ${selected ? html`<${React.Fragment}>
-            <${Text} bold wrap="truncate-end">${selected.name}</${Text}>
             ${detail.slice(scroll.start, scroll.end).map((line, index) => html`
               <${Text} key=${scroll.start + index} wrap="truncate-end">${line}</${Text}>`)}
           </${React.Fragment}>` : html`<${Text} dimColor>当前分类暂无商品</${Text}>`}

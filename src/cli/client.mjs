@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import React, { useSyncExternalStore } from 'react';
@@ -10,6 +10,7 @@ import { VIEW_SCREENS } from '../node/view-publisher.mjs';
 import { createSupervisor, workerError } from './supervisor.mjs';
 import { createTerminalMouse } from './terminal-mouse.mjs';
 import { ClientApp } from './ui.mjs';
+import { normalizeConfigImportPath } from './config-import.mjs';
 
 const html = htm.bind(React.createElement);
 
@@ -255,15 +256,25 @@ export async function runClient(accounts, home, io, { linuxDoLogin, spawnWorker,
     onPreparing: (id, active) => supervisor.send(id, { type: 'preparing', active }),
     onAction: (id, { name, args }) => sendRequest(id, { type: 'action', name, args }),
     onCommand: async (id, name, args = {}) => {
-      if (name !== 'importConfig' || typeof args.path !== 'string')
+      if (!['previewConfigImport', 'importConfig'].includes(name) || typeof args.path !== 'string')
         return sendRequest(id, { type: 'command', name, args });
+      const filePath = normalizeConfigImportPath(args.path);
       let file;
       try {
-        file = readFileSync(args.path, 'utf8');
+        file = readFileSync(filePath, 'utf8');
       } catch (error) {
         throw new Error(`读取配置文件失败：${error.message}`, { cause: error });
       }
-      const result = await sendRequest(id, { type: 'command', name, args: { file, overwriteSettings: true } });
+      const hash = createHash('sha256').update(file).digest('hex');
+      if (name === 'previewConfigImport') {
+        const preview = await sendRequest(id, { type: 'command', name, args: { file } });
+        return { ...preview, fileName: path.basename(filePath), previewHash: hash };
+      }
+      if (args.previewHash && args.previewHash !== hash)
+        throw new Error('配置文件在预览后已变化，请重新预览');
+      const result = await sendRequest(id, { type: 'command', name, args: {
+        file, overwriteSettings: true, sourceFileName: args.sourceFileName || path.basename(filePath),
+      } });
       return { ...result, message: result?.reloading ? '已导入全量配置，正在重启工作线程' : '配置已导入' };
     },
     onQuit: () => stop(),

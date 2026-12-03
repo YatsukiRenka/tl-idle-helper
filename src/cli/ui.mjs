@@ -11,7 +11,7 @@ import { AutopilotScreen } from './screens/autopilot.mjs';
 import { UiOverlay, helpPageSize, helpRows } from './ui-overlays.mjs';
 import { displayWidth, formatLargeNumber, formatMoney, truncateDisplay } from './ui-format.mjs';
 import { ActionBarDividersContext, findMouseTarget, FocusContext, HoverContext, MouseContext, MouseLayer, MouseTarget, Panel,
-  ScreenActionsContext, Selectable, SubTabs, listMove, useFocusZone, useListWindow } from './ui-layout.mjs';
+  ScreenActionsContext, Selectable, SubTabs, listMove, useFocusZone, useListWindow, useRequestFocus } from './ui-layout.mjs';
 import { actionMatches, ActionBar, RowMenu, runButton, useClientFocus } from './ui-navigation.mjs';
 import { sectName } from '../node/names.mjs';
 
@@ -196,7 +196,7 @@ function preparingRole(overlay) {
   return null;
 }
 
-function ScreenContent({ screen, model, status, params, roleId, overlayOpen, columns, rows, onAction, onPreview, onCommand, onNavigate, onToast }) {
+function ScreenContent({ screen, model, status, params, roleId, overlayOpen, columns, rows, onAction, onPreview, onCommand, onNavigate, onToast, onRequestImport }) {
   const Component = SCREEN_COMPONENTS[screen];
   useFocusZone('content', { main: true, staticPanel: true, enabled: !Component });
   if (!Component) {
@@ -206,7 +206,8 @@ function ScreenContent({ screen, model, status, params, roleId, overlayOpen, col
     </${Panel}>`;
   }
   return html`<${Component} model=${model ?? {}} status=${status} params=${params} roleId=${roleId} overlayOpen=${overlayOpen} columns=${columns} rows=${rows}
-    onAction=${onAction} onPreview=${onPreview} onCommand=${onCommand} onNavigate=${onNavigate} onToast=${onToast} />`;
+    onAction=${onAction} onPreview=${onPreview} onCommand=${onCommand} onNavigate=${onNavigate} onToast=${onToast}
+    onRequestImport=${onRequestImport} />`;
 }
 
 function Roster({ roles, selectedRoleId, onSelectRole, onAdd, rows, columns, wide }) {
@@ -220,9 +221,7 @@ function Roster({ roles, selectedRoleId, onSelectRole, onAdd, rows, columns, wid
     else onSelectRole(roles[index].account.id);
   };
   const focused = useFocusZone('roster', { order: -1000, onKey: (_input, key) => {
-    const next = listMove(cursor, roles.length + 1, {
-      ...key, upArrow: key.upArrow || (!wide && key.leftArrow), downArrow: key.downArrow || (!wide && key.rightArrow),
-    }, Math.max(1, rows - 4));
+    const next = listMove(cursor, roles.length + 1, key, Math.max(1, rows - 4));
     if (next !== undefined) select(next);
     else if (key.return) activate(cursor);
     else return false;
@@ -265,11 +264,12 @@ function Roster({ roles, selectedRoleId, onSelectRole, onAdd, rows, columns, wid
 }
 
 function ScreenTabs({ active, columns, onNavigate, joinTop }) {
+  const requestFocus = useRequestFocus();
   return html`<${Panel} title="页签" zone="tabs" columns=${columns} rows=${2} joinTop=${joinTop}
     topLeftGlyph=${joinTop ? undefined : '┬'} joinBottom>
     <${SubTabs} labels=${SCREEN_TABS.map(({ label }) => ({ label }))}
       active=${SCREEN_TABS.findIndex(({ id }) => id === active)} columns=${columns - 2} zone="tabs" order=${-900}
-      onSelect=${(index) => onNavigate(SCREEN_TABS[index].id)} />
+      onSelect=${(index) => onNavigate(SCREEN_TABS[index].id)} onLeftBoundary=${() => requestFocus('roster')} />
   </${Panel}>`;
 }
 
@@ -484,7 +484,7 @@ export function ClientApp({
   }, [closeOverlay, setOverlay]);
 
   const sendAction = React.useCallback(async (action) => {
-    closeOverlay();
+    if (!action.keepOverlay) closeOverlay();
     const targetRoleId = action.roleId ?? roleIdRef.current;
     const args = action.args || {};
     try {
@@ -492,10 +492,10 @@ export function ClientApp({
         ? await onCommand(targetRoleId, action.name, args)
         : await onAction(targetRoleId, { name: action.name, args });
       const message = result?.message || (result?.ok === false ? '操作失败' : '操作已发送');
-      toast(message, result?.ok === false ? 'warning' : 'success');
+      if (!action.silent) toast(message, result?.ok === false ? 'warning' : 'success');
       return result;
     } catch (error) {
-      toast(sanitizeError(error), 'warning');
+      if (!action.silent) toast(sanitizeError(error), 'warning');
       return { ok: false, message: sanitizeError(error) };
     }
   }, [closeOverlay, onAction, onCommand, toast]);
@@ -525,9 +525,26 @@ export function ClientApp({
 
   const requestCommand = React.useCallback((name, args = {}, options = {}) => {
     const descriptor = { kind: 'command', name, args, ...options };
-    if (descriptor.confirm) confirmOrSend(descriptor);
-    else void sendAction(descriptor);
+    if (descriptor.confirm) return confirmOrSend(descriptor);
+    return sendAction(descriptor);
   }, [confirmOrSend, sendAction]);
+
+  const beginConfigImport = React.useCallback((targetRoleId = roleIdRef.current) => {
+    const target = roles.find((role) => String(role.account?.id) === String(targetRoleId));
+    if (!target) {
+      toast('没有可导入配置的角色', 'warning');
+      return;
+    }
+    requestAction({
+      kind: 'command', name: 'importConfig', roleId: targetRoleId,
+      input: {
+        kind: 'text', title: '导入配置', label: '网页版导出文件路径', maxLength: 4096,
+        validate: (value) => value.trim() ? '' : '请输入文件路径',
+        build: (value) => ({ path: value.trim() }),
+        configPreview: true,
+      },
+    });
+  }, [requestAction, roles, toast]);
 
   const connection = selectedRole?.status?.connection?.state;
   const buttons = React.useMemo(() => {
@@ -576,8 +593,29 @@ export function ClientApp({
       return;
     }
     const args = buildInputArgs(active.input, active.value, active.action.args || {});
+    if (active.input.configPreview) {
+      const importToken = `${Date.now()}-${Math.random()}`;
+      setOverlay({ ...active, busy: true, importToken, error: '' });
+      void (async () => {
+        const preview = await requestCommand('previewConfigImport', args, {
+          roleId: active.action.roleId, silent: true, keepOverlay: true,
+        });
+        if (overlayRef.current?.importToken !== importToken) return;
+        if (preview?.ok === false) {
+          setOverlay({ ...overlayRef.current, busy: false, error: preview.message });
+          return;
+        }
+        const action = {
+          ...active.action,
+          args: { ...args, previewHash: preview.previewHash, sourceFileName: preview.fileName },
+          input: undefined,
+        };
+        setOverlay({ type: 'configPreview', action, preview, roleName: roleLabel(selectedRole) });
+      })();
+      return;
+    }
     confirmOrSend({ ...active.action, args });
-  }, [confirmOrSend]);
+  }, [confirmOrSend, requestCommand, roleLabel, selectedRole]);
 
   const submitAccount = React.useCallback(async () => {
     const active = overlayRef.current;
@@ -675,15 +713,7 @@ export function ClientApp({
         if (active.logVisible === logVisible) toggleLog();
         else toast('目标已变化，请重新选择', 'warning');
       } else if (selected.id === 'import-config') {
-        requestAction({
-          kind: 'command', name: 'importConfig', confirmTitle: '导入配置',
-          input: {
-            kind: 'text', title: '导入配置', label: '用户脚本导出文件路径',
-            validate: (value) => value.trim() ? '' : '请输入文件路径',
-            build: (value) => ({ path: value.trim() }),
-          },
-          confirm: ({ path }) => `将配置文件 ${path} 导入 ${roleLabel(selectedRole)}？\n文件中的设置会覆盖对应的现有设置。`,
-        });
+        beginConfigImport(active.roleId);
       } else {
         closeOverlay();
         const latest = buttons.find((button) => button.binding === selected.id);
@@ -799,7 +829,24 @@ export function ClientApp({
       }
       return true;
     }
+    if (active.type === 'configPreview') {
+      if (key.escape) {
+        closeOverlay();
+      } else if (key.return) {
+        const role = roles.find((entry) => String(entry.account?.id) === String(active.action.roleId));
+        const roleName = role ? roleLabel(role) : active.roleName;
+        const { format, fileName, roles: importedRoles } = active.preview;
+        const roleSummary = importedRoles?.length ? `角色 ${importedRoles.join('、')}` : '文件未记录角色';
+        setOverlay({
+          type: 'confirm', title: '确认导入配置',
+          text: `将 ${format}「${fileName}」导入 ${roleName}？\n${roleSummary}。文件中的设置会覆盖对应的现有设置。`,
+          action: active.action,
+        });
+      }
+      return true;
+    }
     if (active.type === 'input') {
+      if (active.busy) return true;
       if (key.return) {
         submitInput();
         return true;
@@ -1063,6 +1110,8 @@ export function ClientApp({
     } else if (active?.type === 'confirm') {
       setOverlay({ ...active, selected: index });
       handleOverlayKey('', { return: true });
+    } else if (active?.type === 'configPreview') {
+      handleOverlayKey('', index === 0 ? { return: true } : { escape: true });
     }
   };
   const clock = formatClock(now);
@@ -1099,7 +1148,8 @@ export function ClientApp({
                 status=${selectedRole?.status} params=${screenParams} roleId=${roleId}
                 overlayOpen=${overlayOpen} columns=${screenColumns} rows=${contentRows}
                 onAction=${requestAction} onPreview=${previewAction}
-                onCommand=${requestCommand} onNavigate=${navigate} onToast=${toast} />
+                onCommand=${requestCommand} onNavigate=${navigate} onToast=${toast}
+                onRequestImport=${() => beginConfigImport()} />
               </${ActionBarDividersContext.Provider}>
             </${Box}>
             ${!overlay || rowMenu ? html`<${ActionBar} buttons=${buttons} buttonIndex=${buttonIndex}

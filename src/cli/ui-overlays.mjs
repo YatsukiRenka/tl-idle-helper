@@ -92,10 +92,33 @@ export function UiOverlay({ overlay, columns, rows, joinBottom, wide, onRow, onW
     </${React.Fragment}>`);
   }
 
+  if (overlay.type === 'configPreview') {
+    const preview = overlay.preview || {};
+    const roles = Array.isArray(preview.roles) && preview.roles.length ? preview.roles.join('、') : '未记录';
+    const exportedAt = Number.isFinite(preview.exportedAt)
+      ? new Date(preview.exportedAt).toLocaleString('zh-CN', { hour12: false }) : '未记录';
+    const fields = [
+      ['文件', preview.fileName || '未知文件'],
+      ['格式', preview.format || '未知'],
+      ['角色', roles],
+      ['导出时间', exportedAt],
+      ['导出站点', preview.site || '未记录'],
+      ['目标站点', preview.targetSite || '未记录'],
+    ];
+    return card('配置文件内容', html`<${React.Fragment}>
+      ${fields.map(([label, value]) => html`<${Text} key=${label} wrap="truncate-end">${`${label}：${value}`}</${Text}>`)}
+      <${Box} gap=${1}>
+        <${Selectable} selected onClick=${() => onRow(0)}>［Enter 继续确认］</${Selectable}>
+        <${Selectable} onClick=${() => onRow(1)}>［Esc 取消］</${Selectable}>
+      </${Box}>
+    </${React.Fragment}>`);
+  }
+
   if (overlay.type === 'input') {
     return card(overlay.input.title || '输入', html`<${React.Fragment}>
       <${Text}>${overlay.input.label || '内容'}</${Text}>
       <${Selectable} selected width=${width}>${overlay.value || '▏'}</${Selectable}>
+      ${overlay.busy ? html`<${Text} color="yellow">正在读取并预览配置文件…</${Text}>` : null}
       ${overlay.error ? html`<${Text} color="yellow">${overlay.error}</${Text}>` : null}
       ${hints('Enter 确认　Esc 取消')}
     </${React.Fragment}>`);

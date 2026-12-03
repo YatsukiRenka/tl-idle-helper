@@ -35,7 +35,8 @@ Send `{ type: 'command', id, name, args }` with a unique `id` for each pending c
 | `getConfig`, `exportConfig` | | Current plain configuration object |
 | `setConfig` | `config` | Normalized saved configuration |
 | `exportFull` | | Userscript-compatible `tl-autopilot-full` object |
-| `importConfig` | `file` as JSON text or an object. Optional `choices: { settings, records }` with lists of role IDs for full-import overwrites. Optional `overwriteSettings: true` opts the command caller into applying matching full-export role settings when `choices` is omitted. | Updated plain config or `{ reloading: true }` for a full import |
+| `previewConfigImport` | `file` as JSON text or an object | Import format, role IDs, exported time, source host, and target account site without changing storage |
+| `importConfig` | `file` as JSON text or an object. Optional `choices: { settings, records }` with lists of role IDs for full-import overwrites. Optional `overwriteSettings: true` opts the command caller into applying matching full-export role settings when `choices` is omitted. Optional `sourceFileName` records the imported filename per role. | Updated plain config or `{ reloading: true }` for a full import |
 | `quit` | | Flushes data, leaves the saved running flag alone, replies, then exits with code `0` |
 
 When a full import or online core reload needs a fresh controller, the worker flushes and exits with code `75` if enabled or `76` if paused. Supervisors restart those workers immediately and pass the corresponding `autostart` value. Unexpected exits use crash backoff, which resets after ten continuous minutes online. Exit code `77` ends the worker slot. Once the supervisor is quitting, it does not restart workers.

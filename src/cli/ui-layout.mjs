@@ -262,10 +262,14 @@ export function findMouseTarget(targets, event, layer) {
   return hit;
 }
 
-export function SubTabs({ labels, active, onSelect, columns = Infinity, zone, order = -100, primary = true }) {
+export function SubTabs({ labels, active, onSelect, onLeftBoundary, columns = Infinity, zone, order = -100, primary = true }) {
   const cursor = Math.max(0, Math.min(active, labels.length - 1));
   useFocusZone(zone, { order, primary, onKey: (_input, key) => {
     let index;
+    if (key.leftArrow && cursor === 0 && onLeftBoundary) {
+      onLeftBoundary();
+      return true;
+    }
     if (key.leftArrow) index = Math.max(0, cursor - 1);
     if (key.rightArrow) index = Math.min(labels.length - 1, cursor + 1);
     if (key.home) index = 0;

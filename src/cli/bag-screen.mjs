@@ -5,7 +5,8 @@ import { TLPolicy } from '../core/policy.mjs';
 import { useScreenInput } from './ui.mjs';
 import { MouseTarget, Panel, Selectable, SubTabs, listMove, useFocusZone, useListWindow,
   useActionBarDividers, useRequestFocus, useRowMenu, useScreenActions, useScreenCursor, useStaticPanelScroll } from './ui-layout.mjs';
-import { displayWidth, qualityName, truncateDisplay, wrapDisplay } from './ui-format.mjs';
+import { displayWidth, qualityName, truncateDisplay } from './ui-format.mjs';
+import { itemDetailLines, parseGemSlots } from './item-detail.mjs';
 
 const html = htm.bind(React.createElement);
 
@@ -20,25 +21,8 @@ const BAG_TABS = [
 const BAG_VIEWS = [...BAG_TABS, ['settings', '设置', 'g']];
 
 const SORT_OPTIONS = ['名称', '等级', '品质', '价格'];
-const ATTRIBUTE_NAMES = {
-  hp: '气血', mp: '内力', ext_atk: '外攻', extAtk: '外攻', int_atk: '内攻', intAtk: '内攻',
-  ext_def: '外防', extDef: '外防', int_def: '内防', intDef: '内防', precision: '命中', avoidance: '闪避',
-  crit_rate: '会心', critRate: '会心', crit_def: '会防', critDef: '会防', ice_atk: '冰攻', iceAtk: '冰攻',
-  fire_atk: '火攻', fireAtk: '火攻', poison_atk: '毒攻', poisonAtk: '毒攻', holy_atk: '玄攻', holyAtk: '玄攻',
-  ice_def: '冰抗', iceDef: '冰抗', fire_def: '火抗', fireDef: '火抗', poison_def: '毒抗', poisonDef: '毒抗',
-  holy_def: '玄抗', holyDef: '玄抗', ice_ignore_def: '忽略冰抗', iceIgnoreDef: '忽略冰抗',
-  fire_ignore_def: '忽略火抗', fireIgnoreDef: '忽略火抗', poison_ignore_def: '忽略毒抗', poisonIgnoreDef: '忽略毒抗',
-  holy_ignore_def: '忽略玄抗', holyIgnoreDef: '忽略玄抗',
-};
-
 function money(value) {
   return TLPolicy.coins(Number(value) || 0);
-}
-
-function parseGemSlots(item) {
-  if (Array.isArray(item.gems)) return item.gems;
-  if (Array.isArray(item.gemSlots)) return item.gemSlots;
-  return [];
 }
 
 function occupiedGemCount(item) {
@@ -76,88 +60,6 @@ function itemActionReason(item, action) {
 
 function isPrintablePaste(input) {
   return Boolean(input) && !/[\u0000-\u001f\u007f]/u.test(input);
-}
-
-function attributeText(value) {
-  if (Array.isArray(value)) return value.map((entry) => {
-    if (!entry || typeof entry !== 'object') return String(entry);
-    const name = entry.label || ATTRIBUTE_NAMES[entry.key] || entry.key || entry.name;
-    if (name && entry.value != null && typeof entry.value !== 'object') return `${name} +${entry.value}`;
-    return attributeText(entry.attributes || entry.effects || {});
-  }).filter(Boolean).join('  ');
-  if (!value || typeof value !== 'object') return String(value ?? '');
-  const entries = [];
-  for (const [group, attributes] of Object.entries(value)) {
-    if (['id', 'level', 'upgradeExp', 'upgradeEXP', 'upgrade_exp'].includes(group)) continue;
-    if (Array.isArray(attributes)) {
-      entries.push(attributeText(attributes));
-      continue;
-    }
-    if (attributes && typeof attributes === 'object' && !Array.isArray(attributes)) {
-      for (const [name, amount] of Object.entries(attributes)) {
-        if (['id', 'level', 'upgradeExp', 'upgradeEXP', 'upgrade_exp'].includes(name)) continue;
-        if (amount == null || typeof amount === 'object') continue;
-        entries.push(`${ATTRIBUTE_NAMES[name] || name} +${amount}`);
-      }
-    } else if (attributes != null) entries.push(`${ATTRIBUTE_NAMES[group] || group} +${attributes}`);
-  }
-  return entries.join('  ');
-}
-
-function summaryText(value) {
-  if (value == null || value === false || value === '') return '';
-  if (typeof value === 'string' || typeof value === 'number') return String(value);
-  if (Array.isArray(value)) return value.map(summaryText).filter(Boolean).join('，');
-  const parts = [];
-  if (value.name) parts.push(value.name);
-  if (value.effects) parts.push(attributeText(value.effects));
-  if (value.tiers) parts.push(value.tiers.map((tier) => attributeText(tier.effects || tier)).filter(Boolean).join('；'));
-  if (!parts.length) parts.push(attributeText(value));
-  return parts.filter(Boolean).join(' · ');
-}
-
-function tooltipLines(item) {
-  if (!item) return [];
-  const quality = qualityName(item);
-  const lines = [
-    `${item.name || '未知物品'}${quality ? `  ${quality}品质` : ''}`,
-    ...(item.combatScoreText ? [item.combatScoreText] : []),
-    ...(item.combatScoreTooltip ? [item.combatScoreTooltip] : []),
-    `${item.typeName ? `类型 ${item.typeName}  ` : ''}等级要求 Lv${item.level ?? '—'}  数量 ${item.count ?? 1}  ${item.bound ? '已绑定' : '未绑定'}`,
-    `价格 ${money(item.price)}`,
-  ];
-  if (item.slotName || item.subTypeName) lines.push([item.slotName, item.subTypeName].filter(Boolean).join('  '));
-  if (item.description) lines.push(String(item.description));
-  const useEffect = summaryText(item.useEffect).trim();
-  if (useEffect) lines.push(`使用效果 ${useEffect}`);
-  if (item.attributes && Object.keys(item.attributes).length) {
-    lines.push(`属性 ${attributeText(item.attributes)}`);
-  }
-  if (Number(item.enhance) > 0) lines.push(`强化 +${item.enhance}`);
-  if (item.starLevel) lines.push(`星级 ${item.starLevel}`);
-  const gems = parseGemSlots(item);
-  if (gems.length) {
-    for (const [index, hole] of gems.entries()) {
-      const state = Number(hole?.state ?? hole?.hole ?? hole);
-      const gem = hole?.gem;
-      if (hole?.present === true || state > 0) {
-        lines.push(`${index + 1}孔 已镶嵌 ${gem?.name || '宝石'}`);
-        if (gem?.attributes) lines.push(`${gem.name || '宝石'} ${attributeText(gem.attributes)}`);
-      } else if (state === 0 || hole?.open === true) {
-        lines.push(`${index + 1}孔 空孔`);
-      } else if (state === -1 || hole?.open === false) {
-        lines.push(`${index + 1}孔 未打孔`);
-      }
-    }
-  }
-  if (item.inscription) lines.push(`铭刻 ${summaryText(item.inscription) || '已铭刻'}`);
-  if (item.setBonus || item.set) lines.push(`套装 ${summaryText(item.setBonus || item.set)}`);
-  if (item.appraisalDetails || item.appraisal) lines.push(`鉴定 ${summaryText(item.appraisalDetails) || (item.appraisal ? '已鉴定' : '')}`);
-  if (item.artifactSkills) lines.push(`神器技能 ${summaryText(item.artifactSkills)}`);
-  if (item.craftingInfo) lines.push(`打造 ${summaryText(item.craftingInfo)}`);
-  if (item.locked) lines.push('装备已锁定');
-  if (item.worn) lines.push('已穿戴');
-  return lines;
 }
 
 function countInput(title, item, makeArgs) {
@@ -354,13 +256,13 @@ export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onActio
   const selected = items[activeIndex] || null;
   const detailExpanded = detailId !== null;
   const headerRows = 3;
-  const splitLeftWidth = tab === 'settings' ? Math.floor(columns / 2) : Math.floor(columns * 0.56);
+  const splitLeftWidth = Math.floor(columns * 0.5);
   const listPanelWidth = splitLeftWidth;
   const detailPanelWidth = columns - splitLeftWidth;
   const contentPanelRows = Math.max(2, rows - headerRows);
   useActionBarDividers(splitLeftWidth - 1);
   const detailWidth = Math.max(8, detailPanelWidth - 4);
-  const fullDetailLines = selected ? tooltipLines(selected).flatMap((line) => wrapDisplay(line, detailWidth)) : [];
+  const fullDetailLines = selected ? itemDetailLines(selected, { width: detailWidth }) : [];
   const detailCapacity = Math.max(1, contentPanelRows - 1);
   const showDetailPageStatus = detailExpanded && fullDetailLines.length > detailCapacity;
   const detailTextCapacity = Math.max(1, detailCapacity - Number(showDetailPageStatus));
@@ -368,7 +270,7 @@ export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onActio
   const visibleDetailLines = fullDetailLines.slice(detailScroll.start, detailScroll.end);
   const detailHasMore = detailScroll.end < fullDetailLines.length;
   const renderedDetailLines = visibleDetailLines.map((line, index) =>
-    detailHasMore && index === visibleDetailLines.length - 1
+    detailHasMore && !showDetailPageStatus && index === visibleDetailLines.length - 1
       ? truncateDisplay(`${line}…`, detailWidth)
       : truncateDisplay(line, detailWidth));
   const detailStatus = `详情 ${detailScroll.start + 1}-${detailScroll.end}/${fullDetailLines.length}`;
@@ -896,10 +798,13 @@ export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onActio
           if (Number(item.count ?? 1) > 1) metadata.push(`×${item.count}`);
           if (item.scoreLabel) metadata.push(item.scoreLabel);
           const prefix = `${index === activeIndex ? '› ' : '  '}${markedIds.has(item.id) ? '*' : ''}`;
-          const metaText = metadata.join(' ');
           const rowWidth = Math.max(1, listPanelWidth - 2);
-          const nameWidth = Math.max(1, rowWidth - displayWidth(prefix) - displayWidth(metaText) - 1);
-          const rowText = `${prefix}${truncateDisplay(item.name || '未知物品', nameWidth)} ${metaText}`;
+          const nameWidth = Math.min(7, Math.max(1, rowWidth - displayWidth(prefix) - 2));
+          const metadataWidth = Math.max(1, rowWidth - displayWidth(prefix) - nameWidth - 1);
+          const metaText = truncateDisplay(metadata.join(' '), metadataWidth);
+          const fittedNameWidth = Math.max(nameWidth,
+            rowWidth - displayWidth(prefix) - displayWidth(metaText) - 1);
+          const rowText = `${prefix}${truncateDisplay(item.name || '未知物品', fittedNameWidth)} ${metaText}`;
           return html`<${Selectable} key=${String(item.id)} zone="bag-list" width=${rowWidth}
             selected=${index === activeIndex} hint=${`查看${item.name || '物品'}详情`}
             onRightClick=${() => {

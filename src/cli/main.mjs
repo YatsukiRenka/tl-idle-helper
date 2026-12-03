@@ -11,6 +11,7 @@ import { addAccount, assertUniqueAccounts, findAccount, readAccounts, removeAcco
 import { resolveHome } from '../node/home.mjs';
 import { LINUXDO_USERSCRIPT_URL, receiveLinuxDoLogin } from './linuxdo.mjs';
 import { createSupervisor, workerError } from './supervisor.mjs';
+import { normalizeConfigImportPath } from './config-import.mjs';
 
 const packageFile = fileURLToPath(new URL('../../package.json', import.meta.url));
 const cliVersion = JSON.parse(readFileSync(packageFile, 'utf8')).version || '0.0.0';
@@ -208,6 +209,10 @@ function accountLabel(account) {
   return singleLine(account.name || account.username);
 }
 
+function writeImportHint(io) {
+  io.stdout.write('可用 tl accounts import <名称> <文件> 导入网页版配置。\n');
+}
+
 function accountLine(account) {
   return `${accountLabel(account)}  ${singleLine(account.site)}  ${singleLine(account.username)}  ${singleLine(account.id)}`;
 }
@@ -258,6 +263,7 @@ async function addAccountCommand(home, values, io, linuxDoLogin) {
     account = login?.account || login;
     if (login?.message) {
       io.stdout.write(`${login.message} ${accountLabel(account)}：${account.site} ${account.username}\n`);
+      writeImportHint(io);
       return;
     }
   } else {
@@ -267,6 +273,7 @@ async function addAccountCommand(home, values, io, linuxDoLogin) {
   }
   const result = values.linuxdo ? '已保存账号' : '已添加账号';
   io.stdout.write(`${result} ${accountLabel(account)}（${account.site}，${account.username}）\n`);
+  writeImportHint(io);
 }
 
 async function setAccountCommand(home, positionals, values, io) {
@@ -313,7 +320,8 @@ async function removeAccountCommand(home, positionals, values, io) {
 async function importAccountCommand(home, positionals, values, io, spawnImportWorker) {
   rejectUnexpectedOptions(values, new Set());
   if (positionals.length !== 2) throw new Error('用法：tl accounts import <名称|id> <file>');
-  const [selector, filePath] = positionals;
+  const [selector, rawFilePath] = positionals;
+  const filePath = normalizeConfigImportPath(rawFilePath);
   const account = await findAccount(home, selector);
   if (!account) throw new Error(`找不到账号：${selector}`);
 
@@ -325,7 +333,8 @@ async function importAccountCommand(home, positionals, values, io, spawnImportWo
   }
 
   const worker = spawnImportWorker({ workerData: {
-    account, home, requireRegisteredAccount: true, importOnly: { file, overwriteSettings: true },
+    account, home, requireRegisteredAccount: true,
+    importOnly: { file, overwriteSettings: true, sourceFileName: path.basename(filePath) },
   } });
   const result = await new Promise((resolve, reject) => {
     let settled = false;

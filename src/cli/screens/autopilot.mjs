@@ -164,10 +164,32 @@ function RatesPanel({ model, status, columns, rows }) {
   </${Panel}>`;
 }
 
-function StatusPanel({ model, status, columns, rows }) {
-  return html`<${Box} flexDirection="row" width=${columns} height=${rows}>
-    <${StatusSnapshot} model=${model} status=${status} columns=${Math.floor(columns / 2)} rows=${rows} />
-    <${RatesPanel} model=${model} status=${status} columns=${columns - Math.floor(columns / 2)} rows=${rows} />
+function ConfigImportPanel({ configImport, columns, rows, onRequestImport, topDividers = [] }) {
+  const hasImport = Boolean(configImport?.fileName);
+  const importedAt = configImport?.exportedAt ?? configImport?.at;
+  const timeLabel = Number.isFinite(importedAt)
+    ? new Date(importedAt).toLocaleString('zh-CN', { hour12: false }) : '时间未记录';
+  const importedLine = truncateDisplay(`配置来自网页版导出（${timeLabel}，${configImport?.fileName || '未知文件'}）`, columns - 4);
+  return html`<${Panel} title=${hasImport ? '网页版配置' : '从网页版导入配置'} columns=${columns} rows=${rows} joinTop joinBottom topDividers=${topDividers}>
+    ${hasImport ? html`<${Text} wrap="truncate-end">${importedLine}</${Text}>` : html`<${Box} flexDirection="column">
+      <${Text} wrap="truncate-end">浏览器中打开 TL挂机助手面板 → 系统 → 设置 → 导出全量配置或导出精简配置</${Text}>
+      <${MouseTarget} width=${columns - 2} hint="输入浏览器导出的配置文件路径" onClick=${onRequestImport}>
+        <${Text} wrap="truncate-end">托管按 ［i 导入配置］ 后输入路径（支持引号、~、拖入路径）</${Text}>
+      </${MouseTarget}>
+    </${Box}>`}
+  </${Panel}>`;
+}
+
+function StatusPanel({ model, status, columns, rows, onRequestImport }) {
+  const guideRows = model.configImport ? 3 : 4;
+  const statusRows = Math.max(1, rows - guideRows);
+  return html`<${Box} flexDirection="column" width=${columns} height=${rows}>
+    <${Box} flexDirection="row" width=${columns} height=${statusRows}>
+      <${StatusSnapshot} model=${model} status=${status} columns=${Math.floor(columns / 2)} rows=${statusRows} />
+      <${RatesPanel} model=${model} status=${status} columns=${columns - Math.floor(columns / 2)} rows=${statusRows} />
+    </${Box}>
+    <${ConfigImportPanel} configImport=${model.configImport} columns=${columns} rows=${guideRows}
+      onRequestImport=${onRequestImport} topDividers=${[Math.floor(columns / 2) - 1]} />
   </${Box}>`;
 }
 
@@ -399,7 +421,7 @@ function StatisticsPanel({ statistics, columns, rows }) {
   </${Box}>`;
 }
 
-function SettingsPanel({ config, columns, rows }) {
+function SettingsContent({ config, columns, rows }) {
   const groups = configGroups(config);
   const [selectedGroup, setSelectedGroup] = useScreenCursor('settings-group', 0);
   const group = groups[selectedGroup];
@@ -453,6 +475,16 @@ function SettingsPanel({ config, columns, rows }) {
   </${Box}>`;
 }
 
+function SettingsPanel({ model, columns, rows, onRequestImport }) {
+  const guideRows = model.configImport ? 3 : 4;
+  const settingsRows = Math.max(1, rows - guideRows);
+  return html`<${Box} flexDirection="column" width=${columns} height=${rows}>
+    <${SettingsContent} config=${model.config} columns=${columns} rows=${settingsRows} />
+    <${ConfigImportPanel} configImport=${model.configImport} columns=${columns} rows=${guideRows}
+      onRequestImport=${onRequestImport} topDividers=${[Math.max(22, Math.floor(columns * 0.34)) - 1]} />
+  </${Box}>`;
+}
+
 export function actions(model = {}, status = model.status) {
   const enabled = Boolean(status?.enabled ?? model.enabled);
   return [
@@ -462,20 +494,20 @@ export function actions(model = {}, status = model.status) {
 }
 
 export function AutopilotScreen({ model = {}, status, params = {}, columns = 80, rows = 24,
-  onCommand = () => {}, onNavigate = () => {}, onToast = () => {} }) {
+  onCommand = () => {}, onNavigate = () => {}, onToast = () => {}, onRequestImport = () => {} }) {
   const [section, setSection] = useScreenCursor('section', 'status');
   const liveStatus = status || model.status || {};
   const enabled = Boolean(liveStatus.enabled ?? model.enabled);
   const currentIndex = SECTIONS.findIndex(([id]) => id === section);
   const sectionLabel = SECTIONS[currentIndex]?.[1] || '状态';
-  const actionDivider = section === 'status' || section === 'statistics'
-    ? Math.floor(columns / 2) - 1
-    : section === 'settings' ? Math.max(22, Math.floor(columns * 0.34)) - 1 : undefined;
+  const actionDivider = section === 'statistics' ? Math.floor(columns / 2) - 1 : undefined;
   useActionBarDividers(...(actionDivider === undefined ? [] : [actionDivider]));
   const screenActions = actions(model, liveStatus).map((entry) => ({
     ...entry,
     run: () => { void onCommand(entry.name, entry.args); },
   }));
+  if (!model.configImport && ['status', 'settings'].includes(section))
+    screenActions.push({ key: 'i', label: '导入配置', run: () => onRequestImport() });
   useScreenActions(screenActions);
   useScreenInput((input, key) => {
     if (/^[1-5]$/.test(input)) {
@@ -493,12 +525,14 @@ export function AutopilotScreen({ model = {}, status, params = {}, columns = 80,
 
   const contentRows = Math.max(2, rows - 2);
   let content;
-  if (section === 'status') content = html`<${StatusPanel} model=${model} status=${liveStatus} columns=${columns} rows=${contentRows} />`;
+  if (section === 'status') content = html`<${StatusPanel} model=${model} status=${liveStatus}
+    columns=${columns} rows=${contentRows} onRequestImport=${onRequestImport} />`;
   else if (section === 'log') content = html`<${LogPanel} model=${model} params=${params} onNavigate=${onNavigate}
     columns=${columns} rows=${contentRows} />`;
   else if (section === 'plan') content = html`<${PlanPanel} plan=${model.plan} columns=${columns} rows=${contentRows} />`;
   else if (section === 'statistics') content = html`<${StatisticsPanel} statistics=${model.statistics} columns=${columns} rows=${contentRows} />`;
-  else content = html`<${SettingsPanel} config=${model.config} columns=${columns} rows=${contentRows} />`;
+  else content = html`<${SettingsPanel} model=${model} columns=${columns} rows=${contentRows}
+    onRequestImport=${onRequestImport} />`;
 
   return html`<${Box} flexDirection="column" width=${columns} height=${rows}>
     <${Panel} title=${`托管 · ${sectionLabel}`} zone="autopilot-sections" columns=${columns} rows=${2} joinTop joinBottom>

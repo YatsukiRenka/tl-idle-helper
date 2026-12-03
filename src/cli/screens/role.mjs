@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Box, Text } from 'ink';
 import htm from 'htm';
 import { useScreenInput } from '../ui.mjs';
+import { itemDetailLines } from '../item-detail.mjs';
 import { MouseTarget, Panel, Selectable, SubTabs, listMove, useFocusZone, useListWindow,
   useActionBarDividers, useRequestFocus, useRowMenu, useScreenActions, useScreenCursor,
   useStaticPanelScroll } from '../ui-layout.mjs';
@@ -35,10 +36,6 @@ const ATTRIBUTE_NAMES = new Map(Object.entries({
   holyIgnoreDef: '忽略玄抗', holy_ignore_def: '忽略玄抗',
 }));
 
-const ATTRIBUTE_SECTIONS = [
-  ['base', '基础'], ['random', '随机'], ['appraisal', '鉴定'], ['item', '物品'],
-];
-
 function sectName(value) {
   return SECT_NAMES.get(String(value ?? '')) || (typeof value === 'string' && /[\u3400-\u9fff]/u.test(value) ? value : '—');
 }
@@ -64,33 +61,6 @@ function equipmentLabel(item) {
   const enhance = Number(item.enhance || 0);
   const quality = qualityName(item);
   return `${item.name || '未知装备'}${quality ? ` [${quality}]` : ''}${enhance ? ` +${enhance}` : ''}${item.locked ? ' · 已锁' : ''}`;
-}
-
-function itemAttributeLines(attributes = {}) {
-  return ATTRIBUTE_SECTIONS.flatMap(([section, label]) => {
-    const records = attributes[section] || [];
-    if (!Array.isArray(records)) return [];
-    const values = records.flatMap((record) => {
-      if (!record || typeof record !== 'object') return [];
-      const name = record.label || ATTRIBUTE_NAMES.get(record.key) || '';
-      const value = valueText(record.value);
-      return name && value && value !== '—' ? [`${name} +${value}`] : [];
-    });
-    return values.length ? [`${label}  ${values.join(' · ')}`] : [];
-  });
-}
-
-function gemSlotText(slot, index) {
-  const prefix = `孔${index + 1}`;
-  if (slot?.present) {
-    const gem = slot.gem;
-    const stats = (gem?.attributes || []).map((entry) => {
-      const value = valueText(entry.value);
-      return entry.label && value ? `${entry.label}+${value}` : '';
-    }).filter(Boolean).join(' · ');
-    return `${prefix} 已镶嵌 · ${gem?.name || '宝石资料未加载'}${stats ? ` · ${stats}` : ''}`;
-  }
-  return `${prefix} ${slot?.locked ? '未打孔' : '空孔'}`;
 }
 
 function genderName(value) {
@@ -180,21 +150,8 @@ export function CharacterScreen({ model = {}, status, onAction = () => {}, onToa
     wrapDisplay(`${label}  ${valueText(value)}`, rightWidth - 1));
   const attributeContent = attributeLines.length ? attributeLines : ['暂无属性'];
   const attributeScroll = useStaticPanelScroll('role-attributes', attributeContent.length, listCapacity);
-  const itemStats = itemAttributeLines(item?.attributes);
-  const gems = Array.isArray(item?.gems) ? item.gems : [];
-  const setName = item?.set?.name || (typeof item?.setBonus === 'string' ? item.setBonus : item?.setBonus?.name);
-  const itemQuality = qualityName(item);
-  const detailRows = item ? [
-    `${item.name || '未知装备'}${itemQuality ? ` · ${itemQuality}` : ''} · Lv${item.level ?? '—'}`,
-    `强化 +${item.enhance ?? 0} · ${item.appraisal ? '已鉴定' : '未鉴定'}`,
-    ...(item.combatScoreText ? [item.combatScoreText] : []),
-    ...(item.combatScoreTooltip ? [item.combatScoreTooltip] : []),
-    ...gems.map((slot, index) => gemSlotText(slot, index)),
-    ...(item.inscription ? [`铭刻 ${typeof item.inscription === 'string' ? item.inscription : '已铭刻'}`] : []),
-    ...(setName ? [`套装 ${setName}`] : []),
-    ...itemStats,
-    ...(item.locked ? ['已锁定'] : []),
-  ].flatMap((line) => wrapDisplay(line, rightWidth - 1)) : [];
+  const detailRows = item ? itemDetailLines({ ...item, isEquipment: item.isEquipment ?? true,
+    slotType: item.slotType ?? selectedRow?.slotType }, { width: rightWidth - 1 }) : [];
   const detailContent = detailRows.length ? detailRows : ['暂无穿戴装备'];
   const detailScroll = useStaticPanelScroll('role-equipment-detail', detailContent.length, listCapacity);
   const moveEquipment = (input, key) => {

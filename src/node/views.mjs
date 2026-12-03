@@ -155,7 +155,7 @@ function attributeRows(value) {
       ? rawValue.value ?? rawValue.amount : rawValue;
     if (typeof attributeValue === 'object' || attributeValue == null || attributeValue === '') return [];
     const numericValue = Number(attributeValue);
-    const label = rawLabel || (key ? ATTRIBUTE_LABELS[key] : '');
+    const label = key ? ATTRIBUTE_LABELS[key] || rawLabel : rawLabel;
     if (!label) return [];
     return [{ key: key || undefined, label, value: Number.isFinite(numericValue) ? numericValue : String(attributeValue) }];
   });
@@ -183,7 +183,7 @@ function gemSlots(item, character) {
         id: gem.id,
         name: gem.name || gem.itemTmpl?.name || gem.itemName || '',
         quality: gem.quality ?? gem.itemTmpl?.quality ?? null,
-        level: gem.level ?? gem.gemLevel ?? null,
+        level: gem.level ?? gem.gemLevel ?? gem.itemTmpl?.gemLevel ?? null,
         attributes: gemAttributes(gem),
         description: gem.descTpl || gem.itemTmpl?.descTpl || '',
       } : null,
@@ -194,13 +194,49 @@ function gemSlots(item, character) {
 function equipmentSet(item, character) {
   const templateId = item?.tmplId ?? item?.equipTmpl?.id;
   if (templateId == null) return null;
-  const set = array(character?.equipSets).find((row) => array(row.equipTmplIds).includes(templateId));
+  const set = array(character?.equipSets).find((row) =>
+    array(parseJson(row.equipTmplIds, [])).some((id) => Number(id) === Number(templateId)));
   if (!set) return null;
+  const templateIds = [...new Set(array(parseJson(set.equipTmplIds, []))
+    .map(Number).filter(Number.isFinite))];
+  const equipments = array(character?.equipments);
+  const templateFor = (id) => getMapValue(character?.allEquipTemplates, id) ||
+    equipments.find((equipment) => Number(equipment.tmplId ?? equipment.equipTmpl?.id) === id)?.equipTmpl;
+  const configuredGroups = parseJson(set.memberGroups, null);
+  let groups = Array.isArray(configuredGroups) && configuredGroups.every(Array.isArray)
+    ? configuredGroups.map((group) => group.map(Number).filter(Number.isFinite)) : null;
+  if (!groups || groups.some((group) => !group.length)) {
+    const weaponIds = [];
+    groups = [];
+    for (const id of templateIds) {
+      if (Number(templateFor(id)?.slotType) === 1) weaponIds.push(id);
+      else groups.push([id]);
+    }
+    if (weaponIds.length) groups.unshift(weaponIds);
+  }
+  const flattened = groups.flat();
+  const valid = templateIds.length > 0 && templateIds.every((id) => !!templateFor(id)) &&
+    flattened.length === templateIds.length && new Set(flattened).size === templateIds.length &&
+    flattened.every((id) => templateIds.includes(Number(id))) && groups.every((group) => group.length > 0);
+  const wornIds = new Set(equipments.filter((equipment) => equipment.isEquipped)
+    .map((equipment) => Number(equipment.tmplId ?? equipment.equipTmpl?.id)));
+  const equippedCount = groups.filter((group) => group.some((id) => wornIds.has(Number(id)))).length;
+  const fallbackEffects = parseJson(set.effects, {});
+  const parsedTiers = parseJson(set.bonusTiers, null);
+  const tierConfig = Array.isArray(parsedTiers) ? parsedTiers : null;
+  const tiers = (tierConfig ?? [{ pieces: groups.length, effects: fallbackEffects }]).map((tier) => ({
+    pieces: tier.pieces,
+    effects: parseJson(tier.effects, {}),
+    active: valid && Number(tier.pieces) > 0 && equippedCount >= Number(tier.pieces),
+  }));
   return {
     id: set.id,
     name: set.name || set.setName || '',
-    effects: parseJson(set.effects, {}),
-    tiers: array(set.bonusTiers).map((tier) => ({ pieces: tier.pieces, effects: tier.effects || {} })),
+    effects: fallbackEffects,
+    equippedCount,
+    requiredCount: groups.length,
+    active: valid && equippedCount === groups.length,
+    tiers,
   };
 }
 
@@ -228,20 +264,31 @@ function itemModel(item, kind, character, scoring = null) {
   const itemAttributes = parseJson(itemTemplate.attributes, {});
   const slots = equipment ? gemSlots(equipment, character) : [];
   const hasGems = slots.some((slot) => slot.present);
+  const set = equipmentSet(equipment, character);
+  const bindingValue = item.isBound ?? item.bound;
+  const bindingKnown = bindingValue != null;
+  const bound = bindingValue === true || number(bindingValue, 0) > 0;
+  const artifactSkill = equipment && (equipment.equipmentSkill ||
+    getMapValue(character?.artifactSkillConfigs, equipment.artifactSkillSource ?? equipmentTemplate.id));
+  const creatorName = typeof item.crafterName === 'string' && item.crafterName.trim()
+    ? item.crafterName : item.creatorId && String(item.creatorId) === String(character?.role?.id)
+      ? character.role.nickname : '';
 
   return {
     id: item.id,
     kind,
     name: equipmentTemplate.name || itemTemplate.name || item.name || '未知物品',
     ...itemQuality(item, itemTemplate, equipmentTemplate),
-    typeName: ITEM_TYPE_NAMES[itemTemplate.type] || '',
+    typeName: ITEM_TYPE_NAMES[itemTemplate.type ?? item.type] || '',
     count: number(item.count, 1),
-    bound: item.isBound === true || number(item.isBound, 0) > 0 || item.bound === true,
+    bound,
+    bindingKnown,
+    bindingStatus: bindingKnown ? bound ? '已绑定' : '未绑定' : '',
     level: equipmentTemplate.reqLevel ?? itemTemplate.reqLevel ?? itemTemplate.requiredLevel ?? null,
     enhance: equipment?.enhanceLevel ?? equipment?.enhance ?? 0,
     gems: slots,
     inscription: equipment?.inscribed ?? equipment?.inscription ?? false,
-    set: equipmentSet(equipment, character),
+    set,
     appraisal: equipment?.isAppraisal === true || number(equipment?.isAppraisal, 0) > 0,
     locked: item.locked === true || item.isLocked === true || number(item.locked ?? item.isLocked, 0) > 0,
     worn: item.isEquipped === true || number(item.isEquipped, 0) > 0,
@@ -253,7 +300,7 @@ function itemModel(item, kind, character, scoring = null) {
     hasGemSockets: slots.length > 0,
     hasEnhancement: number(equipment?.enhanceLevel) > 0,
     gemmedOrEnhanced: hasGems || number(equipment?.enhanceLevel) > 0,
-    description: itemTemplate.description || itemTemplate.descTpl || equipmentTemplate.description || equipmentTemplate.descTpl || '',
+    description: item.description || item.descTpl || itemTemplate.description || itemTemplate.descTpl || equipmentTemplate.description || equipmentTemplate.descTpl || '',
     useEffect: parseJson(itemTemplate.useEffect, itemTemplate.useEffect || []),
     attributes: {
       base: attributeRows(baseStats),
@@ -261,7 +308,7 @@ function itemModel(item, kind, character, scoring = null) {
       appraisal: attributeRows(appraisalDetails),
       item: attributeRows(itemAttributes),
     },
-    setBonus: equipmentSet(equipment, character),
+    setBonus: set,
     appraisalDetails,
     slotType: equipmentTemplate.slotType ?? null,
     subType: equipmentTemplate.subType ?? itemTemplate.subType ?? item.subType ?? null,
@@ -269,6 +316,25 @@ function itemModel(item, kind, character, scoring = null) {
     itemId: item.itemId ?? itemTemplate.id ?? null,
     templateId: equipment?.tmplId ?? equipmentTemplate.id ?? null,
     isEquipment: Boolean(equipment),
+    itemGemLevel: itemTemplate.gemLevel ?? null,
+    itemGemType: itemTemplate.gemType ?? null,
+    itemValue: itemTemplate.value ?? null,
+    itemTemplate: {
+      type: itemTemplate.type ?? item.type ?? null,
+      reqLevel: itemTemplate.reqLevel ?? itemTemplate.requiredLevel ?? null,
+      gemLevel: itemTemplate.gemLevel ?? null,
+      gemType: itemTemplate.gemType ?? null,
+      subType: itemTemplate.subType ?? null,
+      value: itemTemplate.value ?? null,
+    },
+    bloodJade: equipment?.bloodJade || null,
+    bloodJadeEnabled: [10401002, 10403002, 10404002, 10405001, 10410001, 10420004, 10422013, 10423021]
+      .includes(Number(equipment?.tmplId ?? equipmentTemplate.id)),
+    sectAffix: equipment?.sectAffix || null,
+    artifactSkill,
+    crafterName: creatorName,
+    hiddenWeapon: item.hiddenWeapon || null,
+    hiddenWeaponLevel: item.hiddenWeaponLevel ?? null,
     ...gearScoreFields(equipment, scoring),
   };
 }
@@ -812,22 +878,27 @@ function modelShop(context) {
     const isFashion = Number(item.type) === 24 || category2 === '时装店';
     const isHairBlueprint = category2 === '发型图' || /发型图/.test(item.name || '');
     const purchasable = !isFashion && !isHairBlueprint;
+    const detail = itemModel(item, 'shop', context.state.character, context.scoring);
     categories.get(category).push({
+      ...detail,
       id: item.id,
       itemId: item.itemId ?? null,
-      name: item.name || item.itemTmpl?.name || '',
+      name: item.name || detail.name,
       ...itemQuality(item, itemTemplate),
       type: item.type ?? null,
-      typeName: ITEM_TYPE_NAMES[item.type] || '',
+      typeName: ITEM_TYPE_NAMES[item.type ?? itemTemplate.type] || detail.typeName,
       category1: category,
       category2,
       price: number(item.price),
+      shopPrice: number(item.price),
+      sellPrice: detail.price,
       currencyType: item.currencyType ?? 1,
       currencyName: CURRENCY_NAMES[item.currencyType] || '',
       purchasable,
       unavailableReason: purchasable ? '' : '下一版本提供',
       description: item.descTpl || item.itemTmpl?.descTpl || '',
-      reqLevel: item.reqLevel ?? null,
+      reqLevel: item.reqLevel ?? itemTemplate.reqLevel ?? null,
+      level: item.reqLevel ?? itemTemplate.reqLevel ?? detail.level,
     });
   }
   return { categories: [...categories.entries()].map(([name, rows]) => ({ name, rows })) };
@@ -945,7 +1016,7 @@ function modelSocial(context) {
 export function buildGameView(screen, context) {
   if (!context?.state?.character) return null;
   const normalized = { ...context, now: Number.isFinite(context.now) ? context.now : Date.now() };
-  if (screen === 'role' || screen === 'bag') {
+  if (screen === 'role' || screen === 'bag' || screen === 'shop') {
     const { character } = normalized.state;
     const controller = normalized.controller;
     const currentPrefs = controller?.prefs;

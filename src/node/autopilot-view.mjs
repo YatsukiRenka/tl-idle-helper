@@ -54,7 +54,7 @@ function countLogs(entries) {
   return counts;
 }
 
-export function createAutopilotView(controller, logStore) {
+export function createAutopilotView(controller, logStore, { getConfigImport = () => null } = {}) {
   let nextLogSession = 0;
   const logSessions = new Map();
   let cachedFirstKey, cachedFirstLogs, cachedFirstPage;
@@ -182,6 +182,7 @@ export function createAutopilotView(controller, logStore) {
       plan: status.enabled ? null : plan,
       statistics,
       config: controller.prefs,
+      configImport: getConfigImport(role),
     };
   };
 }

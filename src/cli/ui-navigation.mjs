@@ -29,6 +29,7 @@ export function useClientFocus(screen, roleId, overlay, openRowMenu) {
   }, []);
   const tabs = currentZones.find((zone) => zone.id === 'tabs');
   const subtabs = currentZones.find((zone) => zone.primary && zone.id !== 'tabs');
+  const shopCategory2 = currentZones.find((zone) => zone.id === 'shop-category2');
   const content = currentZones.filter((zone) => zoneLevel(zone.id, zone.primary) === 'content');
   const roster = currentZones.find((zone) => zone.id === 'roster');
   const actions = currentZones.find((zone) => zone.id === 'actions');
@@ -56,6 +57,15 @@ export function useClientFocus(screen, roleId, overlay, openRowMenu) {
     }
   };
   const moveUpLevel = () => {
+    if (screen === 'shop') {
+      const index = vertical.indexOf(focused);
+      for (let parentIndex = index - 1; parentIndex >= 0; parentIndex -= 1) {
+        if (vertical[parentIndex].staticPanel) continue;
+        requestFocus(vertical[parentIndex].id);
+        return;
+      }
+      return;
+    }
     const level = zoneLevel(focused?.id, focused?.primary);
     const parent = level === 'actions' ? content.at(-1) || subtabs || tabs
       : level === 'content' ? subtabs || tabs : tabs;
@@ -66,8 +76,18 @@ export function useClientFocus(screen, roleId, overlay, openRowMenu) {
     staticZones: new Set(currentZones.filter((zone) => zone.staticPanel).map((zone) => zone.id)),
     cursorScope: JSON.stringify([roleId, screen]), overlay: Boolean(overlay), openRowMenu,
   };
-  return { context, focused, changeZone, moveVertical, moveUpLevel,
-    handleSibling: (input, key) => subtabs?.handler.current?.(input, key) };
+  const handleSibling = (input, key) => {
+    if (focused === roster) {
+      if (key.rightArrow && tabs) requestFocus(tabs.id);
+      return;
+    }
+    if (screen === 'shop' && ['shop-rows', 'shop-detail'].includes(focused?.id)) {
+      shopCategory2?.handler.current?.(input, key);
+      return;
+    }
+    subtabs?.handler.current?.(input, key);
+  };
+  return { context, focused, changeZone, moveVertical, moveUpLevel, handleSibling };
 }
 
 function keysFor(key = '') {
