@@ -1,4 +1,5 @@
 import { parentPort, workerData } from 'node:worker_threads';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { TLPolicy } from '../core/policy.mjs';
 import { TLRuntime } from '../core/runtime.mjs';
@@ -6,7 +7,7 @@ import { GameConnection, SITE_HOSTS } from './connection.mjs';
 import { atomicWriteSync, fileLogStore, fileStorage, createHost } from './host.mjs';
 import { accountPaths, acquireAccountLock, readAccounts } from './accounts.mjs';
 import { GameState, createPage } from './state.mjs';
-import { ManualActions } from './manual-actions.mjs';
+import { ManualActions, ResponseRegistry } from './manual-actions.mjs';
 import { buildGameView, createViewTracker } from './views.mjs';
 import { createAutopilotView } from './autopilot-view.mjs';
 import { createViewPublisher, VIEW_SCREENS } from './view-publisher.mjs';
@@ -153,7 +154,39 @@ async function runLocked() {
   TLRuntime.useHost(createHost({ storage, site: SITE_HOSTS[account.site], page,
     onExit: (callback) => exitCallbacks.push(callback), reload: requestReload }));
   controller = new HeadlessController({ logStore });
-  const manual = new ManualActions({ state, connection, controller, timeout: workerData.manualTimeoutMs });
+  const controllerTakeOff = controller.takeOff.bind(controller);
+  controller.takeOff = async (...args) => {
+    const complete = await controllerTakeOff(...args);
+    return complete && Date.now() >= Number(controller.manualUntil || 0);
+  };
+  const responseRegistry = new ResponseRegistry();
+  const lateBridgeReservations = new Map();
+  const reducerSaleReservations = new Map();
+  const requestIdResponseTypes = new Set([
+    'ARENA_COMMAND', 'PET_COMMAND', 'RINGS_COMMAND', 'XIAOXIAO_COMMAND', 'ONLINE_LOTTERY_COMMAND',
+    'WELFARE_LOTTERY_COMMAND', 'MARKET_COMMAND', 'MATERIAL_FAIR_COMMAND',
+  ]);
+  const bridgeRequest = controller.bridge.request.bind(controller.bridge);
+  controller.bridge.request = async (action, timeout) => {
+    const keyed = requestIdResponseTypes.has(action.type) || action.petHatch;
+    if (keyed && action.payload?.requestId == null)
+      action.payload = { ...(action.payload || {}), requestId: randomUUID() };
+    const responseType = action.responseType || `${action.type}_RESPONSE`;
+    const requestId = keyed ? action.payload?.requestId : null;
+    const reservation = await responseRegistry.acquire(responseType, requestId, 'autopilot');
+    let retainedLate = false;
+    try {
+      if (quitting || reloadRequested) throw new Error('工作线程即将退出');
+      return await bridgeRequest(action, timeout);
+    } catch (error) {
+      retainedLate = retainUntaggedTimeout(reservation, error);
+      throw error;
+    } finally {
+      if (!retainedLate) reservation.release();
+    }
+  };
+  const manual = new ManualActions({ state, connection, controller, storage, responseRegistry,
+    timeout: workerData.manualTimeoutMs });
   const manualTasks = new Set();
   const viewTracker = createViewTracker();
   const autopilotView = createAutopilotView(controller, logStore);
@@ -193,13 +226,13 @@ async function runLocked() {
     controller.paint();
   };
 
-  const bridgeRequest = controller.bridge.request.bind(controller.bridge);
+  const persistentBridgeRequest = controller.bridge.request.bind(controller.bridge);
   controller.bridge.request = (action, timeout) => {
     monitorPersistence();
     if (persistenceError) return Promise.reject(new Error(`数据保存失败，托管已暂停：${persistenceError}`));
     if (action?.type === 'SHOP_SELL_BATCH' && connection.state !== 'online')
       return Promise.reject(new Error('角色连接尚未恢复'));
-    return bridgeRequest(action, timeout);
+    return persistentBridgeRequest(action, timeout);
   };
   const sendManual = controller.bridge.sendManual.bind(controller.bridge);
   controller.bridge.sendManual = (type, payload) => {
@@ -262,13 +295,102 @@ async function runLocked() {
     }
   }
 
+  function retainUntaggedTimeout(reservation, error) {
+    const waiter = error?.waiter;
+    const lateUntil = Number(waiter?.lateUntil);
+    if (error?.code !== 'RESPONSE_TIMEOUT' || !waiter || waiter.requestId != null ||
+        !Number.isFinite(lateUntil) || lateUntil <= Date.now()) return false;
+    const entry = reservation.entry;
+    entry.waiter = waiter;
+    entry.lateUntil = lateUntil;
+    const timer = setTimeout(() => releaseLateBridgeReservation(entry), lateUntil - Date.now());
+    timer.unref?.();
+    lateBridgeReservations.set(entry, { reservation, timer });
+    return true;
+  }
+
+  function releaseLateBridgeReservation(entry) {
+    const held = lateBridgeReservations.get(entry);
+    if (!held) return false;
+    clearTimeout(held.timer);
+    lateBridgeReservations.delete(entry);
+    held.reservation.release();
+    return true;
+  }
+
+  function releaseLateBridgeResponse(packet) {
+    if (!packet?.type || (packet.data?.requestId ?? packet.requestId) != null) return;
+    for (const entry of [...lateBridgeReservations.keys()])
+      if (entry.responseType === packet.type) releaseLateBridgeReservation(entry);
+  }
+
+  function releaseLateBridgeReservations() {
+    for (const entry of [...lateBridgeReservations.keys()]) releaseLateBridgeReservation(entry);
+  }
+
+  function releaseReducerSaleReservation(entry) {
+    const held = reducerSaleReservations.get(entry);
+    if (!held) return false;
+    clearTimeout(held.timer);
+    reducerSaleReservations.delete(entry);
+    held.reservation.release();
+    return true;
+  }
+
+  function releaseReducerSaleResponse(packet) {
+    const requestId = packet?.data?.requestId ?? packet?.requestId;
+    if (packet?.type === 'SHOP_SELL_RESPONSE' && requestId == null) {
+      for (const entry of [...reducerSaleReservations.keys()]) releaseReducerSaleReservation(entry);
+    } else if (packet?.type === 'ERROR' && requestId == null && responseRegistry.entries.size === 1) {
+      for (const entry of [...reducerSaleReservations.keys()]) releaseReducerSaleReservation(entry);
+    }
+  }
+
+  function releaseReducerSaleReservations() {
+    for (const entry of [...reducerSaleReservations.keys()]) releaseReducerSaleReservation(entry);
+  }
+
+  async function sendReducerBatchSale(response) {
+    const cancelled = () => quitting || reloadRequested || connection.state !== 'online';
+    let reservation;
+    try {
+      reservation = await responseRegistry.acquire('SHOP_SELL_RESPONSE', null, 'autopilot', cancelled);
+    } catch {
+      return false;
+    }
+    let sent = false;
+    try {
+      monitorPersistence();
+      if (cancelled() || persistenceError) return false;
+      const originalIds = Array.isArray(response.payload?.roleEquipIds) ? response.payload.roleEquipIds : [];
+      const currentCandidates = new Set((state.autoSalePreview?.().roleEquipIds || []).map(String));
+      const available = new Set(state.character.equipments
+        .filter((item) => !item.isEquipped && !item.isLocked).map((item) => String(item.id)));
+      const roleEquipIds = originalIds.filter((id) => currentCandidates.has(String(id)) && available.has(String(id)));
+      if (!roleEquipIds.length) return false;
+      connection.send('SHOP_SELL_BATCH', { ...response.payload, roleEquipIds });
+      const entry = reservation.entry;
+      entry.reducerAutoSale = true;
+      const timeoutMs = Math.max(1, Number(connection.timings?.stageResponseTimeout) || 15_000);
+      const timer = setTimeout(() => releaseReducerSaleReservation(entry), timeoutMs);
+      timer.unref?.();
+      reducerSaleReservations.set(entry, { reservation, timer });
+      sent = true;
+      return true;
+    } catch (error) {
+      try { controller.log(`Native sale send failed: ${messageOf(error)}`, 'warning'); } catch {}
+      return false;
+    } finally {
+      if (!sent) reservation.release();
+    }
+  }
+
   function sendReducerResponse(response) {
     if (response.type === 'ROLE_SYNC') return requestRoleSync();
     if (connection.state !== 'online') return false;
     if (response.type === 'SHOP_SELL_BATCH') {
-      try { monitorPersistence(); }
-      catch { return false; }
-      if (persistenceError) return false;
+      void sendReducerBatchSale(response);
+      return true;
     }
     try {
       connection.send(response.type, response.payload);
@@ -474,11 +596,18 @@ async function runLocked() {
     }
     if (response) sendReducerResponse(response);
     viewTracker.recordPacket(detail, state, Date.now());
+    releaseLateBridgeResponse(detail);
+    releaseReducerSaleResponse(detail);
     manual.receive(detail);
   });
   let retryStartedAt = 0, retryCount = 0, loggedExtendedRetry = false;
   connection.addEventListener('state', ({ detail }) => {
     const { state: next, message, level } = detail;
+    if (next !== 'online') {
+      releaseLateBridgeReservations();
+      releaseReducerSaleReservations();
+      responseRegistry.wake();
+    }
     if (next !== 'online' && connectionStatus.state === 'online') {
       manual.clearPending('连接已断开，正在等待重连');
     }
@@ -508,8 +637,7 @@ async function runLocked() {
       retryCount = 0;
       loggedExtendedRetry = false;
     }
-    const quietRecovery = detail.retrying || detail.retryAttempt ||
-      retryStartedAt > 0 && next === 'recovering' || recoveredRetry;
+    const quietRecovery = detail.retrying || detail.retryAttempt || retryStartedAt > 0 || recoveredRetry;
     if (next === 'recovering' && connectionStatus.state === 'online') {
       resumeAfterReconnect = controller.enabled || lastOnlineEnabled;
     }
@@ -676,6 +804,8 @@ async function runLocked() {
     clearInterval(statusTimer);
     views.select(null);
     manual.close();
+    releaseLateBridgeReservations();
+    releaseReducerSaleReservations();
     controller.reloading = true;
     controller.timer.stop();
     clearInterval(controller.logPruneTimer);

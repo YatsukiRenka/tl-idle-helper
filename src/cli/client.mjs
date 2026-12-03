@@ -8,6 +8,7 @@ import { addAccount } from '../node/accounts.mjs';
 import { atomicWriteSync } from '../node/host.mjs';
 import { VIEW_SCREENS } from '../node/view-publisher.mjs';
 import { createSupervisor, workerError } from './supervisor.mjs';
+import { createTerminalMouse } from './terminal-mouse.mjs';
 import { ClientApp } from './ui.mjs';
 
 const html = htm.bind(React.createElement);
@@ -33,6 +34,7 @@ export async function runClient(accounts, home, io, { linuxDoLogin, spawnWorker,
   const preferencesFile = path.join(home, 'cli.json');
   const preferences = readPreferences(preferencesFile);
   const lastRole = accounts.find((account) => account.id === preferences.lastRoleId) || accounts[0];
+  const terminal = createTerminalMouse(io.stdin, io.stdout);
   let screen = 'battle', screenParams = {}, selectedRoleId = lastRole?.id ?? null;
   let stopping = false;
   const roles = new Map(accounts.map((account) => [
@@ -140,11 +142,15 @@ export async function runClient(accounts, home, io, { linuxDoLogin, spawnWorker,
       account = values.linuxdo
         ? await linuxDoLogin({
           site: values.site, signal, onAddress: options.onAddress,
-          saveCredentials: (credentials) => addAccount(home, {
-            ...credentials, site: values.site, name: values.name?.trim(), linuxdo: true,
-          }),
+          saveCredentials: (credentials) => {
+            if (signal.aborted || stopping) throw new Error('添加账号已取消');
+            return addAccount(home, {
+              ...credentials, site: values.site, name: values.name?.trim(), linuxdo: true,
+            });
+          },
         })
         : await addAccount(home, { ...values, username: values.username?.trim(), name: values.name?.trim() });
+      if (signal.aborted || stopping) throw new Error('添加账号已取消');
     } catch (error) {
       throw new Error(workerError(values, error.message));
     }
@@ -163,6 +169,7 @@ export async function runClient(accounts, home, io, { linuxDoLogin, spawnWorker,
   function stop(code = 0) {
     if (stopping) return supervisor.done;
     stopping = true;
+    terminal.disable();
     abort.abort();
     return supervisor.stop(code);
   }
@@ -174,6 +181,7 @@ export async function runClient(accounts, home, io, { linuxDoLogin, spawnWorker,
   const getSnapshot = () => current;
   const callbacks = {
     onSelectRole, onNavigate, onAddAccount,
+    mouse: terminal.mouse,
     onInput: (id) => supervisor.send(id, { type: 'input' }),
     onAction: (id, { name, args }) => sendRequest(id, { type: 'action', name, args }),
     onCommand: (id, name, args) => sendRequest(id, { type: 'command', name, args }),
@@ -185,16 +193,21 @@ export async function runClient(accounts, home, io, { linuxDoLogin, spawnWorker,
     return html`<${ClientApp} ...${props} ...${callbacks} />`;
   }
 
-  const instance = renderClient(html`<${Session} />`, {
-    stdin: io.stdin, stdout: io.stdout, stderr: io.stderr,
-    interactive: true, alternateScreen: true, exitOnCtrlC: false, incrementalRendering: true,
-  });
-  const terminalExit = instance.waitUntilExit();
+  let instance;
+  let terminalExit = Promise.resolve();
+  const processExit = () => terminal.disable();
   const interrupt = () => { void stop(130); };
   const terminate = () => { void stop(143); };
+  io.process.on('exit', processExit);
   io.process.on('SIGINT', interrupt);
   io.process.on('SIGTERM', terminate);
   try {
+    terminal.enable();
+    instance = renderClient(html`<${Session} />`, {
+      stdin: terminal.stdin, stdout: io.stdout, stderr: io.stderr,
+      interactive: true, alternateScreen: true, exitOnCtrlC: false, incrementalRendering: true,
+    });
+    terminalExit = instance.waitUntilExit();
     for (const account of accounts) supervisor.add(account);
     const uiExit = terminalExit.then(() => stop(), (error) => {
       void stop(1);
@@ -206,12 +219,17 @@ export async function runClient(accounts, home, io, { linuxDoLogin, spawnWorker,
     }
     return code;
   } finally {
+    io.process.off('exit', processExit);
     io.process.off('SIGINT', interrupt);
     io.process.off('SIGTERM', terminate);
     try { await stop(); }
     finally {
-      instance.unmount();
-      await terminalExit.catch(() => {});
+      try {
+        instance?.unmount();
+        await terminalExit.catch(() => {});
+      } finally {
+        terminal.dispose();
+      }
     }
   }
 }

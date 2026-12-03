@@ -1,4 +1,5 @@
 import { deriveAttributes } from './attributes.mjs';
+import { gemAttributeEntries } from './gem-stats.mjs';
 
 const DEFAULT_CAPACITY = Object.freeze({ equip: 72, prop: 72, mat: 72 });
 const EQUIPMENT_SLOT_ORDER = new Map([[1, 1], [2, 2], [3, 3], [10, 4], [4, 5], [9, 6], [11, 7], [5, 8], [6, 9], [7, 10], [8, 11]]);
@@ -19,12 +20,6 @@ const ENHANCEMENT_RATES = Object.freeze({ 1: 10, 2: 20, 3: 30, 4: 45, 5: 65, 6: 
 const BLOOD_JADE_EQUIPMENT = new Set([
   10401002, 10403002, 10404002, 10405001, 10410001, 10420004, 10422013, 10423021,
 ]);
-const GEM_ATTRIBUTES = Object.freeze({
-  1: 'hp', 2: 'mp', 3: 'ext_atk', 4: 'int_atk', 5: 'ext_def', 6: 'int_def',
-  7: 'precision', 8: 'avoidance', 9: 'crit_rate', 10: 'crit_def', 11: 'ice_atk',
-  12: 'fire_atk', 13: 'poison_atk', 14: 'holy_atk', 15: 'ice_def', 16: 'fire_def',
-  17: 'poison_def', 18: 'holy_def',
-});
 const SALE_ATTRIBUTES = Object.freeze([
   'hp', 'mp', 'extAtk', 'intAtk', 'extDef', 'intDef', 'critRate', 'critDef', 'avoidance', 'precision',
   'iceAtk', 'fireAtk', 'poisonAtk', 'holyAtk', 'iceDef', 'fireDef', 'poisonDef', 'holyDef',
@@ -120,30 +115,60 @@ function initialSocial() {
   return { chat: [], system: [], online: [], leaderboard: [], playerInfo: null };
 }
 
+function messageTime(message) {
+  if (!message || typeof message !== 'object') return null;
+  for (const key of ['occurredAt', 'timestamp', 'at', 'createdAt', 'sentAt', 'time']) {
+    const value = message[key];
+    if (typeof value === 'number' && Number.isFinite(value)) return value;
+    if (typeof value === 'string') {
+      const parsed = Date.parse(value);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+  }
+  return null;
+}
+
+function messageIdSequence(message) {
+  if (!message || typeof message !== 'object') return null;
+  const id = message.id ?? message.notificationId;
+  if (typeof id === 'number' && Number.isFinite(id)) return { prefix: '', value: id };
+  if (typeof id !== 'string') return null;
+  const numericId = Number(id);
+  if (Number.isFinite(numericId)) return { prefix: '', value: numericId };
+  const match = /^(.*[-_:])(\d+)$/.exec(id);
+  return match ? { prefix: match[1], value: Number(match[2]) } : null;
+}
+
 function mergeMessages(current, incoming, historyFirst = false) {
   const existing = Array.isArray(current) ? current : [];
   const received = Array.isArray(incoming) ? incoming : incoming == null ? [] : [incoming];
   const combined = historyFirst ? [...received, ...existing] : [...existing, ...received];
-  const messages = [];
-  const indexes = new Map();
+  const messages = new Map();
+  let index = 0;
 
   for (const message of combined) {
     const id = message && typeof message === 'object' ? message.id ?? message.notificationId : null;
-    if (id == null) {
-      messages.push(message);
-      continue;
-    }
-
-    const index = indexes.get(id);
-    if (index === undefined) {
-      indexes.set(id, messages.length);
-      messages.push(message);
-    } else {
-      messages[index] = message;
-    }
+    const key = id == null ? Symbol() : id;
+    const previous = messages.get(key);
+    messages.set(key, { message, index: previous?.index ?? index });
+    index += 1;
   }
 
-  return messages.slice(-100);
+  const ordered = [...messages.values()];
+  const times = ordered.map(({ message }) => messageTime(message));
+  if (times.every(Number.isFinite)) {
+    ordered.sort((left, right) => messageTime(left.message) - messageTime(right.message) || left.index - right.index);
+  } else {
+    const sequences = ordered.map(({ message }) => messageIdSequence(message));
+    const prefix = sequences[0]?.prefix;
+    if (sequences.every((sequence) => sequence && sequence.prefix === prefix)) {
+      ordered.sort((left, right) => messageIdSequence(left.message).value - messageIdSequence(right.message).value ||
+        left.index - right.index);
+    } else {
+      ordered.sort((left, right) => left.index - right.index);
+    }
+  }
+  return ordered.slice(-100).map(({ message }) => message);
 }
 
 function normalizeCapacity(value) {
@@ -169,6 +194,10 @@ function normalizeMap(map) {
     name: map.name,
     region: map.region,
     reqLevel: map.reqLevel,
+    minLevel: map.minLevel ?? map.levelMin,
+    maxLevel: map.maxLevel ?? map.levelMax,
+    levelRange: map.levelRange,
+    level: map.level,
     mapType: map.mapType,
     bgImage: map.bgImage,
     description: map.description,
@@ -449,11 +478,11 @@ function addSaleEquipmentAttributes(attributes, equipment, gemInfos) {
       if (Array.isArray(gemSlots)) {
         for (const gemId of gemSlots) {
           if (gemId <= 0) continue;
-          const gem = gemInfos.get(gemId);
-          const name = gem && GEM_ATTRIBUTES[gem.subType];
-          if (!name) continue;
-          const attribute = normalizeSaleAttribute(name);
-          if (Object.hasOwn(attributes, attribute)) attributes[attribute] += gem.value || 0;
+          const gem = gemInfos.get(Number(gemId));
+          for (const entry of gemAttributeEntries(gem)) {
+            const attribute = normalizeSaleAttribute(entry.name);
+            if (Object.hasOwn(attributes, attribute)) attributes[attribute] += entry.value;
+          }
         }
       }
     }
@@ -523,13 +552,16 @@ function qualifiesForAutoSale(equipment, settings, gemInfos, equipped) {
   return levelEnabled ? levelEligible : powerEligible;
 }
 
-function autoSaleSettings(role) {
-  if (!role?.settings) return { ...AUTO_SELL_DEFAULTS };
+function autoSaleSettings(role, override) {
+  const settingsOverride = override && typeof override === 'object' && !Array.isArray(override)
+    ? override : {};
+  if (!role?.settings) return { ...AUTO_SELL_DEFAULTS, ...settingsOverride };
   try {
     const saved = JSON.parse(role.settings);
-    return { ...AUTO_SELL_DEFAULTS, ...(saved.autoSell || {}) };
+    return { ...AUTO_SELL_DEFAULTS, ...(saved.autoSell || {}),
+      ...settingsOverride };
   } catch {
-    return { ...AUTO_SELL_DEFAULTS };
+    return { ...AUTO_SELL_DEFAULTS, ...settingsOverride };
   }
 }
 
@@ -813,8 +845,8 @@ export class GameState {
     return { type: 'SHOP_SELL_BATCH', payload: { roleEquipIds: candidates.map((item) => item.id) } };
   }
 
-  autoSalePreview() {
-    const settings = autoSaleSettings(this.character.role);
+  autoSalePreview(override) {
+    const settings = autoSaleSettings(this.character.role, override);
     const equipped = this.character.equipments.filter((item) => item.isEquipped);
     const candidates = this.character.equipments.filter((item) =>
       qualifiesForAutoSale(item, settings, this.character.gemInfos, equipped));
@@ -893,9 +925,10 @@ export class GameState {
     }
     if (type === 'QINHUANG_RESPONSE') {
       if (packet.success && data) {
+        const myParty = Object.hasOwn(data, 'myParty') ? data.myParty || null : this.qinhuang.myParty;
         this.qinhuang = {
           parties: data.parties ?? this.qinhuang.parties,
-          myParty: data.myParty ?? this.qinhuang.myParty,
+          myParty,
         };
       }
       return undefined;

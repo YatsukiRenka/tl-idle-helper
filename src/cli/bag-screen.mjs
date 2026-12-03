@@ -1,9 +1,10 @@
-import React, { useEffect, useState } from 'react';
-import { Box, Text, useStdout } from 'ink';
+import React, { useEffect, useRef, useState } from 'react';
+import { Box, Text } from 'ink';
 import htm from 'htm';
 import { TLPolicy } from '../core/policy.mjs';
 import { useScreenInput } from './ui.mjs';
-import { truncateDisplay } from './ui-format.mjs';
+import { MouseTarget, ScreenHeader, SubTabs, useListWindow, useScreenKeys } from './ui-layout.mjs';
+import { displayWidth, truncateDisplay } from './ui-format.mjs';
 
 const html = htm.bind(React.createElement);
 
@@ -14,6 +15,12 @@ const BAG_TABS = [
   ['warehouseEquipment', '仓库装备'],
   ['warehouseItems', '仓库道具'],
 ];
+
+const BAG_VIEWS = [...BAG_TABS, ['settings', '设置', 'g']];
+
+const ACTION_HINTS = {
+  e: '装备', u: '使用', s: '出售', l: '锁定', d: '存入', w: '取出',
+};
 
 const QUALITY_NAMES = ['白', '绿', '蓝', '紫', '橙', '红'];
 const SORT_OPTIONS = ['名称', '等级', '品质', '价格'];
@@ -43,13 +50,33 @@ function parseGemSlots(item) {
   return [];
 }
 
+function occupiedGemCount(item) {
+  return parseGemSlots(item).filter((hole) => hole?.present === true || Number(hole?.state ?? hole) > 0).length;
+}
+
+function isEnhancedOrGemmed(item) {
+  return Boolean(item.gemmedOrEnhanced || item.hasGems || item.hasEnhancement ||
+    Number(item.enhance ?? item.enhanceLevel) > 0 || occupiedGemCount(item) > 0);
+}
+
 function attributeText(value) {
-  if (Array.isArray(value)) return value.map((entry) => String(entry)).join('  ');
+  if (Array.isArray(value)) return value.map((entry) => {
+    if (!entry || typeof entry !== 'object') return String(entry);
+    const name = entry.label || ATTRIBUTE_NAMES[entry.key] || entry.key || entry.name;
+    if (name && entry.value != null && typeof entry.value !== 'object') return `${name} +${entry.value}`;
+    return attributeText(entry.attributes || entry.effects || {});
+  }).filter(Boolean).join('  ');
   if (!value || typeof value !== 'object') return String(value ?? '');
   const entries = [];
   for (const [group, attributes] of Object.entries(value)) {
+    if (['id', 'level', 'upgradeExp', 'upgradeEXP', 'upgrade_exp'].includes(group)) continue;
+    if (Array.isArray(attributes)) {
+      entries.push(attributeText(attributes));
+      continue;
+    }
     if (attributes && typeof attributes === 'object' && !Array.isArray(attributes)) {
       for (const [name, amount] of Object.entries(attributes)) {
+        if (['id', 'level', 'upgradeExp', 'upgradeEXP', 'upgrade_exp'].includes(name)) continue;
         if (amount == null || typeof amount === 'object') continue;
         entries.push(`${ATTRIBUTE_NAMES[name] || name} +${amount}`);
       }
@@ -70,37 +97,62 @@ function summaryText(value) {
   return parts.filter(Boolean).join(' · ');
 }
 
+function wrapText(value, maxWidth) {
+  const lines = [];
+  let line = '';
+  for (const character of Array.from(String(value ?? ''))) {
+    if (character === '\n') {
+      lines.push(line);
+      line = '';
+      continue;
+    }
+    if (line && displayWidth(line + character) > maxWidth) {
+      lines.push(line);
+      line = character === ' ' ? '' : character;
+    } else {
+      line += character;
+    }
+  }
+  if (line || !lines.length) lines.push(line);
+  return lines;
+}
+
 function tooltipLines(item) {
   if (!item) return [];
   const lines = [
     `${item.name || '未知物品'}  ${qualityName(item)}品质`,
-    `等级要求 ${item.level ?? '—'}  数量 ${item.count ?? 1}  ${item.bound ? '已绑定' : '未绑定'}`,
+    `${item.typeName ? `类型 ${item.typeName}  ` : ''}等级要求 Lv${item.level ?? '—'}  数量 ${item.count ?? 1}  ${item.bound ? '已绑定' : '未绑定'}`,
     `价格 ${money(item.price)}`,
   ];
+  if (item.slotName || item.subTypeName) lines.push([item.slotName, item.subTypeName].filter(Boolean).join('  '));
   if (item.description) lines.push(String(item.description));
-  if (item.useEffect) lines.push(`使用效果 ${summaryText(item.useEffect)}`);
+  const useEffect = summaryText(item.useEffect).trim();
+  if (useEffect) lines.push(`使用效果 ${useEffect}`);
   if (item.attributes && Object.keys(item.attributes).length) {
     lines.push(`属性 ${attributeText(item.attributes)}`);
   }
-  if (item.enhance) lines.push(`强化 +${item.enhance}`);
+  if (Number(item.enhance) > 0) lines.push(`强化 +${item.enhance}`);
   if (item.starLevel) lines.push(`星级 ${item.starLevel}`);
   const gems = parseGemSlots(item);
   if (gems.length) {
-    lines.push(`宝石孔 ${gems.map((hole, index) => {
-      if (!hole) return `${index + 1}孔 未开放`;
-      const gem = hole.gem || hole;
-      return `${index + 1}孔 ${gem.name || (hole.open === false ? '未开放' : '空')}`;
-    }).join('  ')}`);
-    for (const hole of gems) {
-      const gem = hole?.gem || hole;
-      if (gem?.attributes && Object.keys(gem.attributes).length) {
-        lines.push(`${gem.name || '宝石'} ${Object.entries(gem.attributes).map(([name, value]) => `${name} +${value}`).join('  ')}`);
+    for (const [index, hole] of gems.entries()) {
+      const state = Number(hole?.state ?? hole?.hole ?? hole);
+      const gem = hole?.gem;
+      if (hole?.present === true || state > 0) {
+        lines.push(`${index + 1}孔 已镶嵌 ${gem?.name || '宝石'}`);
+        if (gem?.attributes) lines.push(`${gem.name || '宝石'} ${attributeText(gem.attributes)}`);
+      } else if (state === 0 || hole?.open === true) {
+        lines.push(`${index + 1}孔 空孔`);
+      } else if (state === -1 || hole?.open === false) {
+        lines.push(`${index + 1}孔 未打孔`);
       }
     }
   }
   if (item.inscription) lines.push(`铭刻 ${summaryText(item.inscription) || '已铭刻'}`);
   if (item.setBonus || item.set) lines.push(`套装 ${summaryText(item.setBonus || item.set)}`);
   if (item.appraisalDetails || item.appraisal) lines.push(`鉴定 ${summaryText(item.appraisalDetails) || (item.appraisal ? '已鉴定' : '')}`);
+  if (item.artifactSkills) lines.push(`神器技能 ${summaryText(item.artifactSkills)}`);
+  if (item.craftingInfo) lines.push(`打造 ${summaryText(item.craftingInfo)}`);
   if (item.locked) lines.push('装备已锁定');
   if (item.worn) lines.push('已穿戴');
   return lines;
@@ -131,8 +183,7 @@ function confirmSale(item, args) {
   const saleText = count === 1
     ? `确认出售 ${item.name}，获得 ${proceeds}`
     : `确认出售 ${count} 个 ${item.name}，获得 ${proceeds}`;
-  if (args.kind === 'gear' && ((item.enhance ?? item.enhanceLevel) > 0 ||
-      parseGemSlots(item).some((hole) => hole?.gem || Number(hole) > 0))) {
+  if (args.kind === 'gear' && isEnhancedOrGemmed(item)) {
     return `该装备带有宝石或强化属性。${saleText}`;
   }
   return saleText;
@@ -144,8 +195,7 @@ function saleAction(item, kind, id) {
   if (Number(item.count) > 1 && kind === 'bag') {
     action.input = countInput('出售数量', item, (count) => ({ ...args, count }));
   }
-  const valuableGear = kind === 'gear' && ((item.enhance ?? item.enhanceLevel) > 0 ||
-    parseGemSlots(item).some((hole) => hole?.gem || Number(hole) > 0));
+  const valuableGear = kind === 'gear' && isEnhancedOrGemmed(item);
   if (kind === 'bag' || valuableGear) {
     action.confirm = (value) => confirmSale(item, value);
     action.confirmTitle = '出售确认';
@@ -174,16 +224,18 @@ function withdrawAction(item, kind, id) {
 function actionForItem(item, tab) {
   const id = item.id;
   if (tab === 'equipment') {
-    const equip = { key: 'e', label: `装备 ${item.name}`, name: 'equip', args: { roleEquipId: id } };
-    if (item.bindOnEquip && !item.bound) {
+    const equip = item.worn
+      ? { key: 'e', label: `卸下 ${item.name}`, name: 'takeOff', args: { roleEquipId: id } }
+      : { key: 'e', label: `装备 ${item.name}`, name: 'equip', args: { roleEquipId: id } };
+    if (!item.worn && item.bindOnEquip && !item.bound) {
       equip.confirm = '装备后将变为绑定状态，是否继续？';
       equip.confirmTitle = '装备确认';
     }
     return [
       equip,
-      saleAction(item, 'gear', id),
+      ...(!item.worn ? [saleAction(item, 'gear', id)] : []),
       { key: 'l', label: `${item.locked ? '解锁' : '锁定'} ${item.name}`, name: 'setEquipmentLock', args: { kind: 'gear', roleEquipId: id, locked: !item.locked } },
-      depositAction(item, 'gear', id),
+      ...(!item.worn ? [depositAction(item, 'gear', id)] : []),
     ];
   }
   if (tab === 'items') {
@@ -204,6 +256,14 @@ function actionForItem(item, tab) {
   return [withdrawAction(item, 'warehouse', id)];
 }
 
+function potionCatalog(potions, resource) {
+  return potions.filter((potion) => {
+    const effects = Array.isArray(potion.effect) ? potion.effect : [potion.effect];
+    return effects.some((effect) => String(effect?.type || '').toUpperCase() === 'HEAL' &&
+      String(effect?.attr ?? effect?.resource ?? '').toUpperCase() === resource);
+  });
+}
+
 function visibleItems(model, tab, boundFilter, query, sortIndex) {
   const items = model?.lists?.[tab] || [];
   const filtered = items.filter((item) => {
@@ -221,13 +281,14 @@ function visibleItems(model, tab, boundFilter, query, sortIndex) {
   return [...filtered].sort(comparators[sort]);
 }
 
-export function BagScreen({ model = {}, roleId, onAction = () => {}, onToast = () => {} }) {
-  const { stdout } = useStdout();
-  const columns = Math.max(40, Number(stdout?.columns || 80));
-  const rows = Math.max(12, Number(stdout?.rows || 24));
-  const [tab, setTab] = useState('equipment');
+export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onAction = () => {}, onPreview, onToast = () => {} }) {
+  columns = Math.max(20, Number(columns) || 76);
+  rows = Math.max(5, Number(rows) || 18);
+  const firstAvailableTab = BAG_TABS.find(([name]) => model.lists?.[name]?.length)?.[0] || 'equipment';
+  const [tab, setTab] = useState(firstAvailableTab);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [detailId, setDetailId] = useState(null);
+  const [detailScrollOffset, setDetailScrollOffset] = useState(0);
   const [boundFilter, setBoundFilter] = useState('all');
   const [sortIndex, setSortIndex] = useState(0);
   const [query, setQuery] = useState('');
@@ -235,17 +296,64 @@ export function BagScreen({ model = {}, roleId, onAction = () => {}, onToast = (
   const [marked, setMarked] = useState(() => new Set());
   const [settingsDraft, setSettingsDraft] = useState(null);
   const [settingsIndex, setSettingsIndex] = useState(0);
+  const [draftAutoSalePreview, setDraftAutoSalePreview] = useState(null);
+  const [previewPending, setPreviewPending] = useState(false);
+  const previewRequest = useRef(0);
+  const previewHandler = useRef(onPreview);
+  const mounted = useRef(true);
+  const activeRoleId = useRef(roleId);
+  previewHandler.current = onPreview;
+  activeRoleId.current = roleId;
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   useEffect(() => {
     setMarked(new Set());
     setDetailId(null);
     setSelectedIndex(0);
+    setSettingsDraft(null);
+    setSettingsIndex(0);
+    setBoundFilter('all');
+    setSortIndex(0);
+    setQuery('');
+    setFiltering(false);
   }, [roleId]);
+  const autoSellDraftKey = JSON.stringify(settingsDraft?.autoSell || {});
+  useEffect(() => {
+    if (tab !== 'settings' || !settingsDraft || typeof previewHandler.current !== 'function') return undefined;
+    const request = ++previewRequest.current;
+    setPreviewPending(true);
+    Promise.resolve(previewHandler.current('previewAutoSale', { settings: JSON.parse(autoSellDraftKey) }))
+      .then((result) => {
+        if (request !== previewRequest.current) return;
+        const reply = result?.value ?? result;
+        const preview = reply?.data ?? result?.data;
+        setDraftAutoSalePreview(reply?.ok !== false && preview && Array.isArray(preview.roleEquipIds) ? preview : null);
+        setPreviewPending(false);
+      })
+      .catch(() => {
+        if (request === previewRequest.current) setPreviewPending(false);
+      });
+    return () => {
+      if (request === previewRequest.current) previewRequest.current += 1;
+    };
+  }, [autoSellDraftKey, tab]);
   const items = visibleItems(model, tab, boundFilter, query, sortIndex);
   const activeIndex = Math.min(selectedIndex, Math.max(0, items.length - 1));
   const selected = items[activeIndex] || null;
-  const pageSize = Math.max(5, rows - 10);
-  const firstVisible = Math.max(0, Math.min(items.length - pageSize, activeIndex - Math.floor(pageSize / 2)));
-  const visibleRows = items.slice(firstVisible, firstVisible + pageSize);
+  const detailExpanded = detailId !== null;
+  const detailWidth = Math.max(8, Math.floor(columns * 0.45) - 3);
+  const fullDetailLines = selected ? tooltipLines(selected).flatMap((line) => wrapText(line, detailWidth)) : [];
+  const detailLines = detailExpanded ? fullDetailLines : fullDetailLines.slice(0, 4);
+  const detailCapacity = Math.max(1, rows - 4);
+  const maxDetailScroll = Math.max(0, detailLines.length - detailCapacity);
+  const detailPageStart = Math.min(detailScrollOffset, maxDetailScroll);
+  const visibleDetailLines = detailLines.slice(detailPageStart, detailPageStart + detailCapacity);
+  useEffect(() => { setDetailScrollOffset(0); }, [selected?.id, detailExpanded]);
+  const pageSize = Math.max(1, rows - 3);
+  const { start: firstVisible, end: visibleEnd } = useListWindow(items.length, activeIndex, pageSize);
+  const visibleRows = items.slice(firstVisible, visibleEnd);
 
   function changeTab(nextTab) {
     setTab(nextTab);
@@ -257,6 +365,10 @@ export function BagScreen({ model = {}, roleId, onAction = () => {}, onToast = (
   function moveSelection(amount) {
     if (!items.length) return;
     setSelectedIndex(Math.max(0, Math.min(items.length - 1, activeIndex + amount)));
+  }
+
+  function moveDetailScroll(amount) {
+    setDetailScrollOffset((value) => Math.max(0, Math.min(maxDetailScroll, value + amount)));
   }
 
   function handleItemAction(key) {
@@ -276,13 +388,38 @@ export function BagScreen({ model = {}, roleId, onAction = () => {}, onToast = (
 
   function openSettings() {
     setSettingsDraft(JSON.parse(JSON.stringify(model.settings || {})));
+    setDraftAutoSalePreview(typeof previewHandler.current === 'function' ? null : model.autoSalePreview || null);
     setTab('settings');
     setDetailId(null);
     if (!(model.settings?.potions?.length)) onAction({ name: 'potionList', args: {} });
   }
 
-  function sellAutoSaleCandidates() {
-    const preview = model.autoSalePreview || {};
+  async function sellAutoSaleCandidates() {
+    const settings = settingsDraft?.autoSell || model.settings?.autoSell || {};
+    let preview = draftAutoSalePreview;
+    if (typeof previewHandler.current === 'function') {
+      try {
+        const requestingRole = activeRoleId.current;
+        const result = await previewHandler.current('previewAutoSale', { settings });
+        const reply = result?.value ?? result;
+        if (!mounted.current) return;
+        preview = reply?.data ?? result?.data;
+        if (String(activeRoleId.current) !== String(requestingRole) || result?.ok === false || reply?.ok === false ||
+            !preview || !Array.isArray(preview.roleEquipIds)) {
+          if (String(activeRoleId.current) !== String(requestingRole)) return;
+          onToast(reply?.message || result?.error || '无法读取售卖预览');
+          return;
+        }
+        setDraftAutoSalePreview(preview);
+      } catch (error) {
+        if (!mounted.current) return;
+        onToast(error?.message || '无法读取售卖预览');
+        return;
+      }
+    } else {
+      onToast('无法读取售卖预览');
+      return;
+    }
     const count = Number(preview.count ?? preview.roleEquipIds?.length ?? 0);
     if (!count) {
       onToast('当前背包中没有符合设定条件的装备');
@@ -300,18 +437,19 @@ export function BagScreen({ model = {}, roleId, onAction = () => {}, onToast = (
     const hp = draft.hp || {};
     const mp = draft.mp || {};
     const potions = model.settings?.potions || [];
-    const priorityNames = (group) => (group.priority || []).map((id) =>
-      potions.find((potion) => String(potion.id) === String(id))?.name || (id ? String(id) : '空')).join(' / ');
+    const matchingPotions = (groupName) => potionCatalog(potions, groupName === 'hp' ? 'HP' : 'MP');
+    const priorityNames = (groupName, group) => (group.priority || []).map((id) =>
+      matchingPotions(groupName).find((potion) => String(potion.id) === String(id))?.name || (id ? String(id) : '空')).join(' / ');
     return [
-      ['hp.enabled', `自动回复气血 ${hp.enabled ? '开启' : '关闭'}  优先药品 ${priorityNames(hp) || '未设置'}`],
+      ['hp.enabled', `自动回复气血 ${hp.enabled ? '开启' : '关闭'}  优先药品 ${priorityNames('hp', hp) || '未设置'}`],
       ['hp.threshold', `气血阈值 ${hp.threshold ?? 50}%`],
       ...Array.from({ length: 6 }, (_, index) => [
-        `hp.priority.${index}`, `气血药品优先级 ${index + 1}：${priorityNames({ priority: [hp.priority?.[index] || 0] }) || '空'}`,
+        `hp.priority.${index}`, `气血药品优先级 ${index + 1}：${priorityNames('hp', { priority: [hp.priority?.[index] || 0] }) || '空'}`,
       ]),
-      ['mp.enabled', `自动回复内力 ${mp.enabled ? '开启' : '关闭'}  优先药品 ${priorityNames(mp) || '未设置'}`],
+      ['mp.enabled', `自动回复内力 ${mp.enabled ? '开启' : '关闭'}  优先药品 ${priorityNames('mp', mp) || '未设置'}`],
       ['mp.threshold', `内力阈值 ${mp.threshold ?? 50}%`],
       ...Array.from({ length: 6 }, (_, index) => [
-        `mp.priority.${index}`, `内力药品优先级 ${index + 1}：${priorityNames({ priority: [mp.priority?.[index] || 0] }) || '空'}`,
+        `mp.priority.${index}`, `内力药品优先级 ${index + 1}：${priorityNames('mp', { priority: [mp.priority?.[index] || 0] }) || '空'}`,
       ]),
       ['autoSell.enabled', `自动售卖 ${autoSell.enabled ? '开启' : '关闭'}`],
       ['autoSell.autoSellOnDrop', `掉落后售卖 ${autoSell.autoSellOnDrop ? '开启' : '关闭'}`],
@@ -348,7 +486,7 @@ export function BagScreen({ model = {}, roleId, onAction = () => {}, onToast = (
   function changePotionPriority(path, amount) {
     const [group, , slotText] = path.split('.');
     const slot = Number(slotText);
-    const potions = model.settings?.potions || [];
+    const potions = potionCatalog(model.settings?.potions || [], group === 'hp' ? 'HP' : 'MP');
     if (!potions.length) return;
     setSettingsDraft((current) => {
       const next = JSON.parse(JSON.stringify(current || model.settings || {}));
@@ -390,15 +528,32 @@ export function BagScreen({ model = {}, roleId, onAction = () => {}, onToast = (
     });
   }
 
+  const settingRows = tab === 'settings' ? settingGroups() : [];
+  const settingsWindowSize = Math.max(1, rows - 3);
+  const settingsWindow = useListWindow(settingRows.length, settingsIndex, settingsWindowSize);
+  const tabActions = selected ? actionForItem(selected, tab) : [];
+  const keyHints = tab === 'settings'
+    ? [['↑↓', '选择'], ['PgUp/PgDn', '翻页'], ['Enter', '切换'], ['+/-', '调整'], ['0', '清空'],
+      ['s', '保存'], ['i', '立即售'], ['1-5', '分类'], ['Esc', '返回']]
+    : [
+      ['↑↓', '选择'], ['Enter', '详情'],
+      ...tabActions.map((action) => [action.key, action.key === 'e' && selected?.worn ? '卸下' : ACTION_HINTS[action.key]]),
+      ...(tab === 'equipment' ? [['x', '标记'], ['S', '批售']] : []),
+      ...(detailExpanded && maxDetailScroll ? [['[', '详情上滚'], [']', '详情下滚']] : []),
+      ['1-5', '分类'], ['g', '设置'], ['f', '绑定'], ['o', '排序'], ['/', '搜索'],
+    ];
+  useScreenKeys(keyHints);
+
   useScreenInput((input, key) => {
     if (tab === 'settings') {
+      if (/^[1-5]$/u.test(input)) { changeTab(BAG_TABS[Number(input) - 1][0]); return true; }
       if (input === 's') {
         const { hp = {}, mp = {}, autoSell = {} } = settingsDraft || model.settings || {};
         onAction({ name: 'saveSettings', args: { hp, mp, autoSell } });
         changeTab('equipment');
         return true;
       }
-      if (input === 'i') { sellAutoSaleCandidates(); return true; }
+        if (input === 'i') { void sellAutoSaleCandidates(); return true; }
       if (input === 'h' || input === 'm' || input === 'a' || input === 'o' || input === 'l' || input === 'p' || input === 'c') {
         const paths = { h: 'hp.enabled', m: 'mp.enabled', a: 'autoSell.enabled', o: 'autoSell.autoSellOnDrop',
           l: 'autoSell.byLevelEnabled', p: 'autoSell.byPowerEnabled', c: 'autoSell.protectPotentialUpgrades' };
@@ -433,13 +588,21 @@ export function BagScreen({ model = {}, roleId, onAction = () => {}, onToast = (
       return true;
     }
     if (input === '/') { setFiltering(true); setQuery(''); return true; }
-    if (input === '1' || input === '2' || input === '3' || input === '4' || input === '5') {
+    if (/^[1-5]$/u.test(input)) {
       changeTab(BAG_TABS[Number(input) - 1][0]); return true;
     }
     if (input === 'g') { openSettings(); return true; }
     if (input === 'f') { setBoundFilter((value) => value === 'all' ? 'bound' : value === 'bound' ? 'unbound' : 'all'); return true; }
     if (input === 'o') { setSortIndex((value) => (value + 1) % SORT_OPTIONS.length); return true; }
+    if (input === '[' || input === ']') {
+      if (detailExpanded) moveDetailScroll(input === '[' ? -3 : 3);
+      return true;
+    }
     if (input === 'x' && selected && tab === 'equipment') {
+      if (selected.worn) {
+        onToast('已穿戴装备不能批量出售');
+        return true;
+      }
       setMarked((value) => {
         const next = new Set(value);
         if (next.has(selected.id)) next.delete(selected.id); else next.add(selected.id);
@@ -468,63 +631,85 @@ export function BagScreen({ model = {}, roleId, onAction = () => {}, onToast = (
   });
 
   if (tab === 'settings') {
-    const settingRows = settingGroups();
-    const visibleCount = Math.max(5, rows - 12);
-    const firstSetting = Math.max(0, Math.min(settingRows.length - visibleCount,
-      settingsIndex - Math.floor(visibleCount / 2)));
-    const visibleSettings = settingRows.slice(firstSetting, firstSetting + visibleCount);
-    return html`<${Box} flexDirection="column">
-      <${Text} bold>自动回复与自动售卖</${Text}>
-      <${Text} dimColor>↑/↓ j/k 选择  PgUp/PgDn 翻页  Enter 切换  +/- 调整数值/药品  0 清空药品  s 保存  Esc 返回</${Text}>
-      ${model.autoSalePreview ? html`<${Text}>自动售卖候选 ${model.autoSalePreview.count ?? 0} 件，预计获得 ${money(model.autoSalePreview.proceeds)}  · i 立即售卖</${Text}>` : null}
-      ${visibleSettings.map(([path, label], offset) => {
-        const index = firstSetting + offset;
-        return html`<${Text} key=${path} inverse=${index === settingsIndex}>${truncateDisplay(label, columns - 4)}</${Text}>`;
-      })}
+    const preview = typeof previewHandler.current === 'function' ? draftAutoSalePreview : model.autoSalePreview;
+    return html`<${Box} flexDirection="column" flexGrow=${1}>
+      <${ScreenHeader} title="背包" context="自动回复与自动售卖" />
+      <${SubTabs} labels=${BAG_VIEWS.map(([name, label, key], index) => ({ label, key: key || index + 1 }))}
+        active=${BAG_VIEWS.findIndex(([name]) => name === tab)} columns=${columns}
+        onSelect=${(index) => BAG_VIEWS[index][0] === 'settings' ? openSettings() : changeTab(BAG_VIEWS[index][0])} />
+      <${Text} dimColor>${previewPending ? '正在计算售卖预览…' : preview
+        ? `自动售卖候选 ${preview.count ?? 0} 件  ·  预计获得 ${money(preview.proceeds)}  ·  ${settingsIndex + 1}/${settingRows.length}`
+        : `设置 ${settingsIndex + 1}/${settingRows.length}`}</${Text}>
+      <${MouseTarget} flexDirection="column" flexGrow=${1}
+        onWheel=${(delta) => setSettingsIndex((value) => Math.max(0, Math.min(settingRows.length - 1, value + delta * 3)))}>
+        ${settingRows.slice(settingsWindow.start, settingsWindow.end).map(([path, label], offset) => {
+          const index = settingsWindow.start + offset;
+          return html`<${MouseTarget} key=${path} onClick=${() => {
+            if (index === settingsIndex) toggleSetting(path);
+            else setSettingsIndex(index);
+          }}>
+            <${Text} inverse=${index === settingsIndex}>${index === settingsIndex ? '› ' : '  '}${truncateDisplay(label, columns - 4)}</${Text}>
+          </${MouseTarget}>`;
+        })}
+      </${MouseTarget}>
     </${Box}>`;
   }
 
-  const detail = detailId === null ? null : items.find((item) => item.id === detailId) || selected;
   const capacity = model.capacity || {};
   const markedIds = marked;
+  const context = tab.startsWith('warehouse') ? `仓库 ${items.length} 件` : `${items.length} 件`;
   return html`<${Box} flexDirection="column" flexGrow=${1}>
-    <${Box}>
-      ${BAG_TABS.map(([keyName, label], index) => html`<${Text} key=${keyName} bold=${tab === keyName}>
-        ${index + 1} ${label}${index < BAG_TABS.length - 1 ? '  ' : ''}
-      </${Text}>`)}
-      <${Text} dimColor>  [g 设置]</${Text}>
-    </${Box}>
+    <${ScreenHeader} title="背包" context=${tab === 'settings' ? '自动回复与自动售卖' : context} />
+    <${SubTabs} labels=${BAG_VIEWS.map(([name, label, key], index) => ({ label, key: key || index + 1 }))}
+      active=${BAG_VIEWS.findIndex(([name]) => name === tab)} columns=${columns}
+      onSelect=${(index) => BAG_VIEWS[index][0] === 'settings' ? openSettings() : changeTab(BAG_VIEWS[index][0])} />
     <${Text} dimColor>
       ${tab.startsWith('warehouse') ? '仓库 200格' : `背包容量 装备 ${capacity.equip ?? 72} 道具 ${capacity.prop ?? 72} 材料 ${capacity.mat ?? 72}`}
       ${'  ·  '}${boundFilter === 'all' ? '全部绑定状态' : boundFilter === 'bound' ? '仅已绑定' : '仅未绑定'}
       ${'  ·  '}排序 ${SORT_OPTIONS[sortIndex]}  ${filtering ? `筛选 /${query}` : query ? `筛选 ${query}` : ''}
+      ${'  ·  '}${items.length ? `${activeIndex + 1}/${items.length}` : `0/${items.length}`}
     </${Text}>
     <${Box} flexDirection="row" flexGrow=${1}>
-      <${Box} flexDirection="column" width="48%">
+      <${MouseTarget} flexDirection="column" width="55%" onWheel=${(delta) => moveSelection(delta * 3)}>
         ${visibleRows.length ? visibleRows.map((item, offset) => {
           const index = firstVisible + offset;
-          const text = `${markedIds.has(item.id) ? '◆ ' : ''}${item.name || '未知物品'}  ${qualityName(item)}  ×${item.count ?? 1}${item.bound ? '  已绑定' : ''}${item.locked ? '  已锁定' : ''}${item.worn ? '  已穿戴' : ''}`;
-          return html`<${Text} key=${String(item.id)} inverse=${index === activeIndex}>${truncateDisplay(text, Math.floor(columns * 0.47) - 2)}</${Text}>`;
+          const metadata = [qualityName(item), `Lv${item.level ?? '—'}`];
+          if (item.bound) metadata.push('绑');
+          if (Number(item.enhance) > 0) metadata.push(`+${item.enhance}`);
+          const gemCount = occupiedGemCount(item);
+          if (gemCount) metadata.push(`${gemCount}宝石`);
+          else if (item.hasGems) metadata.push('宝石');
+          if (item.locked) metadata.push('锁');
+          if (item.worn) metadata.push('穿戴中');
+          if (Number(item.count ?? 1) > 1) metadata.push(`×${item.count}`);
+          const prefix = `${index === activeIndex ? '› ' : '  '}${markedIds.has(item.id) ? '*' : ''}`;
+          const metaText = metadata.join(' ');
+          const rowWidth = Math.max(1, Math.floor(columns * 0.55) - 3);
+          const nameWidth = Math.max(1, rowWidth - displayWidth(prefix) - displayWidth(metaText) - 1);
+          const rowText = `${prefix}${truncateDisplay(item.name || '未知物品', nameWidth)} ${metaText}`;
+          return html`<${MouseTarget} key=${String(item.id)} onClick=${() => {
+            if (index === activeIndex) setDetailId(item.id);
+            else setSelectedIndex(index);
+          }}>
+            <${Text} inverse=${index === activeIndex}>${rowText}</${Text}>
+          </${MouseTarget}>`;
         }) : html`<${Text} dimColor>暂无物品</${Text}>`}
-      </${Box}>
-      <${Box} flexDirection="column" width="52%" paddingLeft=${1}>
-        ${detail ? tooltipLines(detail).slice(0, Math.max(5, rows - 10)).map((line, index) => html`<${Text} key=${index}>${truncateDisplay(line, Math.ceil(columns * 0.5) - 2)}</${Text}>`)
-          : selected ? html`<${Text} dimColor>选择物品后按 Enter 查看详情</${Text}>` : html`<${Text} dimColor>无选中物品</${Text}>`}
-      </${Box}>
+      </${MouseTarget}>
+      <${MouseTarget} flexDirection="column" width="45%" paddingLeft=${1}
+        onWheel=${(delta) => detailExpanded && moveDetailScroll(delta * 3)}>
+        ${selected ? html`<${Box} flexDirection="column">
+          ${detailExpanded && maxDetailScroll > 0
+            ? html`<${Text} dimColor>详情 ${detailPageStart + 1}-${Math.min(detailPageStart + detailCapacity, detailLines.length)}/${detailLines.length}</${Text}>`
+            : null}
+          ${visibleDetailLines.map((line, index) => html`<${Text} key=${index}>${line}</${Text}>`)}
+        </${Box}>`
+          : html`<${Text} dimColor>无选中物品</${Text}>`}
+      </${MouseTarget}>
     </${Box}>
-    <${Text} dimColor>↑/↓ j/k 选择  Enter 详情  e 装备  u 使用  s 出售  x 标记  S 批量出售  l 锁定  d 存入  w 取出  f 绑定筛选  o 排序  / 搜索</${Text}>
   </${Box}>`;
 }
 
 export function actions(model = {}) {
-  const all = Object.entries(model.lists || {}).flatMap(([tab, rows]) =>
+  return Object.entries(model.lists || {}).flatMap(([tab, rows]) =>
     (rows || []).slice(0, 40).flatMap((item) => actionForItem(item, tab)));
-  const preview = model.autoSalePreview;
-  if (Number(preview?.count) > 0 && Array.isArray(preview.roleEquipIds)) {
-    all.unshift({ key: 'i', label: `立即售卖符合条件的 ${preview.count} 件装备`, name: 'sellBatch',
-      args: { roleEquipIds: preview.roleEquipIds },
-      confirm: `确定要立即售卖背包中符合条件的 ${preview.count} 件装备吗？预计可获得 ${money(preview.proceeds)}。`,
-      confirmTitle: '立即售卖确认' });
-  }
-  return all;
 }

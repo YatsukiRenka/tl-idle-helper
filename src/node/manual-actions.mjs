@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { legacySkillCost, legacySkillCanUpgrade } from './skill-cost.mjs';
+import { levelUpThreshold } from './leveling.mjs';
 
 export const MANUAL_COMMAND_TYPES = Object.freeze([
   'COMBAT_START', 'COMBAT_STOP', 'COMBAT_QUEUE_SKILL', 'ENTER_MAP', 'GET_MONSTER_TMPL',
@@ -13,8 +14,8 @@ const ALLOWED_COMMANDS = new Set(MANUAL_COMMAND_TYPES);
 const DEFAULT_TIMEOUT = 15_000;
 const POTION_PENDING_MS = 5_000;
 const CHAT_THROTTLE_MS = 2_000;
+const HANDOFF_TIMEOUT = 3_000;
 const QINHUANG_MAPS = new Set([20054, 20055]);
-const hatchRequestIds = new Map();
 
 function role(state) {
   return state?.character?.role ?? null;
@@ -81,11 +82,18 @@ function mapEntryError(state, map) {
   return '';
 }
 
+function manualMapEntryError(state, map) {
+  const invalid = mapEntryError(state, map);
+  if (invalid) return invalid;
+  if (Number(map.id) === 20055) return '秦皇地宫二层需要通过队伍进入';
+  return '';
+}
+
 function requireConnection(connection) {
   return connected(connection) ? '' : '连接已断开，正在等待重连';
 }
 
-function actionPlan(name, args, state, connection, now) {
+function actionPlan(name, args, state, connection, now, storage) {
   const currentRole = role(state);
   const battleStage = stage(state);
 
@@ -126,7 +134,7 @@ function actionPlan(name, args, state, connection, now) {
       const map = mapById(state, args.mapId);
       if (name === 'qinhuangSoloEnter' && Number(map?.id) !== 20054)
         return { error: '单人进入仅支持秦皇地宫一层' };
-      const invalid = mapEntryError(state, map);
+      const invalid = manualMapEntryError(state, map);
       if (invalid) return { error: invalid };
       const offline = requireConnection(connection);
       if (offline) return { error: offline };
@@ -147,7 +155,7 @@ function actionPlan(name, args, state, connection, now) {
     }
     case 'goToMap': {
       const map = mapById(state, args.mapId);
-      const invalid = mapEntryError(state, map);
+      const invalid = manualMapEntryError(state, map);
       if (invalid) return { error: invalid };
       const offline = requireConnection(connection);
       if (offline) return { error: offline };
@@ -182,6 +190,7 @@ function actionPlan(name, args, state, connection, now) {
         success: '秦皇地宫队伍操作成功', failure: (message) => message || '秦皇地宫队伍操作失败' };
     }
     case 'qinhuangJoin': {
+      if (battleStage !== 'idle') return { error: '战斗中无法加入队伍' };
       const map = mapById(state, args.mapId ?? currentRole?.mapId);
       if (!QINHUANG_MAPS.has(Number(map?.id))) return { error: '请选择秦皇地宫地图' };
       const invalid = mapEntryError(state, map);
@@ -245,7 +254,7 @@ function actionPlan(name, args, state, connection, now) {
     }
     case 'levelUp': {
       if (!currentRole) return { error: '角色资料尚未加载' };
-      const upgradeExp = Number(state.character.upgradeExp ?? currentRole.upgradeExp ?? Infinity);
+      const upgradeExp = levelUpThreshold(currentRole, state.character);
       if (Number(currentRole.currentExp || 0) < upgradeExp) return { error: '经验不足，无法升级' };
       const offline = requireConnection(connection);
       if (offline) return { error: offline };
@@ -268,12 +277,17 @@ function actionPlan(name, args, state, connection, now) {
       if (offline) return { error: offline };
       const hasHatch = effects.some((effect) => effect.type === 'HATCH_PET');
       const payload = { bagItemId: item.id, count: 1 };
-      if (hasHatch) payload.requestId = randomUUID();
-      else if ([98001, 98002].includes(itemTemplateId(item)) && currentRole)
-        payload.requestId = retainedUseRequestId(currentRole.id, item.id);
-      for (const kind of potionKinds) state.pendingPotionUses[kind] = now + POTION_PENDING_MS;
+      const retainsRequestId = [98001, 98002].includes(itemTemplateId(item)) && currentRole;
+      if (retainsRequestId) payload.requestId = retainedUseRequestId(currentRole.id, item.id, storage);
+      else if (hasHatch) payload.requestId = randomUUID();
       return { type: 'USE_ITEM', payload, responseType: 'USE_ITEM_RESPONSE', success: '道具使用成功',
-        failure: '使用失败', data: { bagItemId: item.id }, potionKinds: [...potionKinds] };
+        failure: '使用失败', data: { bagItemId: item.id }, potionKinds: [...potionKinds],
+        onSent: () => {
+          for (const kind of potionKinds) state.pendingPotionUses[kind] = now + POTION_PENDING_MS;
+        },
+        ...(retainsRequestId && { onResponse: (packet) => {
+          if (packet.success === true) clearRetainedUseRequestId(currentRole.id, item.id, storage);
+        } }) };
     }
     case 'sellItem': {
       const gear = args.kind === 'gear';
@@ -287,6 +301,7 @@ function actionPlan(name, args, state, connection, now) {
       if (count === null) return { error: '请输入有效数量' };
       const payload = gear ? { roleEquipId: item.id, count } : { bagItemId: item.id, count };
       return { type: 'SHOP_SELL', payload: salePayload(payload, connection), responseType: 'SHOP_SELL_RESPONSE',
+        serializedResponse: true,
         success: '出售成功', failure: '出售失败',
         data: { count, price: price * count } };
     }
@@ -295,11 +310,12 @@ function actionPlan(name, args, state, connection, now) {
       if (!ids.length) return { error: '请选择要出售的装备' };
       const equipments = ids.map((id) => rowById(state.character.equipments, id));
       if (equipments.some((item) => !item)) return { error: '批量出售仅支持出售装备' };
-      if (equipments.some((item) => item.isLocked)) return { error: '该装备无法出售' };
+      if (equipments.some((item) => item.isLocked))
+        return { error: '装备已锁定，请先按住 Shift 左键点击装备解锁' };
       if (equipments.some((item) => item.isEquipped)) return { error: '该装备无法出售' };
       if (equipments.some((item) => !(itemPrice(item) > 0))) return { error: '该装备无法出售' };
       return { type: 'SHOP_SELL_BATCH', payload: salePayload({ roleEquipIds: ids }, connection),
-        responseType: 'SHOP_SELL_RESPONSE', success: '出售成功',
+        responseType: 'SHOP_SELL_RESPONSE', serializedResponse: true, success: '出售成功',
         failure: '出售失败', data: { count: ids.length } };
     }
     case 'deposit':
@@ -329,6 +345,8 @@ function actionPlan(name, args, state, connection, now) {
       settings.hp = args.hp ?? settings.hp;
       settings.mp = args.mp ?? settings.mp;
       settings.autoSell = args.autoSell ?? settings.autoSell;
+      const potionError = validatePotionPriorities(state, settings.hp, settings.mp);
+      if (potionError) return { error: potionError };
       const serialized = JSON.stringify(settings);
       return { type: 'UPDATE_SETTINGS', payload: { settings: serialized }, sent: '设置已保存',
         data: { hp: settings.hp, mp: settings.mp, autoSell: settings.autoSell },
@@ -342,11 +360,19 @@ function actionPlan(name, args, state, connection, now) {
     case 'setRageSkill': {
       const action = name === 'setStance' ? 'stance' : 'rage';
       if (battleStage !== 'idle') return { error: '战斗中无法更改技能设置' };
-      const skill = characterSkill(state, args.id);
-      if (!skill?.learned) return { error: '该技能尚未学会' };
       const currentKey = action === 'rage' ? 'rageSkill' : 'stance';
       const current = state.character.characterSkills?.[currentKey];
-      const id = Number(current?.id ?? current?.skillId ?? current) === Number(args.id) ? 0 : args.id;
+      const selectedId = Number(args.id);
+      const currentId = Number(current?.id ?? current?.skillId ?? current);
+      const clears = selectedId === 0 || selectedId === currentId;
+      const skill = clears ? null : characterSkill(state, selectedId);
+      if (!clears && !skill?.learned) return { error: '该技能尚未学会' };
+      const definition = skill?.definition ?? skill ?? {};
+      if (!clears && action === 'stance' && !String(definition.kind || '').includes('姿态'))
+        return { error: '该技能不能设置为姿态' };
+      if (!clears && action === 'rage' && !(Number(definition.rage) > 0))
+        return { error: '该技能不能设置为怒气技' };
+      const id = clears ? 0 : selectedId;
       const offline = requireConnection(connection);
       if (offline) return { error: offline };
       return { type: 'UPGRADE_SKILL', payload: { action, id }, responseType: 'UPGRADE_SKILL_RESPONSE',
@@ -370,18 +396,23 @@ function actionPlan(name, args, state, connection, now) {
       return { type: 'UPGRADE_SKILL', payload: { roleSkillId: skill.id,
         expectedLevel, requestId: `skill_${skill.id}_${expectedLevel}` },
       responseType: 'UPGRADE_SKILL_RESPONSE', requestId: `skill_${skill.id}_${expectedLevel}`,
-      success: '技能升级成功', failure: '技能升级失败',
+      serializedResponse: true, success: '技能升级成功', failure: '技能升级失败',
       data: { roleSkillId: skill.id } };
     }
     case 'buyShopItem': {
       const item = rowById(state.shop.items, args.shopItemId);
       if (!item) return { error: '商品不存在' };
+      if (['时装店', '发型图'].includes(item.category2)) return { error: '下一版本提供' };
       const count = validCount(args.count, Number.MAX_SAFE_INTEGER);
       if (count === null) return { error: '请输入有效数量' };
       return { type: 'SHOP_BUY', payload: { shopItemId: item.id, count },
         responseType: 'SHOP_BUY_RESPONSE', success: '购买成功',
         failure: '购买失败',
         data: { shopItemId: item.id, count } };
+    }
+    case 'previewAutoSale': {
+      if (typeof state.autoSalePreview !== 'function') return { error: '出售预览暂不可用' };
+      return { local: true, sent: '出售预览已更新', data: state.autoSalePreview(args.settings) };
     }
     case 'sendChat': {
       let content = String(args.content ?? '').trim();
@@ -408,8 +439,8 @@ function actionPlan(name, args, state, connection, now) {
       if (args.bagItemId != null) payload.bagItemId = String(args.bagItemId);
       const offline = requireConnection(connection);
       if (offline) return { error: offline };
-      lastChatSent.set(roleId, now);
-      return { type: 'CHAT_SEND', payload, sent: '消息已发送', data: { content } };
+      return { type: 'CHAT_SEND', payload, sent: '消息已发送', data: { content },
+        onSent: () => lastChatSent.set(roleId, now) };
     }
     case 'onlineList':
       return { type: 'GET_ONLINE_LIST', payload: {}, responseType: 'GET_ONLINE_LIST_RESPONSE',
@@ -429,6 +460,7 @@ function actionPlan(name, args, state, connection, now) {
 const lastChatSent = new Map();
 
 function parseEffects(value) {
+  if (Array.isArray(value)) return value;
   try {
     const effects = JSON.parse(value || '[]');
     return Array.isArray(effects) ? effects : [];
@@ -447,11 +479,32 @@ function parseObject(value) {
 }
 
 function characterSkill(state, id) {
-  for (const heart of state.character.characterSkills?.hearts || []) {
-    const skill = (heart.skills || []).find((entry) => Number(entry.definition?.id ?? entry.id) === Number(id));
-    if (skill) return skill;
+  const book = state.character.characterSkills;
+  const skills = [
+    ...(Array.isArray(book?.skills) ? book.skills : []),
+    ...(book?.hearts || []).flatMap((heart) => heart.skills || []),
+  ];
+  return skills.find((entry) => Number(entry.definition?.id ?? entry.id) === Number(id)) ?? null;
+}
+
+function validatePotionPriorities(state, hp, mp) {
+  for (const [kind, settings] of [['hp', hp], ['mp', mp]]) {
+    if (settings?.priority === undefined) continue;
+    if (!Array.isArray(settings.priority)) return '药品优先级格式不正确';
+    for (const selected of settings.priority) {
+      const id = Number(selected);
+      if (selected == null || selected === '' || id === 0) continue;
+      if (!Number.isSafeInteger(id) || id < 0) return '请选择有效药品';
+      const template = state.potionTemplates.find((potion) =>
+        Number(potion.id ?? potion.itemId ?? potion.itemTmpl?.id) === id);
+      if (!template) return '药品列表已更新，请重新选择';
+      const effects = parseEffects(template.useEffect ?? template.itemTmpl?.useEffect);
+      const supportsKind = effects.some((effect) => effect.type === 'HEAL' &&
+        String(effect.attr).toLowerCase() === kind);
+      if (!supportsKind) return kind === 'hp' ? '该药品无法恢复气血' : '该药品无法恢复内力';
+    }
   }
-  return null;
+  return '';
 }
 
 function upgradeSkillPlan(state, connection, { action, id, expectedLevel }) {
@@ -477,10 +530,23 @@ function salePayload(payload, connection) {
   return { ...payload, requestId: randomUUID(), baseVersion: Number(connection.receivedRoleVersion || 0) };
 }
 
-function retainedUseRequestId(roleId, itemId) {
-  const key = `${roleId}:${itemId}`;
-  if (!hatchRequestIds.has(key)) hatchRequestIds.set(key, randomUUID());
-  return hatchRequestIds.get(key);
+function retainedUseRequestKey(roleId, itemId) {
+  return `tl-cli:pending-hatch:${roleId}:${itemId}`;
+}
+
+function retainedUseRequestId(roleId, itemId, storage) {
+  const key = retainedUseRequestKey(roleId, itemId);
+  const existing = storage?.getItem(key);
+  if (typeof existing === 'string' && existing) return existing;
+  const requestId = randomUUID();
+  storage?.setItem(key, requestId);
+  storage?.flush();
+  return requestId;
+}
+
+function clearRetainedUseRequestId(roleId, itemId, storage) {
+  storage?.removeItem(retainedUseRequestKey(roleId, itemId));
+  storage?.flush();
 }
 
 function requestIdOf(packet) {
@@ -492,64 +558,152 @@ function packetMessage(packet) {
   return String(packet?.message ?? packet?.data?.message ?? '').trim();
 }
 
-function bridgeBusy(controller, plan) {
-  const bridge = controller?.bridge;
-  if (!bridge) return false;
-  const expected = plan.responseType;
-  const waiter = bridge.waiter;
-  if (expected && waiter?.responseType === expected) {
-    const wantedId = plan.requestId == null ? null : String(plan.requestId);
-    const activeId = waiter.requestId == null ? null : String(waiter.requestId);
-    if (wantedId === null || activeId === wantedId) return true;
+export class ResponseRegistry {
+  constructor() {
+    this.entries = new Set();
+    this.listeners = new Set();
   }
-  for (const pending of bridge.queryWaiters?.values?.() || []) {
-    if (expected && pending.responseType === expected) {
-      const wantedId = plan.requestId == null ? null : String(plan.requestId);
-      const activeId = pending.requestId == null ? null : String(pending.requestId);
-      if (wantedId === null || activeId === wantedId) return true;
+
+  conflicts(responseType, requestId, source) {
+    return [...this.entries].some((entry) => {
+      // Manual responses can arrive as generic ERROR packets without a response type.
+      // Keep them exclusive with other owners; autopilot reads still parallelize when keyed.
+      if (entry.source !== source || source === 'manual' || entry.source === 'manual') return true;
+      return entry.responseType === responseType &&
+        (requestId == null || entry.requestId == null || String(entry.requestId) === String(requestId));
+    });
+  }
+
+  async acquire(responseType, requestId = null, source = 'manual', cancelled = () => false, waitTimeout = 0) {
+    const deadline = waitTimeout > 0 ? Date.now() + waitTimeout : Infinity;
+    while (this.conflicts(responseType, requestId, source)) {
+      if (cancelled()) throw new Error('手动操作已关闭');
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error('托管正在执行操作，请稍候');
+      const woke = await new Promise((resolve) => {
+        let timer;
+        const finish = () => {
+          clearTimeout(timer);
+          this.listeners.delete(finish);
+          resolve(true);
+        };
+        this.listeners.add(finish);
+        if (Number.isFinite(deadline)) timer = setTimeout(() => {
+          this.listeners.delete(finish);
+          resolve(false);
+        }, remaining);
+      });
+      if (!woke) throw new Error('托管正在执行操作，请稍候');
     }
+    if (cancelled()) throw new Error('手动操作已关闭');
+    const entry = { responseType, requestId: requestId == null ? null : String(requestId), source, waiter: null };
+    this.entries.add(entry);
+    let released = false;
+    return {
+      entry,
+      release: () => {
+        if (released) return;
+        released = true;
+        this.entries.delete(entry);
+        this.wake();
+      },
+    };
   }
-  return false;
+
+  soleOwner(responseType, entry) {
+    const matching = [...this.entries].filter((candidate) => candidate.responseType === responseType);
+    return matching.length === 1 && matching[0] === entry;
+  }
+
+  wake() {
+    const listeners = [...this.listeners];
+    this.listeners.clear();
+    for (const resolve of listeners) resolve();
+  }
+}
+
+function hasAutopilotRequest(bridge, responseRegistry) {
+  if ([...(responseRegistry?.entries ?? [])].some((entry) => entry.source === 'autopilot')) return true;
+  if (!bridge) return false;
+  if (typeof bridge.pendingWaiters === 'function' && bridge.pendingWaiters().length) return true;
+  return Boolean(bridge.waiter || bridge.queryWaiters?.size || bridge.manualResponse);
+}
+
+function isQinhuangMutation(name) {
+  return ['qinhuangCreate', 'qinhuangJoin', 'qinhuangStart', 'qinhuangLeave'].includes(name);
 }
 
 export class ManualActions {
-  constructor({ state, connection, controller, now = Date.now, timeout = null } = {}) {
+  constructor({ state, connection, controller, storage, responseRegistry, now = Date.now,
+    timeout = null, handoffTimeout = HANDOFF_TIMEOUT } = {}) {
     this.state = state;
     this.connection = connection;
     this.controller = controller;
+    this.storage = storage;
+    this.responseRegistry = responseRegistry ?? new ResponseRegistry();
     this.now = now;
     this.timeout = timeout ?? connection?.timings?.stageResponseTimeout ?? DEFAULT_TIMEOUT;
-    this.pending = new Map();
+    this.handoffTimeout = handoffTimeout;
+    this.activeTasks = 0;
+    this.qinhuangPending = false;
     this.closed = false;
   }
 
   get active() {
-    return [...this.pending.values()].some((waiters) => waiters.length > 0) || Boolean(this.idleWaiters?.size);
+    return this.activeTasks > 0 || Boolean(this.idleWaiters?.size);
   }
 
   input() {
     this.holdAutopilot();
   }
 
-  holdAutopilot() {
-    const until = this.now() + 5000;
+  holdAutopilot(duration = 5000) {
+    const until = this.now() + duration;
     this.controller.manualUntil = Math.max(Number(this.controller.manualUntil || 0), until);
   }
 
   async execute(name, args = {}) {
-    this.holdAutopilot();
+    const qinhuangMutation = isQinhuangMutation(name);
+    this.input();
+    this.activeTasks++;
+    let ownsQinhuangPending = false;
     let result;
     try {
-      if (this.closed) throw new Error('手动操作已关闭');
-      const plan = actionPlan(name, args, this.state, this.connection, this.now());
-      if (plan.error) result = { ok: false, message: plan.error, data: null };
-      else if (plan.sequence) result = await this.goToMap(plan.mapId);
-      else result = await this.runPlan(plan);
+      if (qinhuangMutation && this.qinhuangPending) {
+        result = { ok: false, message: '秦皇地宫操作正在处理中，请稍候', data: null };
+      } else {
+        if (qinhuangMutation) {
+          this.qinhuangPending = true;
+          ownsQinhuangPending = true;
+        }
+        if (this.closed) throw new Error('手动操作已关闭');
+        if (!(await this.waitForAutopilotStep())) {
+          result = { ok: false, message: '托管正在执行操作，请稍候', data: null };
+        } else {
+          const plan = actionPlan(name, args, this.state, this.connection, this.now(), this.storage);
+          if (plan.error) result = { ok: false, message: plan.error, data: null };
+          else if (plan.sequence) result = await this.goToMap(plan.mapId);
+          else if (plan.local) result = { ok: true, message: plan.sent, data: plan.data ?? null };
+          else result = await this.runPlan(plan, name, args);
+        }
+      }
     } catch (error) {
       result = { ok: false, message: error instanceof Error ? error.message : String(error), data: null };
+    } finally {
+      if (ownsQinhuangPending) this.qinhuangPending = false;
+      this.activeTasks--;
     }
     this.logResult(result);
     return result;
+  }
+
+  async waitForAutopilotStep() {
+    const deadline = Date.now() + this.handoffTimeout;
+    while (this.controller?.busy || hasAutopilotRequest(this.controller?.bridge, this.responseRegistry)) {
+      if (this.closed || Date.now() >= deadline) return false;
+      await new Promise((resolve) => setTimeout(resolve, Math.min(25, deadline - Date.now())));
+    }
+    return !this.closed;
   }
 
   async goToMap(mapId) {
@@ -566,9 +720,9 @@ export class ManualActions {
       const idle = await idleWait.promise;
       if (!idle) return { ok: false, message: '战斗状态更新超时', data: null };
     }
-    const plan = actionPlan('travel', { mapId }, this.state, this.connection, this.now());
+    const plan = actionPlan('travel', { mapId }, this.state, this.connection, this.now(), this.storage);
     if (plan.error) return { ok: false, message: plan.error, data: null };
-    return this.runPlan(plan);
+    return this.runPlan(plan, 'travel', { mapId });
   }
 
   waitForIdle() {
@@ -599,62 +753,90 @@ export class ManualActions {
 
   clearPending(message = '手动操作已取消') {
     const error = message instanceof Error ? message : new Error(String(message));
-    for (const waiters of [...this.pending.values()]) {
-      for (const waiter of [...waiters]) {
-        this.removeWaiter(waiter);
-        waiter.reject(error);
-      }
+    for (const entry of [...this.responseRegistry.entries]) {
+      if (entry.source !== 'manual' || !entry.waiter) continue;
+      const waiter = entry.waiter;
+      this.removeWaiter(waiter);
+      waiter.reject(error);
     }
     for (const waiter of [...(this.idleWaiters || [])]) {
       this.removeIdleWaiter(waiter);
       waiter.reject(error);
     }
+    this.responseRegistry.wake();
   }
 
-  async runPlan(plan) {
+  async runPlan(plan, name, args) {
     if (!ALLOWED_COMMANDS.has(plan.type)) throw new Error('动作不在手动操作允许列表');
     const offline = requireConnection(this.connection);
     if (offline) return { ok: false, message: offline, data: null };
-    if (bridgeBusy(this.controller, plan))
-      return { ok: false, message: '上一个动作尚未完成', data: null };
 
     if (!plan.responseType) {
+      if (!(await this.waitForAutopilotStep()))
+        return { ok: false, message: '托管正在执行操作，请稍候', data: null };
+      plan = actionPlan(name, args, this.state, this.connection, this.now(), this.storage);
+      if (plan.error) return { ok: false, message: plan.error, data: null };
+      if (plan.responseType) return this.runPlan(plan, name, args);
       this.connection.send(plan.type, plan.payload);
       plan.onSent?.();
       return { ok: true, message: plan.sent || '操作指令已发送', data: plan.data ?? { sent: true } };
     }
 
-    let packet;
+    const registryRequestId = (candidate) => candidate.serializedResponse
+      ? null : candidate.requestId ?? candidate.payload?.requestId ?? null;
+    const reservation = await this.responseRegistry.acquire(
+      plan.responseType, registryRequestId(plan), 'manual', () => this.closed, this.handoffTimeout,
+    );
     try {
-      packet = await this.sendAndWait(plan);
+      if (this.closed) throw new Error('手动操作已关闭');
+      if (!(await this.waitForAutopilotStep()))
+        return { ok: false, message: '托管正在执行操作，请稍候', data: null };
+      plan = actionPlan(name, args, this.state, this.connection, this.now(), this.storage);
+      if (plan.error) return { ok: false, message: plan.error, data: null };
+      if (!plan.responseType || plan.responseType !== reservation.entry.responseType) {
+        reservation.release();
+        return this.runPlan(plan, name, args);
+      }
+      reservation.entry.requestId = registryRequestId(plan) == null
+        ? null : String(registryRequestId(plan));
+
+      let packet;
+      try {
+        packet = await this.sendAndWait(plan, reservation);
+      } catch (error) {
+        this.clearPotionUses(plan.potionKinds);
+        throw error;
+      }
+      plan.onResponse?.(packet);
+      const serverMessage = packetMessage(packet);
+      const ok = packet.success === true;
+      if (!ok) this.clearPotionUses(plan.potionKinds);
+      const fallback = typeof plan.failure === 'function' ? plan.failure('') : plan.failure;
+      const message = serverMessage || (ok ? plan.success : fallback) || '操作失败';
+      return { ok, message, data: ok ? plan.data ?? null : null };
     } catch (error) {
-      this.clearPotionUses(plan.potionKinds);
       throw error;
+    } finally {
+      reservation.release();
     }
-    const serverMessage = packetMessage(packet);
-    const ok = packet.success === true;
-    if (!ok) this.clearPotionUses(plan.potionKinds);
-    const fallback = typeof plan.failure === 'function' ? plan.failure('') : plan.failure;
-    const message = serverMessage || (ok ? plan.success : fallback) || '操作失败';
-    return { ok, message, data: ok ? plan.data ?? null : null };
   }
 
   clearPotionUses(kinds = []) {
     for (const kind of kinds || []) delete this.state.pendingPotionUses[kind];
   }
 
-  sendAndWait(plan) {
+  sendAndWait(plan, reservation) {
     return new Promise((resolve, reject) => {
       const waiter = {
         responseType: plan.responseType,
         requestId: plan.requestId ?? plan.payload?.requestId ?? null,
+        reservation: reservation.entry,
+        action: plan.payload?.action ?? null,
         resolve,
         reject,
         timer: null,
       };
-      const waiters = this.pending.get(waiter.responseType) ?? [];
-      waiters.push(waiter);
-      this.pending.set(waiter.responseType, waiters);
+      reservation.entry.waiter = waiter;
       waiter.timer = setTimeout(() => {
         this.removeWaiter(waiter);
         reject(new Error('响应超时，请重试'));
@@ -662,6 +844,7 @@ export class ManualActions {
       try {
         if (!ALLOWED_COMMANDS.has(plan.type)) throw new Error('动作不在手动操作允许列表');
         this.connection.send(plan.type, plan.payload);
+        plan.onSent?.();
       } catch (error) {
         this.removeWaiter(waiter);
         reject(error);
@@ -671,13 +854,25 @@ export class ManualActions {
 
   removeWaiter(waiter) {
     clearTimeout(waiter.timer);
-    const waiters = this.pending.get(waiter.responseType) || [];
-    const remaining = waiters.filter((candidate) => candidate !== waiter);
-    if (remaining.length) this.pending.set(waiter.responseType, remaining);
-    else this.pending.delete(waiter.responseType);
+    if (waiter.reservation?.waiter === waiter) waiter.reservation.waiter = null;
   }
 
   receive(packet) {
+    if (packet?.type === 'ERROR') {
+      this.clearPotionUses(['hp', 'mp']);
+      const requestId = requestIdOf(packet);
+      const entries = [...this.responseRegistry.entries]
+        .filter((entry) => entry.source === 'manual' && entry.waiter);
+      const matches = requestId == null ? entries : entries.filter((entry) =>
+        entry.waiter.requestId != null && String(entry.waiter.requestId) === requestId);
+      if (matches.length === 1) {
+        const waiter = matches[0].waiter;
+        this.removeWaiter(waiter);
+        waiter.resolve(packet);
+        return true;
+      }
+      return false;
+    }
     if (packet?.type === 'USE_ITEM_RESPONSE' && packet.success === false) {
       for (const kind of ['hp', 'mp']) delete this.state.pendingPotionUses[kind];
     }
@@ -687,14 +882,24 @@ export class ManualActions {
         waiter.resolve(true);
       }
     }
-    const waiters = this.pending.get(packet?.type);
-    if (!waiters?.length) return false;
-    const waiter = waiters.find((candidate) => {
-      if (candidate.requestId == null) return true;
-      return requestIdOf(packet) === candidate.requestId;
-    });
+    const packetId = requestIdOf(packet);
+    const entries = [...this.responseRegistry.entries].filter((entry) => entry.source === 'manual' &&
+      entry.responseType === packet?.type && entry.waiter);
+    const entry = packetId == null
+      ? entries.find((candidate) => this.responseRegistry.soleOwner(candidate.responseType, candidate))
+      : entries.find((candidate) => candidate.waiter.requestId != null &&
+        packetId === String(candidate.waiter.requestId));
+    const waiter = entry?.waiter;
     if (!waiter) return false;
     this.removeWaiter(waiter);
+    if (packet?.type === 'QINHUANG_RESPONSE' && packet.success === true && waiter.action === 'LEAVE') {
+      if (this.state.qinhuang) this.state.qinhuang.myParty = null;
+      waiter.resolve(packet);
+      queueMicrotask(() => {
+        if (!this.closed && connected(this.connection)) void this.execute('qinhuangBrowse');
+      });
+      return true;
+    }
     waiter.resolve(packet);
     return true;
   }
@@ -708,6 +913,7 @@ export class ManualActions {
     this.closed = true;
     this.clearPending('手动操作已关闭');
     this.state.pendingPotionUses = {};
+    this.responseRegistry.wake();
   }
 }
 

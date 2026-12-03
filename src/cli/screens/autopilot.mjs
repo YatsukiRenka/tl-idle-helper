@@ -1,8 +1,9 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Box, Text } from 'ink';
 import htm from 'htm';
 import { useScreenInput } from '../ui.mjs';
 import { formatLargeNumber, formatMoney, truncateDisplay } from '../ui-format.mjs';
+import { MouseTarget, ScreenHeader, SubTabs, useListWindow, useScreenKeys } from '../ui-layout.mjs';
 
 const html = htm.bind(React.createElement);
 
@@ -128,28 +129,28 @@ function DataRow({ label, value, color }) {
   </${Box}>`;
 }
 
-function StatusPanel({ model }) {
-  const connection = model.connection || model.status?.connection;
+function StatusPanel({ model, status }) {
+  const live = status || model.status || {};
+  const connection = live.connection || model.connection;
   const connected = connection?.state === 'online' || connection === 'online';
-  const enabled = Boolean(model.enabled ?? model.status?.enabled);
-  const busy = Boolean(model.busy ?? model.status?.busy);
-  const reason = model.reason || model.status?.reason || connection?.message;
-  const rates = model.rates || model.status?.rates;
+  const enabled = Boolean(live.enabled ?? model.enabled);
+  const busy = Boolean(live.busy ?? model.busy);
+  const reason = live.reason || model.reason || connection?.message;
+  const rates = live.rates || model.rates;
   const rateLines = [
     ['经验', rates?.exp, shortNumber], ['收入', rates?.gold, coins], ['净收入', rates?.net, coins],
     ['击杀', rates?.kills, shortNumber], ['药品消耗', rates?.potion, coins],
   ].map(([label, value, format]) => `${label}　${value == null ? '暂无数据' : `${format(value)}/时`}`);
-  return html`<${Box} flexDirection="column" paddingX=${1}>
-    <${Box} marginBottom=${1}><${Text} bold color=${enabled ? 'green' : undefined}>${enabled ? '● 托管中' : '○ 已暂停'}</${Text}>
-      <${Text}>　${busy ? '正在执行计划' : connected ? '游戏已连接' : '等待连接'}</${Text}></${Box}>
+  return html`<${Box} flexDirection="column">
+    <${Text} bold color=${enabled ? 'green' : undefined}>${enabled ? '● 托管中' : '○ 已暂停'} · ${busy ? '正在执行计划' : connected ? '游戏已连接' : '等待连接'}</${Text}>
     <${DataRow} label="连接" value=${connection?.message || (connected ? '在线' : '未连接')}
       color=${connected ? 'green' : 'yellow'} />
     <${DataRow} label="状态" value=${reason || (enabled ? '按 Space 暂停托管' : '按 Space 开始托管')}
       color=${reason ? 'yellow' : undefined} />
-    <${Box} marginTop=${1}>
-      <${Text}>每小时收益\n${rateLines.join('\n')}</${Text}>
+    <${Box} flexDirection="column" marginTop=${1}>
+      <${Text} bold>每小时收益</${Text}>
+      ${rateLines.map((line) => html`<${Text} key=${line}>${line}</${Text}>`)}
     </${Box}>
-    <${Box} marginTop=${1}><${Text} dimColor>Space ${enabled ? '暂停' : '开始'}　s 停止战斗　1–5 切换面板</${Text}></${Box}>
   </${Box}>`;
 }
 
@@ -157,10 +158,56 @@ function LogPanel({ model, params, onNavigate, editingRef, columns = 80, rows = 
   const [editing, setEditing] = useState(false);
   const [query, setQuery] = useState(params?.query || '');
   const [history, setHistory] = useState([]);
+  const [selected, setSelected] = useState(0);
+  const selectedRef = useRef(selected);
+  selectedRef.current = selected;
   const level = params?.level || 'all';
   const labels = { all: '全部', notice: '提示', warning: '警告' };
-  const entries = Array.isArray(model.log?.entries) ? model.log.entries.slice(0, Math.max(1, rows - 14)) : [];
+  const entries = Array.isArray(model.log?.entries) ? model.log.entries : [];
   const canPageBack = model.log?.cursor != null;
+  const capacity = Math.max(1, rows - (editing ? 7 : 6));
+  const window = useListWindow(entries.length, selected, capacity);
+  const newestKey = entries[0] ? `${entries[0].at || entries[0].time || ''}-${entries[0].text || ''}` : '';
+  const previousNewest = useRef(newestKey);
+  const newestIndex = Math.max(0, entries.length - 1);
+
+  useEffect(() => {
+    if (newestKey !== previousNewest.current && entries.length) {
+      setSelected((value) => value === 0 ? 0 : Math.min(newestIndex, value + 1));
+      previousNewest.current = newestKey;
+    }
+  }, [newestKey, newestIndex]);
+
+  function moveSelection(delta) {
+    setSelected((value) => Math.max(0, Math.min(entries.length - 1, value + delta)));
+  }
+
+  function olderPage() {
+    if (selected < entries.length - 1) {
+      moveSelection(capacity);
+      return;
+    }
+    if (!canPageBack) return;
+    setHistory((value) => [...value, params || {}]);
+    setSelected(0);
+    onNavigate('autopilot', { cursor: model.log.cursor, query: params?.query || '', level });
+  }
+
+  function newerPage() {
+    if (selected > 0) {
+      moveSelection(-capacity);
+      return;
+    }
+    const previous = history.at(-1);
+    if (previous) {
+      onNavigate('autopilot', previous);
+      setHistory((value) => value.slice(0, -1));
+      setSelected(0);
+    } else if (params?.cursor != null) {
+      onNavigate('autopilot', { cursor: null, query: params?.query || '', level });
+      setSelected(0);
+    }
+  }
 
   useScreenInput((input, key) => {
     if (editing) {
@@ -187,162 +234,183 @@ function LogPanel({ model, params, onNavigate, editingRef, columns = 80, rows = 
     } else if (input === 'l') {
       const next = level === 'all' ? 'notice' : level === 'notice' ? 'warning' : 'all';
       setHistory([]);
+      setSelected(0);
       onNavigate('autopilot', { cursor: null, query: params?.query || '', level: next });
     } else if (input === 'n' || key.pageDown) {
-      if (!canPageBack) return true;
-      setHistory((value) => [...value, params || {}]);
-      onNavigate('autopilot', { cursor: model.log.cursor, query: params?.query || '', level });
+      olderPage();
     } else if (input === 'p' || key.pageUp) {
-      const previous = history.at(-1);
-      if (previous) {
-        onNavigate('autopilot', previous);
-        setHistory((value) => value.slice(0, -1));
-      } else if (params?.cursor != null) {
-        onNavigate('autopilot', { cursor: null, query: params?.query || '', level });
-      }
+      newerPage();
     } else if (input === 'h' || key.home) {
       setHistory([]);
+      setSelected(0);
       onNavigate('autopilot', { cursor: null, query: params?.query || '', level });
+    } else if (key.upArrow || input === 'k') {
+      moveSelection(-1);
+    } else if (key.downArrow || input === 'j') {
+      moveSelection(1);
+    } else if (key.end) {
+      setSelected(newestIndex);
     } else {
       return false;
     }
     return true;
   });
 
-  return html`<${Box} flexDirection="column" paddingX=${1}>
-    <${Box} justifyContent="space-between" marginBottom=${1}>
-      <${Text} bold>托管日志</${Text}>
-      <${Text} dimColor>筛选「${params?.query || '无'}」 · ${labels[level] || '全部'}</${Text}>
-    </${Box}>
-    ${editing ? html`<${Text}>筛选内容　${query}█　Enter 应用　Esc 取消</${Text}>` : null}
-    ${entries.length ? entries.map((entry, index) => html`<${Box} key=${`${entry.at || entry.time || 'log'}-${index}`}>
-        <${Text} dimColor>${logTime(entry)} </${Text}><${Text} color=${logColor(entry.level)}>${entry.level === 'warning' ? '!' : '·'} </${Text}>
-        <${Text} color=${logColor(entry.level)} wrap="truncate">${truncateDisplay(entry.text || '', Math.max(10, columns - 20))}</${Text}>
-      </${Box}>`) : html`<${Text} dimColor>暂无符合条件的日志</${Text}>`}
-    <${Box} marginTop=${1}><${Text} dimColor> / 筛选　l 级别（${labels[level] || '全部'}）　n/PgDn 更早　p/PgUp 更新　h 最新
-      ${canPageBack ? '　仍有更早记录' : '　已到最早记录'}</${Text}></${Box}>
+  return html`<${Box} flexDirection="column" flexGrow=${1}>
+    <${Text} dimColor>筛选「${params?.query || '无'}」 · ${labels[level] || '全部'}${canPageBack ? ' · 还有更早记录' : ''}</${Text}>
+    ${editing ? html`<${Text}>筛选内容　${query}█</${Text}>` : null}
+    <${MouseTarget} flexDirection="column" flexGrow=${1} onWheel=${(delta) => moveSelection(delta)}>
+      ${entries.length ? entries.slice(window.start, window.end).map((entry, offset) => {
+        const index = window.start + offset;
+        return html`<${MouseTarget} key=${`${entry.at || entry.time || 'log'}-${index}`} onClick=${() => index === selected ? null : setSelected(index)}>
+          <${Text} inverse=${index === selected} wrap="truncate-end">${index === selected ? '› ' : '  '}<${Text} dimColor>${logTime(entry)} </${Text}><${Text} color=${logColor(entry.level)}>${entry.level === 'warning' ? '!' : '·'} </${Text}><${Text} color=${logColor(entry.level)}>${truncateDisplay(entry.text || '', Math.max(10, columns - 20))}</${Text}></${Text}>
+        </${MouseTarget}>`;
+      }) : html`<${Text} dimColor>暂无符合条件的日志</${Text}>`}
+    </${MouseTarget}>
+    <${Text} dimColor>${entries.length ? `${selected + 1}/${entries.length}` : '0/0'}</${Text}>
   </${Box}>`;
 }
 
 function PlanPanel({ plan, terminalRows = 24 }) {
-  const [page, setPage] = useState(0);
+  const [selected, setSelected] = useState(0);
   const planRows = Array.isArray(plan) ? plan : [];
-  const pageSize = Math.max(1, Math.min(4, Math.floor((terminalRows - 18) / 3)));
-  const pageCount = Math.max(1, Math.ceil(planRows.length / pageSize));
-  const visiblePage = Math.min(page, pageCount - 1);
+  const capacity = Math.max(1, terminalRows - 4);
+  const window = useListWindow(planRows.length, selected, capacity);
   useScreenInput((input, key) => {
-    if (input === 'n' || key.pageDown) setPage((value) => Math.min(pageCount - 1, value + 1));
-    else if (input === 'p' || key.pageUp) setPage((value) => Math.max(0, value - 1));
+    const delta = key.pageDown || input === 'n' ? capacity : key.pageUp || input === 'p' ? -capacity
+      : key.downArrow || input === 'j' ? 1 : key.upArrow || input === 'k' ? -1 : 0;
+    if (key.home) setSelected(0);
+    else if (key.end) setSelected(Math.max(0, planRows.length - 1));
+    else if (delta) setSelected((value) => Math.max(0, Math.min(planRows.length - 1, value + delta)));
     else return false;
     return true;
   });
-  const visibleRows = planRows.slice(visiblePage * pageSize, (visiblePage + 1) * pageSize);
-  return html`<${Box} flexDirection="column" paddingX=${1}>
-    <${Text} bold marginBottom=${1}>暂停期间的执行计划</${Text}>
-    ${planRows.length ? visibleRows.map((item, index) => html`<${Box} key=${`${item.type || item.label}-${index}`} flexDirection="column" marginBottom=${1}>
-      <${Text} color="green">${visiblePage * pageSize + index + 1}. ${item.label || item.type}</${Text}>
-      <${Text} dimColor>　${item.type || ''}${item.requiresTown ? ' · 需要城镇' : ''}
-        ${item.coinCost ? ` · ${coins(item.coinCost)}` : ''}${item.expCost ? ` · ${shortNumber(item.expCost)}经验` : ''}</${Text}>
-    </${Box}>`) : html`<${Text} dimColor>当前没有待执行计划</${Text}>`}
-    <${Text} dimColor marginTop=${1}>Space 开始托管后，计划才会执行 · n/PgDn 下一页 · p/PgUp 上一页 · ${visiblePage + 1}/${pageCount}</${Text}>
+  return html`<${Box} flexDirection="column" flexGrow=${1}>
+    ${planRows.length ? html`<${MouseTarget} flexDirection="column" flexGrow=${1} onWheel=${(delta) => setSelected((value) => Math.max(0, Math.min(planRows.length - 1, value + delta)))}>
+      ${planRows.slice(window.start, window.end).map((item, offset) => {
+        const index = window.start + offset;
+        const parts = [item.type || '', item.requiresTown ? '需要城镇' : '', item.coinCost ? coins(item.coinCost) : '', item.expCost ? `${shortNumber(item.expCost)}经验` : ''].filter(Boolean);
+        return html`<${MouseTarget} key=${`${item.type || item.label}-${index}`} onClick=${() => index === selected ? null : setSelected(index)}>
+          <${Text} inverse=${index === selected} wrap="truncate-end">${index === selected ? '› ' : '  '}${index + 1}. ${item.label || item.type || '计划'}${parts.length ? ` · ${parts.join(' · ')}` : ''}</${Text}>
+        </${MouseTarget}>`;
+      })}
+    </${MouseTarget}>` : html`<${Text} dimColor>当前没有待执行计划</${Text}>`}
+    <${Text} dimColor>${planRows.length ? `${selected + 1}/${planRows.length}` : '0/0'} · 暂停期间的执行计划</${Text}>
   </${Box}>`;
 }
 
 function StatisticsPanel({ statistics, rows = 24 }) {
   const stats = statistics || {};
-  const [mapPage, setMapPage] = useState(0);
+  const [selectedMap, setSelectedMap] = useState(0);
   const fields = [
     ['战斗时间', 'battle', (value) => time(value)], ['经验', 'exp', shortNumber], ['铜钱收入', 'gold', coins],
     ['出售收入', 'sell', coins], ['药品花费', 'potion', coins], ['击杀', 'kills', shortNumber], ['阵亡', 'deaths', shortNumber],
   ];
   const periods = [['本小时', stats.hour], ['上一小时', stats.previous], ['今日', stats.today], ['近24小时', stats.day24]];
   const mapRows = Array.isArray(stats.maps) ? stats.maps : [];
-  const mapPageSize = Math.max(1, Math.min(8, rows - 20));
-  const mapPageCount = Math.max(1, Math.ceil(mapRows.length / mapPageSize));
-  const visiblePage = Math.min(mapPage, mapPageCount - 1);
+  const mapCapacity = Math.max(1, rows - 14);
+  const mapWindow = useListWindow(mapRows.length, selectedMap, mapCapacity);
   useScreenInput((input, key) => {
-    if (input === 'n' || key.pageDown) setMapPage((value) => Math.min(mapPageCount - 1, value + 1));
-    else if (input === 'p' || key.pageUp) setMapPage((value) => Math.max(0, value - 1));
+    if (input === 'n' || key.pageDown) setSelectedMap((value) => Math.max(0, Math.min(mapRows.length - 1, value + mapCapacity)));
+    else if (input === 'p' || key.pageUp) setSelectedMap((value) => Math.max(0, value - mapCapacity));
+    else if (key.upArrow || input === 'k') setSelectedMap((value) => Math.max(0, value - 1));
+    else if (key.downArrow || input === 'j') setSelectedMap((value) => Math.max(0, Math.min(mapRows.length - 1, value + 1)));
+    else if (key.home) setSelectedMap(0);
+    else if (key.end) setSelectedMap(Math.max(0, mapRows.length - 1));
     else return false;
     return true;
   });
-  return html`<${Box} flexDirection="column" paddingX=${1}>
-    <${Text} bold marginBottom=${1}>托管统计</${Text}>
+  return html`<${Box} flexDirection="column" flexGrow=${1}>
     <${Box} flexDirection="column" marginBottom=${1}>
       ${fields.map(([label, key, format]) => html`<${Box} key=${key} justifyContent="space-between">
         <${Text}>${label}</${Text}>${periods.map(([name, period]) => html`<${Text} key=${name} dimColor>${name} ${format(period?.[key] || 0)}</${Text}>`)}
       </${Box}>`)}
     </${Box}>
-    <${Text} bold marginBottom=${1}>地图记录（按战斗时间）</${Text}>
-    ${mapRows.length ? mapRows.slice(visiblePage * mapPageSize, (visiblePage + 1) * mapPageSize).map((entry, index) => html`<${Box} key=${entry.mapId ?? index} justifyContent="space-between">
-      <${Text}>${entry.mapName || `地图 ${entry.mapId}`}</${Text}>
-      <${Text} dimColor>${time(entry.battle)} · 经验 ${shortNumber(entry.exp)} · 净收入 ${coins(entry.gold + entry.sell - entry.potion)}</${Text}>
-    </${Box}>`) : html`<${Text} dimColor>暂无地图统计</${Text}>`}
-    ${mapRows.length > mapPageSize ? html`<${Text} dimColor>地图 ${visiblePage + 1}/${mapPageCount}　n/PgDn 下一页　p/PgUp 上一页</${Text}>` : null}
+    <${Text} bold>地图记录（按战斗时间）</${Text}>
+    ${mapRows.length ? html`<${MouseTarget} flexDirection="column" flexGrow=${1}
+      onWheel=${(delta) => setSelectedMap((value) => Math.max(0, Math.min(mapRows.length - 1, value + delta)))}>
+      ${mapRows.slice(mapWindow.start, mapWindow.end).map((entry, offset) => {
+        const index = mapWindow.start + offset;
+        return html`<${MouseTarget} key=${entry.mapId ?? index} onClick=${() => index === selectedMap ? null : setSelectedMap(index)}>
+          <${Text} inverse=${index === selectedMap} wrap="truncate-end">${index === selectedMap ? '› ' : '  '}${index + 1}. ${entry.mapName || `地图 ${entry.mapId ?? '—'}`} · ${time(entry.battle)} · 经验 ${shortNumber(entry.exp)} · 净收入 ${coins((entry.gold || 0) + (entry.sell || 0) - (entry.potion || 0))}</${Text}>
+        </${MouseTarget}>`;
+      })}
+    </${MouseTarget}>` : html`<${Text} dimColor>暂无地图统计</${Text}>`}
+    <${Text} dimColor>${mapRows.length ? `地图 ${selectedMap + 1}/${mapRows.length}` : '地图 0/0'}</${Text}>
   </${Box}>`;
 }
 
-function SettingsPanel({ config }) {
+function SettingsPanel({ config, terminalRows = 24 }) {
   const groups = configGroups(config);
-  const [selected, setSelected] = useState(0);
-  const [offset, setOffset] = useState(0);
+  const [selectedGroup, setSelectedGroup] = useState(0);
+  const [selectedField, setSelectedField] = useState(0);
+  const group = groups[selectedGroup];
+  const rows = group ? flattenConfig(group.value) : [];
+  const capacity = Math.max(1, terminalRows - 4);
+  const window = useListWindow(rows.length, selectedField, capacity);
+
+  function changeGroup(delta) {
+    setSelectedGroup((value) => Math.max(0, Math.min(groups.length - 1, value + delta)));
+    setSelectedField(0);
+  }
+
   useScreenInput((input, key) => {
-    if (input === 'j' || key.downArrow) {
-      setSelected((value) => Math.min(Math.max(0, groups.length - 1), value + 1));
-      setOffset(0);
-    } else if (input === 'k' || key.upArrow) {
-      setSelected((value) => Math.max(0, value - 1));
-      setOffset(0);
-    } else if (key.pageDown) setOffset((value) => Math.min(maxOffset, value + 12));
-    else if (key.pageUp) setOffset((value) => Math.max(0, value - 12));
+    if (input === 'n' || key.pageDown) changeGroup(1);
+    else if (input === 'p' || key.pageUp) changeGroup(-1);
+    else if (input === 'j' || key.downArrow) setSelectedField((value) => Math.min(Math.max(0, rows.length - 1), value + 1));
+    else if (input === 'k' || key.upArrow) setSelectedField((value) => Math.max(0, value - 1));
+    else if (key.home) setSelectedField(0);
+    else if (key.end) setSelectedField(Math.max(0, rows.length - 1));
     else return false;
     return true;
   });
-  const group = groups[selected];
-  const rows = group ? flattenConfig(group.value) : [];
-  const maxOffset = Math.max(0, Math.ceil(rows.length / 12 - 1) * 12);
-  return html`<${Box} flexDirection="column" paddingX=${1}>
-    <${Text} bold>托管设置 · 只读</${Text}>
-    <${Text} dimColor>↑/k、↓/j 切换分组　PgUp/PgDn 翻页</${Text}>
-    <${Box} marginTop=${1} marginBottom=${1}>
-      <${Text} color="green">${group?.label || '无配置分组'}</${Text}>
-      <${Text} dimColor>　${groups.length ? `${selected + 1} / ${groups.length}` : '0 / 0'}</${Text}>
-    </${Box}>
-    ${rows.slice(offset, offset + 12).map((row, index) => html`<${DataRow} key=${`${row.label}-${index}`} label=${row.label} value=${row.value} />`)}
-    ${!rows.length ? html`<${Text} dimColor>暂无配置</${Text}>` : null}
-    <${Text} dimColor marginTop=${1}>共 ${rows.length} 项 · 第 ${rows.length ? Math.floor(offset / 12) + 1 : 0} / ${Math.max(1, Math.ceil(rows.length / 12))} 页</${Text}>
+  return html`<${Box} flexDirection="column" flexGrow=${1}>
+    <${Text} dimColor>分组 ${groups.length ? `${selectedGroup + 1}/${groups.length}` : '0/0'} · ${group?.label || '无配置分组'}</${Text}>
+    <${MouseTarget} flexDirection="column" flexGrow=${1} onWheel=${(delta) => setSelectedField((value) => Math.max(0, Math.min(rows.length - 1, value + delta)))}>
+      ${rows.slice(window.start, window.end).map((row, offset) => {
+        const index = window.start + offset;
+        return html`<${MouseTarget} key=${`${row.label}-${index}`} onClick=${() => index === selectedField ? null : setSelectedField(index)}>
+          <${Text} inverse=${index === selectedField} wrap="truncate-end">${index === selectedField ? '› ' : '  '}${row.label}　${row.value}</${Text}>
+        </${MouseTarget}>`;
+      })}
+      ${!rows.length ? html`<${Text} dimColor>暂无配置</${Text}>` : null}
+    </${MouseTarget}>
+    <${Text} dimColor>${rows.length ? `${selectedField + 1}/${rows.length}` : '0/0'} · 只读配置</${Text}>
   </${Box}>`;
 }
 
-export function actions(model = {}) {
-  const enabled = Boolean(model.enabled ?? model.status?.enabled);
+export function actions(model = {}, status = model.status) {
+  const enabled = Boolean(status?.enabled ?? model.enabled);
   return [
     { key: 'Space', label: enabled ? '暂停托管' : '开始托管', kind: 'command', name: enabled ? 'pause' : 'start', args: {} },
     { key: 's', label: '停止战斗', kind: 'command', name: 'stopBattle', args: {} },
   ];
 }
 
-export function AutopilotScreen({ model = {}, params = {}, columns = 80, rows = 24,
+export function AutopilotScreen({ model = {}, status, params = {}, columns = 80, rows = 24,
   onCommand = () => {}, onNavigate = () => {}, onToast = () => {} }) {
   const [section, setSection] = useState('status');
   const editingLogRef = useRef(false);
-  const enabled = Boolean(model.enabled ?? model.status?.enabled);
+  const liveStatus = status || model.status || {};
+  const enabled = Boolean(liveStatus.enabled ?? model.enabled);
   const currentIndex = SECTIONS.findIndex(([id]) => id === section);
+  const sectionLabel = SECTIONS[currentIndex]?.[1] || '状态';
+  const hintsBySection = {
+    status: [['Space', enabled ? '暂停托管' : '开始托管'], ['s', '停止战斗']],
+    log: [['↑↓', '选择'], ['n/PgDn', '更早'], ['p/PgUp', '更新'], ['h', '最新'], ['/', '筛选'], ['l', '级别']],
+    plan: [['↑↓', '选择'], ['n/PgDn', '下一页'], ['p/PgUp', '上一页']],
+    statistics: [['↑↓', '选择地图'], ['n/PgDn', '下一页'], ['p/PgUp', '上一页']],
+    settings: [['↑↓', '选择字段'], ['n/PgDn', '下一组'], ['p/PgUp', '上一组']],
+  };
+  useScreenKeys([...(hintsBySection[section] || []), ['1-5', '切换面板']]);
 
   useScreenInput((input, key) => {
     if (section === 'log' && editingLogRef.current) return false;
-    const number = Number(input);
-    if (number >= 1 && number <= SECTIONS.length) {
-      setSection(SECTIONS[number - 1][0]);
-      return true;
-    } else if (section !== 'log' && section !== 'settings' && input === 'j') {
-      setSection(SECTIONS[Math.min(SECTIONS.length - 1, currentIndex + 1)][0]);
-      return true;
-    } else if (section !== 'log' && section !== 'settings' && input === 'k') {
-      setSection(SECTIONS[Math.max(0, currentIndex - 1)][0]);
+    if (/^[1-5]$/.test(input)) {
+      setSection(SECTIONS[Number(input) - 1][0]);
       return true;
     }
-    else if (input === ' ' || key.space) {
+    if (input === ' ' || key.space) {
       const action = enabled ? 'pause' : 'start';
       void onCommand(action, {});
       return true;
@@ -354,21 +422,18 @@ export function AutopilotScreen({ model = {}, params = {}, columns = 80, rows = 
   });
 
   let panel;
-  if (section === 'status') panel = html`<${StatusPanel} model=${model} />`;
+  if (section === 'status') panel = html`<${StatusPanel} model=${model} status=${liveStatus} />`;
   else if (section === 'log') panel = html`<${LogPanel} model=${model} params=${params} onNavigate=${onNavigate}
     editingRef=${editingLogRef} columns=${columns} rows=${rows} />`;
   else if (section === 'plan') panel = html`<${PlanPanel} plan=${model.plan} terminalRows=${rows} />`;
   else if (section === 'statistics') panel = html`<${StatisticsPanel} statistics=${model.statistics} rows=${rows} />`;
-  else panel = html`<${SettingsPanel} config=${model.config} />`;
+  else panel = html`<${SettingsPanel} config=${model.config} terminalRows=${rows} />`;
 
-  return html`<${Box} flexDirection="column" width="100%">
-    <${Box} borderStyle="single" borderBottom={false} paddingX=${1}>
-      <${Text} bold>托管</${Text}><${Text}>　</${Text}>
-      ${SECTIONS.map(([id, label], index) => html`<${Text} key=${id} color=${section === id ? 'green' : undefined}>
-        ${section === id ? '【' : ' '}${index + 1} ${label}${section === id ? '】' : ' '}
-      </${Text}>`)}
-    </${Box}>
-    <${Box} borderStyle="single" flexDirection="column" paddingY=${1}>
+  return html`<${Box} flexDirection="column" width="100%" flexGrow=${1}>
+    <${ScreenHeader} title="托管" context=${sectionLabel} />
+    <${SubTabs} labels=${SECTIONS.map(([, label]) => label)} active=${currentIndex}
+      onSelect=${(index) => setSection(SECTIONS[index][0])} columns=${columns} />
+    <${Box} flexDirection="column" flexGrow=${1}>
       ${panel}
     </${Box}>
   </${Box}>`;

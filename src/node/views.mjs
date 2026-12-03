@@ -1,5 +1,9 @@
 import { TLPolicy } from '../core/policy.mjs';
 import { legacySkillCanUpgrade, legacySkillCost } from './skill-cost.mjs';
+import { levelUpThreshold } from './leveling.mjs';
+import { sectName } from './names.mjs';
+import { gemAttributeEntries } from './gem-stats.mjs';
+import { deriveAttributes } from './attributes.mjs';
 
 const ATTRIBUTE_NAMES = Object.freeze({
   1: 'hp', 2: 'mp', 3: 'ext_atk', 4: 'int_atk', 5: 'ext_def', 6: 'int_def',
@@ -11,12 +15,21 @@ const ATTRIBUTE_NAMES = Object.freeze({
 
 const ATTRIBUTE_LABELS = Object.freeze({
   hp: '气血', mp: '内力', ext_atk: '外攻', int_atk: '内攻', ext_def: '外防', int_def: '内防',
+  extAtk: '外攻', intAtk: '内攻', extDef: '外防', intDef: '内防',
   precision: '命中', avoidance: '闪避', crit_rate: '会心攻击', crit_def: '会心防御',
+  critRate: '会心攻击', critDef: '会心防御',
   ice_atk: '冰攻', fire_atk: '火攻', poison_atk: '毒攻', holy_atk: '玄攻',
+  iceAtk: '冰攻', fireAtk: '火攻', poisonAtk: '毒攻', holyAtk: '玄攻',
   ice_def: '冰抗', fire_def: '火抗', poison_def: '毒抗', holy_def: '玄抗',
-  ice_ignore_def: '冰忽略抗性', fire_ignore_def: '火忽略抗性',
-  poison_ignore_def: '毒忽略抗性', holy_ignore_def: '玄忽略抗性',
+  iceDef: '冰抗', fireDef: '火抗', poisonDef: '毒抗', holyDef: '玄抗',
+  ice_ignore_def: '忽略冰抗', fire_ignore_def: '忽略火抗',
+  poison_ignore_def: '忽略毒抗', holy_ignore_def: '忽略玄抗',
+  iceIgnoreDef: '忽略冰抗', fireIgnoreDef: '忽略火抗',
+  poisonIgnoreDef: '忽略毒抗', holyIgnoreDef: '忽略玄抗',
 });
+
+const ITEM_TYPE_NAMES = Object.freeze({ 1: '装备', 2: '道具', 3: '材料', 4: '材料', 24: '时装' });
+const CURRENCY_NAMES = Object.freeze({ 1: '金钱', 2: '元宝' });
 
 const QUALITY_TAGS = Object.freeze({ 1: '白', 2: '绿', 3: '蓝', 4: '紫', 5: '橙', 6: '红' });
 
@@ -68,7 +81,15 @@ function resource(current, maximum) {
 
 function getMapValue(collection, key) {
   if (collection instanceof Map) return collection.get(key);
+  if (Array.isArray(collection?.__map)) return new Map(collection.__map).get(key);
   return collection?.[key];
+}
+
+function toMap(value, keyField) {
+  if (value instanceof Map) return value;
+  if (Array.isArray(value?.__map)) return new Map(value.__map);
+  if (Array.isArray(value)) return new Map(value.map((entry) => [entry[keyField], entry]));
+  return new Map();
 }
 
 function safeSettings(role) {
@@ -98,11 +119,34 @@ function settingsModel(role) {
 }
 
 function gemAttributes(gem) {
-  const source = gem?.gemAttributes ?? (gem ? { [gem.subType]: gem.value } : {});
-  return Object.entries(source || {}).flatMap(([id, value]) => {
-    const key = ATTRIBUTE_NAMES[Number(id)];
-    if (!key || !Number.isFinite(Number(value))) return [];
-    return [{ key, label: ATTRIBUTE_LABELS[key] || key, value: Number(value) }];
+  return gemAttributeEntries(gem).map(({ name, value }) => ({
+    key: name,
+    label: ATTRIBUTE_LABELS[name] || name,
+    value,
+  }));
+}
+
+function attributeKey(value) {
+  if (typeof value === 'number' || /^\d+$/.test(String(value))) return ATTRIBUTE_NAMES[Number(value)] || null;
+  return Object.hasOwn(ATTRIBUTE_LABELS, value) ? value : null;
+}
+
+function attributeRows(value) {
+  const source = parseJson(value, {});
+  const entries = source instanceof Map ? [...source.entries()]
+    : Array.isArray(source) ? source.map((row) => [row?.key ?? row?.id, row])
+      : source && typeof source === 'object' ? Object.entries(source) : [];
+  return entries.flatMap(([rawKey, rawValue]) => {
+    const key = attributeKey(rawValue?.key ?? rawKey);
+    const rawLabel = typeof rawValue?.label === 'string' ? rawValue.label
+      : typeof rawValue?.name === 'string' ? rawValue.name : '';
+    const attributeValue = rawValue && typeof rawValue === 'object'
+      ? rawValue.value ?? rawValue.amount : rawValue;
+    if (typeof attributeValue === 'object' || attributeValue == null || attributeValue === '') return [];
+    const numericValue = Number(attributeValue);
+    const label = rawLabel || (key ? ATTRIBUTE_LABELS[key] : '');
+    if (!label) return [];
+    return [{ key: key || undefined, label, value: Number.isFinite(numericValue) ? numericValue : String(attributeValue) }];
   });
 }
 
@@ -110,20 +154,20 @@ function gemSlots(item, character) {
   const slots = parseJson(item?.gemSlots, []);
   const values = Array.isArray(slots) ? slots : [];
   const embeddedGems = array(item?.gemInfos);
-  const count = 4;
-  return Array.from({ length: count }, (_, index) => {
-    const gemId = number(values[index], -1);
+  return values.map((rawState, index) => {
+    const gemId = number(rawState, -1);
     const embedded = embeddedGems[index]?.gem || embeddedGems[index] || null;
     const embeddedGem = embedded && typeof embedded === 'object' ? embedded
       : embedded == null ? null : getMapValue(character?.gemInfos, embedded);
-    const gem = (gemId > 0 ? getMapValue(character?.gemInfos, gemId) : null) || embeddedGem;
-    const present = gemId > 0 || gem != null;
+    const gem = gemId > 0 ? getMapValue(character?.gemInfos, gemId) || embeddedGem : null;
+    const present = gemId > 0;
     return {
       hole: index + 1,
+      state: gemId,
       gemId: gemId > 0 ? gemId : gem?.id ?? null,
       present,
-      open: gemId !== -1 || gem != null,
-      locked: gemId === -1 && gem == null,
+      open: gemId >= 0,
+      locked: gemId === -1,
       gem: gem ? {
         id: gem.id,
         name: gem.name || gem.itemTmpl?.name || gem.itemName || '',
@@ -153,7 +197,7 @@ function itemModel(item, kind, character) {
   const equipment = item?.equipTmpl ? item : null;
   const itemTemplate = item?.itemTmpl || {};
   const equipmentTemplate = equipment?.equipTmpl || {};
-  const quality = item?.quality ?? itemTemplate.quality ?? equipmentTemplate.quality ?? null;
+  const quality = item?.quality ?? itemTemplate.quality ?? equipmentTemplate.quality ?? equipmentTemplate.qualityBase ?? null;
   const baseStats = parseJson(equipmentTemplate.baseStats, {});
   const randomStats = parseJson(equipment?.extraStats, {});
   const appraisalDetails = parseJson(equipment?.appraisalStats, {});
@@ -167,15 +211,16 @@ function itemModel(item, kind, character) {
     name: equipmentTemplate.name || itemTemplate.name || item.name || '未知物品',
     quality,
     qualityTag: QUALITY_TAGS[quality] || '未知',
+    typeName: ITEM_TYPE_NAMES[itemTemplate.type] || '',
     count: number(item.count, 1),
     bound: item.isBound === true || number(item.isBound, 0) > 0 || item.bound === true,
     level: equipmentTemplate.reqLevel ?? itemTemplate.reqLevel ?? itemTemplate.requiredLevel ?? null,
-    enhance: equipment?.enhanceLevel ?? 0,
+    enhance: equipment?.enhanceLevel ?? equipment?.enhance ?? 0,
     gems: slots,
     inscription: equipment?.inscribed ?? equipment?.inscription ?? false,
     set: equipmentSet(equipment, character),
     appraisal: equipment?.isAppraisal === true || number(equipment?.isAppraisal, 0) > 0,
-    locked: item.isLocked === true || number(item.isLocked, 0) > 0,
+    locked: item.locked === true || item.isLocked === true || number(item.locked ?? item.isLocked, 0) > 0,
     worn: item.isEquipped === true || number(item.isEquipped, 0) > 0,
     price: number(equipmentTemplate.price ?? itemTemplate.price ?? item.price, 0),
     directUsable: item.directUsable === true,
@@ -187,10 +232,10 @@ function itemModel(item, kind, character) {
     description: itemTemplate.description || itemTemplate.descTpl || equipmentTemplate.description || equipmentTemplate.descTpl || '',
     useEffect: parseJson(itemTemplate.useEffect, itemTemplate.useEffect || []),
     attributes: {
-      base: baseStats,
-      random: randomStats,
-      appraisal: appraisalDetails,
-      item: itemAttributes,
+      base: attributeRows(baseStats),
+      random: attributeRows(randomStats),
+      appraisal: attributeRows(appraisalDetails),
+      item: attributeRows(itemAttributes),
     },
     setBonus: equipmentSet(equipment, character),
     appraisalDetails,
@@ -238,6 +283,29 @@ function convertDeadline(deadline, serverOffset) {
   return Number.isFinite(deadline) && deadline > 0 ? deadline + serverOffset : 0;
 }
 
+function idleBattleSkills(character) {
+  const book = character.characterSkills;
+  const rageId = book?.rageSkill == null ? null : String(book.rageSkill);
+  return array(book?.skills).flatMap((skill) => {
+    const definition = skill.definition || {};
+    const id = definition.id ?? skill.id;
+    const selectedRage = id != null && rageId === String(id);
+    const active = skill.learned && !['被动', '轻功'].includes(definition.kind);
+    if (!active && !selectedRage) return [];
+    return [{
+      id,
+      name: definition.name || skill.name || '',
+      skillType: Number(definition.rage) > 0 ? 2 : 1,
+      level: skill.currentLevel ?? skill.level ?? null,
+      mpCost: skill.mpCost ?? definition.mpCost ?? 0,
+      rageCost: skill.rageCost ?? definition.rage ?? 0,
+      stanceBlocked: false,
+      description: skill.description || definition.description || '',
+      learned: Boolean(skill.learned),
+    }];
+  });
+}
+
 function modelBattle(context) {
   const { state, controller, status, now, params = {}, viewTracker } = context;
   const frame = state.latestBattleFrame;
@@ -247,11 +315,14 @@ function modelBattle(context) {
   const serverOffset = Number.isFinite(state.serverTimeOffset) ? state.serverTimeOffset
     : viewTracker?.getServerOffset?.() ?? receivedAt - number(frame?.serverTime, receivedAt);
   const player = frame?.player || null;
+  const inCombat = Boolean(frame && frame.stage !== 'idle');
   const maxHp = number(player?.base?.hp ?? state.character.finalAttributes?.hp, NaN);
   const maxMp = number(player?.base?.mp ?? state.character.finalAttributes?.mp, NaN);
   const hp = resource(number(player?.currentHp, NaN), maxHp);
   const mp = resource(number(player?.currentMp, NaN), maxMp);
-  const defaultSkillOrder = array(player?.skills).filter((skill) => skill.skillType !== 3)
+  const defaultSkillOrder = (inCombat
+    ? array(player?.skills).filter((skill) => skill.skillType !== 3)
+    : state.character.characterSkills ? idleBattleSkills(state.character) : array(player?.skills).filter((skill) => skill.skillType !== 3))
     .sort((left, right) => Number(Boolean(right.rageCost)) - Number(Boolean(left.rageCost)) ||
       number(left.id) - number(right.id));
   const requestedOrder = array(params.skillOrder);
@@ -282,13 +353,13 @@ function modelBattle(context) {
     if (skill.stanceBlocked) {
       stateName = 'stance';
       stateText = '姿态';
-    } else if (cooldownSeconds > 0) {
+    } else if (inCombat && cooldownSeconds > 0) {
       stateName = 'cooldown';
-      stateText = `${Math.ceil(cooldownSeconds * 10) / 10}s`;
-    } else if (number(player?.currentMp) < number(skill.mpCost)) {
+      stateText = `${Math.ceil(cooldownSeconds)}s`;
+    } else if (inCombat && number(player?.currentMp) < number(skill.mpCost)) {
       stateName = 'no-mp';
       stateText = '缺蓝';
-    } else if (number(player?.rage) < number(skill.rageCost)) {
+    } else if (inCombat && number(player?.rage) < number(skill.rageCost)) {
       stateName = 'no-rage';
       stateText = '怒气不足';
     }
@@ -389,6 +460,7 @@ function mapMonsterRow(map, row, category, state) {
   return {
     id,
     category,
+    detailsLoaded: template != null,
     name: template?.name || template?.monsterName || row?.name || (id == null ? '未知' : String(id)),
     level: template?.level ?? row?.level ?? row?.reqLevel ?? null,
     count: row?.count ?? row?.number ?? row?.quantity ?? null,
@@ -413,9 +485,10 @@ function modelMaps(context) {
     if (!regions.has(region)) regions.set(region, []);
     const costs = array(map.costs).map((cost) => {
       const owned = bag.find((item) => Number(item.itemId) === Number(cost.itemId));
+      const template = array(state.shop?.items).find((item) => Number(item.itemId) === Number(cost.itemId));
       return {
         itemId: cost.itemId,
-        name: owned?.itemTmpl?.name || String(cost.itemId),
+        name: cost.itemName || cost.name || owned?.itemTmpl?.name || template?.name || '入场道具',
         required: number(cost.count),
         owned: number(owned?.count),
         available: number(owned?.count) >= number(cost.count),
@@ -424,22 +497,29 @@ function modelMaps(context) {
     const requiredLevel = number(map.reqLevel);
     const levelAllowed = number(role?.level) >= requiredLevel;
     const costsAllowed = costs.every((cost) => cost.available);
+    const missingCost = costs.find((cost) => !cost.available);
     const town = number(map.mapType) === 1;
     let enterReason = '';
     if (!connected) enterReason = '连接已断开，请重连后再试';
-    else if (stage !== 'idle') enterReason = '战斗中无法切换地图';
+    else if (stage !== 'idle') enterReason = '';
     else if (!levelAllowed) enterReason = `等级不足，需要达到${requiredLevel}级`;
-    else if (!costsAllowed) enterReason = '进入条件不足';
+    else if (missingCost) {
+      enterReason = `进入条件不足：${missingCost.name} ×${missingCost.required}（持有${missingCost.owned}）`;
+    }
     const mapRates = mapRateData(controller?.mapRates?.data, map.id, now);
     const monsters = array(map.monsters).map((row) => mapMonsterRow(map, row, 'MONSTER', state));
     const leaders = array(map.leaders).map((row) => mapMonsterRow(map, row, 'LEADER', state));
     const bosses = array(map.bosses).map((row) => mapMonsterRow(map, row, 'BOSS', state));
+    const encounterLevels = [...monsters, ...leaders, ...bosses].map(({ level }) => Number(level))
+      .filter((level) => Number.isFinite(level) && level > 0);
+    const encounterRange = encounterLevels.length > 1 ? { min: Math.min(...encounterLevels), max: Math.max(...encounterLevels) } : null;
     regions.get(region).push({
       id: map.id,
       name: map.name || '',
       mapType: map.mapType ?? null,
       reqLevel: requiredLevel,
-      levelRange: map.levelRange ?? map.level ?? null,
+      levelRange: map.levelRange ?? (map.minLevel != null || map.maxLevel != null
+        ? { min: map.minLevel ?? requiredLevel, max: map.maxLevel ?? map.minLevel ?? requiredLevel } : encounterRange),
       description: map.description || '',
       costs,
       monsters,
@@ -451,9 +531,20 @@ function modelMaps(context) {
       rates: mapRates,
     });
   }
+  const regionRows = [...regions.entries()].map(([name, maps]) => {
+    const levels = maps.map((map) => map.reqLevel).filter(Number.isFinite);
+    return {
+      name,
+      minLevel: levels.length ? Math.min(...levels) : null,
+      maxLevel: levels.length ? Math.max(...levels) : null,
+      maps,
+    };
+  });
   return {
     currentMapId: role?.mapId ?? null,
-    regions: [...regions.entries()].map(([name, maps]) => ({ name, maps })),
+    battleStage: stage,
+    battleRunning: stage !== 'idle',
+    regions: regionRows,
   };
 }
 
@@ -475,7 +566,7 @@ function partyModel(context) {
       roleId: member.roleId ?? member.id ?? null,
       name: member.nickname || member.name || '',
       level: member.level ?? null,
-      sect: member.sect || '',
+      sect: sectName(member.sect),
     })),
   } : null;
   return {
@@ -511,24 +602,22 @@ function modelRole(context) {
   const role = character.role || {};
   const frame = state.latestBattleFrame;
   const player = frame?.player;
-  const attributes = character.finalAttributes || {};
-  const maxHp = hpMax(character, role);
-  const maxMp = mpMax(character, role);
+  const inCombat = Boolean(frame && frame.stage !== 'idle');
+  const attributeSource = inCombat ? player?.base || {} : character.finalAttributes || {};
+  const attributes = attributeRows(attributeSource);
+  const maxHp = inCombat ? number(player?.base?.hp, NaN) : hpMax(character, role);
+  const maxMp = inCombat ? number(player?.base?.mp, NaN) : mpMax(character, role);
   const currentExp = number(role.currentExp);
-  const levelTemplates = character.levelTmpls instanceof Map
-    ? [...character.levelTmpls.values()] : array(character.levelTmpls);
-  const levelTemplate = getMapValue(character.levelTmpls, role.level) ||
-    levelTemplates.find((template) => Number(template.level) === Number(role.level));
-  const currentHp = number(player?.currentHp ?? role.currentHp ?? role.hp, NaN);
-  const currentMp = number(player?.currentMp ?? role.currentMp ?? role.mp, NaN);
-  const expTarget = number(character.upgradeExp ?? role.upgradeExp ?? levelTemplate?.upgradeExp, NaN);
+  const currentHp = number(inCombat ? player?.currentHp : role.currentHp ?? role.hp, NaN);
+  const currentMp = number(inCombat ? player?.currentMp : role.currentMp ?? role.mp, NaN);
+  const expTarget = levelUpThreshold(role, character);
   const upgradeExp = Number.isFinite(expTarget) ? expTarget : null;
   const profile = {
     id: role.id ?? null,
     nickname: role.nickname || '',
     gender: role.gender ?? null,
     level: role.level ?? null,
-    sect: role.sect ?? '',
+    sect: sectName(role.sect),
     mapId: role.mapId ?? null,
     combatPower: role.combatPower ?? character.combatPower ?? 0,
     moneyCopper: role.moneyCopper ?? role.money ?? 0,
@@ -544,6 +633,7 @@ function modelRole(context) {
     attributes,
   };
   return {
+    roleId: role.id ?? null,
     profile,
     attributes,
     worn: wornItems(character),
@@ -558,7 +648,7 @@ function modelBag(context) {
   const { state } = context;
   const character = state.character;
   const bagItems = array(character.bagItems);
-  const equipment = array(character.equipments).filter((item) => !item.isEquipped);
+  const equipment = array(character.equipments);
   const items = bagItems.filter((item) => Number(item.itemTmpl?.type) === 2);
   const materials = bagItems.filter((item) => [3, 4].includes(Number(item.itemTmpl?.type)));
   const warehouseEquipment = array(character.warehouseEquips);
@@ -593,7 +683,7 @@ function modelBag(context) {
         id: potion.id,
         name: potion.name || potion.itemTmpl?.name || '',
         icon: potion.icon || potion.itemTmpl?.icon || null,
-        effect: potion.useEffect || potion.itemTmpl?.useEffect || null,
+        effect: parseJson(potion.effect ?? potion.useEffect ?? potion.itemTmpl?.useEffect, []),
       })),
     },
   };
@@ -658,7 +748,7 @@ function modelSkills(context) {
     cost: legacySkillCost(skill),
     lockedReason: number(character.role?.level) < number(skill.skillDetail?.unlockLevel)
       ? `等级不足，需要达到${number(skill.skillDetail?.unlockLevel)}级` : '',
-    canUpgrade: !inCombat && legacySkillCanUpgrade(skill, character.role),
+    canUpgrade: legacySkillCanUpgrade(skill, character.role),
   }));
   return { hearts: [], stance: null, rageSkill: null, movementPercent: 0, rates: [], legacy };
 }
@@ -669,15 +759,23 @@ function modelShop(context) {
   for (const item of shopItems) {
     const category = item.category1 || '其他';
     if (!categories.has(category)) categories.set(category, []);
+    const category2 = item.category2 || '';
+    const isFashion = Number(item.type) === 24 || category2 === '时装店';
+    const isHairBlueprint = category2 === '发型图' || /发型图/.test(item.name || '');
+    const purchasable = !isFashion && !isHairBlueprint;
     categories.get(category).push({
       id: item.id,
       itemId: item.itemId ?? null,
       name: item.name || item.itemTmpl?.name || '',
       type: item.type ?? null,
+      typeName: ITEM_TYPE_NAMES[item.type] || '',
       category1: category,
-      category2: item.category2 || '',
+      category2,
       price: number(item.price),
       currencyType: item.currencyType ?? 1,
+      currencyName: CURRENCY_NAMES[item.currencyType] || '',
+      purchasable,
+      unavailableReason: purchasable ? '' : '下一版本提供',
       description: item.descTpl || item.itemTmpl?.descTpl || '',
       reqLevel: item.reqLevel ?? null,
     });
@@ -693,28 +791,41 @@ function pick(source, fields) {
 function publicPlayerDetail(source) {
   if (!source || typeof source !== 'object') return null;
   const role = source.role || {};
-  const attributes = source.finalAttributes || source.attributes || {};
+  const gemInfos = toMap(source.gemInfo ?? source.gemInfos, 'id');
+  const levelTmpls = toMap(source.levelTmpls, 'level');
+  const allEquipTemplates = toMap(source.allEquipTemplates, 'id');
   const equipments = array(source.equipments).filter((item) => item.isEquipped);
+  const rawAttributes = source.finalAttributes || source.attributes || deriveAttributes(
+    number(role.level),
+    levelTmpls,
+    equipments,
+    gemInfos,
+    array(source.skills),
+    array(source.equipSets),
+    allEquipTemplates,
+  );
+  const attributes = attributeRows(rawAttributes);
   const profile = {
     id: role.id ?? null,
     nickname: role.nickname || '',
     gender: role.gender ?? null,
     level: role.level ?? null,
-    sect: role.sect ?? '',
+    sect: sectName(role.sect),
     mapId: role.mapId ?? null,
     combatPower: role.combatPower ?? 0,
     moneyCopper: role.moneyCopper ?? role.money ?? 0,
     yuanbao: role.yuanbao ?? 0,
     currentExp: role.currentExp ?? null,
-    hp: resource(null, number(attributes.hp, NaN)),
-    mp: resource(null, number(attributes.mp, NaN)),
+    hp: resource(number(role.currentHp ?? role.hp, NaN), number(rawAttributes.hp, NaN)),
+    mp: resource(number(role.currentMp ?? role.mp, NaN), number(rawAttributes.mp, NaN)),
     attributes,
   };
   return {
+    roleId: role.id ?? null,
     profile,
     attributes,
     combatPower: profile.combatPower,
-    worn: wornItems({ equipments, equipSets: source.equipSets, gemInfos: source.gemInfos }),
+    worn: wornItems({ equipments, equipSets: array(source.equipSets), gemInfos, allEquipTemplates }),
     pet: source.petView ? pick(source.petView, ['nickname', 'name', 'level', 'combatPower', 'isDead']) : null,
   };
 }
@@ -746,7 +857,7 @@ function modelSocial(context) {
       ...(row.roleId ?? row.senderRoleId) != null ? { roleId: row.roleId ?? row.senderRoleId } : {},
       ...(senderName != null ? { nickname: senderName, name: row.name ?? senderName } : {}),
       ...(row.level ?? row.senderLevel) != null ? { level: row.level ?? row.senderLevel } : {},
-      ...(row.sect ?? row.senderSect) != null ? { sect: row.sect ?? row.senderSect } : {},
+      ...(row.sect ?? row.senderSect) != null ? { sect: sectName(row.sect ?? row.senderSect) } : {},
       ...(row.at ?? row.occurredAt ?? row.time) != null ? { at: row.at ?? row.occurredAt ?? row.time } : {},
       ...(row.content ?? row.text ?? row.message) != null ? { content: row.content ?? row.text ?? row.message } : {},
     };
@@ -755,7 +866,7 @@ function modelSocial(context) {
     const row = typeof entry === 'string' ? { content: entry } : entry || {};
     return {
       ...pick(row, [
-        'id', 'at', 'time', 'occurredAt', 'type', 'eventType', 'title', 'text', 'content', 'message',
+      'id', 'at', 'time', 'occurredAt', 'type', 'eventType', 'title', 'text', 'content', 'message',
         'notificationId', 'nickname', 'level', 'sect', 'itemLinkStart', 'itemData',
       ]),
       ...(row.at ?? row.occurredAt ?? row.time) != null ? { at: row.at ?? row.occurredAt ?? row.time } : {},
@@ -766,12 +877,14 @@ function modelSocial(context) {
   return {
     chat: chatRows,
     system: systemRows,
-    online: array(social.online).map((entry) => pick(entry, [
-      'roleId', 'avatar', 'nickname', 'level', 'sect', 'combatPower', 'mapName', 'online',
-    ])),
-    leaderboard: array(social.leaderboard).map((entry) => pick(entry, [
-      'rank', 'roleId', 'avatar', 'nickname', 'level', 'sect', 'combatPower', 'online',
-    ])),
+    online: array(social.online).map((entry) => ({
+      ...pick(entry, ['roleId', 'avatar', 'nickname', 'level', 'combatPower', 'mapName', 'online', 'isOnline']),
+      ...(entry.sect != null ? { sect: sectName(entry.sect) } : {}),
+    })),
+    leaderboard: array(social.leaderboard).map((entry) => ({
+      ...pick(entry, ['rank', 'roleId', 'avatar', 'nickname', 'level', 'combatPower', 'online', 'isOnline']),
+      ...(entry.sect != null ? { sect: sectName(entry.sect) } : {}),
+    })),
     playerDetail: publicPlayerDetail(social.playerInfo),
     shareItems,
   };
@@ -844,20 +957,31 @@ export function createViewTracker() {
       }
       if (frame.stage === 'idle') battleStartedAt = null;
       const ownId = String(state.character.role?.id ?? '');
+      const ownMember = array(frame.partyMembers).find((member) => String(member.roleId) === ownId) || null;
+      const ownPet = ownMember?.pet || frame.pet || null;
+      const ownActorIds = new Set([ownId, `role-${ownId}`, frame.player?.id, ownMember?.player?.id]
+        .filter((value) => value != null).map(String));
       const entries = array(frame.logs);
       for (const entry of entries) {
-        const actorId = String(entry.actorId ?? entry.ownerId ?? '');
-        const ownerId = String(entry.ownerId ?? '');
-        const own = actorId === ownId || actorId === `role-${ownId}` ||
-          ownerId === ownId || ownerId === `role-${ownId}` || entry.isSelf === true;
+        const actorId = entry.actorId == null ? '' : String(entry.actorId);
+        const ownerId = entry.ownerId == null ? '' : String(entry.ownerId);
+        const targetId = entry.targetId == null ? '' : String(entry.targetId);
+        const own = ownActorIds.has(actorId) || entry.isSelf === true;
+        const ownerIsOwn = ownActorIds.has(ownerId);
+        const targetIsOwn = ownActorIds.has(targetId) ||
+          ownPet?.id != null && targetId === String(ownPet.id);
+        const dimmed = Boolean(ownMember && actorId && !own && !ownerIsOwn && !targetIsOwn);
         const text = own && entry.action
           ? `${entry.prefix || ''}你${entry.action}` : String(entry.text || '');
         addLog({
           at: Number.isFinite(entry.at ?? entry.timestamp) ? (entry.at ?? entry.timestamp) : now,
           text,
           own,
-          actorId: entry.actorId ?? entry.ownerId ?? null,
-          actorName: entry.actorName || entry.name || (own ? '你' : ''),
+          dimmed,
+          actorId: entry.actorId ?? null,
+          ownerId: entry.ownerId ?? null,
+          targetId: entry.targetId ?? null,
+          actorName: own ? '你' : entry.actorName || entry.name || '',
           prefix: entry.prefix || '',
           action: entry.action || '',
           kind: 'combat',

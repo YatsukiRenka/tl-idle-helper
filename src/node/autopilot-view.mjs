@@ -30,11 +30,13 @@ function pageLogs(entries, { cursor, level, query } = {}) {
 
 export function createAutopilotView(controller, logStore) {
   let saved = [], savedRole, savedRevision;
+  let orderedLogs = [], orderedRole, orderedRevision, orderedCurrentLogs;
   let plan = [], planAt = -Infinity, planRole;
 
   async function logs(params) {
     const role = controller.roleId || controller.roleHint || 0;
-    const current = controller.logs.filter((entry) => !role || !entry.role || entry.role === role);
+    const sourceLogs = controller.logs;
+    const current = sourceLogs.filter((entry) => !role || !entry.role || entry.role === role);
     if (!controller.logDatabaseOn) return pageLogs(current, params);
     if (savedRole !== role || savedRevision !== logStore.revision) {
       try {
@@ -46,8 +48,14 @@ export function createAutopilotView(controller, logStore) {
         return pageLogs(current, params);
       }
     }
-    const entries = [...TLPolicy.logMissing(current, saved), ...saved].sort((left, right) => right.at - left.at);
-    return pageLogs(entries, params);
+    if (orderedRole !== role || orderedRevision !== savedRevision || orderedCurrentLogs !== sourceLogs) {
+      orderedLogs = [...TLPolicy.logMissing(current, saved), ...saved]
+        .sort((left, right) => right.at - left.at);
+      orderedRole = role;
+      orderedRevision = savedRevision;
+      orderedCurrentLogs = sourceLogs;
+    }
+    return pageLogs(orderedLogs, params);
   }
 
   return async function build({ state, status, now, params, immediate }) {
