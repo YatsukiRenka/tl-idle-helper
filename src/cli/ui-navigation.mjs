@@ -44,9 +44,16 @@ export function useClientFocus(screen, roleId, overlay, openRowMenu) {
     if (next) requestFocus(next.id);
   };
   const moveVertical = (delta) => {
-    const index = vertical.indexOf(focused);
-    const next = index < 0 ? null : vertical[index + delta];
-    if (next) requestFocus(next.id);
+    let index = vertical.indexOf(focused);
+    while (index >= 0) {
+      index += delta;
+      const next = vertical[index];
+      if (!next) return;
+      if (!next.staticPanel) {
+        requestFocus(next.id);
+        return;
+      }
+    }
   };
   const moveUpLevel = () => {
     const level = zoneLevel(focused?.id, focused?.primary);
@@ -56,6 +63,7 @@ export function useClientFocus(screen, roleId, overlay, openRowMenu) {
   };
   const context = {
     register, requestFocus, focused: focused?.id || 'tabs', cursors: cursors.current,
+    staticZones: new Set(currentZones.filter((zone) => zone.staticPanel).map((zone) => zone.id)),
     cursorScope: JSON.stringify([roleId, screen]), overlay: Boolean(overlay), openRowMenu,
   };
   return { context, focused, changeZone, moveVertical, moveUpLevel,

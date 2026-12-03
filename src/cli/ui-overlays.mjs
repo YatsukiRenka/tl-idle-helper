@@ -13,7 +13,7 @@ export function helpRows(overlay) {
     'Tab / Shift+Tab 切焦点　[ / ] 切屏　, / . 切角色',
     'Ctrl+T 托管　Ctrl+P 命令　Ctrl+L 日志　? 帮助　Esc 返回',
     'Ctrl+C 关闭窗口或双按退出　Ctrl+Q 双按退出',
-    '↑/↓ 移动列表，到边缘时切焦点。静态面板直接切焦点。',
+    '↑/↓ 移动列表或切焦点。PgUp/PgDn 翻页。',
     '页签 → 子页签 → 内容 → 操作。Esc 回上一级。',
     '←/→ 直接切页签；在列表或静态面板切同级子页签。',
     '技能和操作栏用 ←/→ 选择，Enter 执行。需要前往 NPC 的页签用 Enter 确认。',
@@ -22,6 +22,10 @@ export function helpRows(overlay) {
     '滚轮滚动列表　Shift+拖动 选择终端文字',
     ...overlay.actions.map(([key, label]) => `${key || 'Enter'} ${label}`),
   ];
+}
+
+export function helpPageSize(rows, joinBottom) {
+  return Math.max(1, rows - (joinBottom ? 2 : 3));
 }
 
 export function UiOverlay({ overlay, columns, rows, joinBottom, wide, onRow, onWheel, onKey }) {
@@ -60,15 +64,14 @@ export function UiOverlay({ overlay, columns, rows, joinBottom, wide, onRow, onW
 
   if (overlay.type === 'help') {
     const lines = helpRows(overlay);
-    const size = Math.max(1, rows - (joinBottom ? 2 : 3));
-    const cursor = overlay.selected ?? 0;
-    const start = Math.max(0, Math.min(lines.length - size, cursor - size + 1));
+    const size = helpPageSize(rows, joinBottom);
+    const start = Math.max(0, Math.min(lines.length - size, overlay.offset ?? 0));
     return card(`帮助 · ${overlay.screenLabel}`, html`<${React.Fragment}>
       <${MouseTarget} flexDirection="column" onWheel=${onWheel}>
-        ${lines.slice(start, start + size).map((line, index) => html`
-          <${Selectable} key=${line} width=${width} selected=${index + start === cursor}>${line}</${Selectable}>`)}
+        ${lines.slice(start, start + size).map((line) => html`
+          <${Text} key=${line} wrap="truncate-end">${line}</${Text}>`)}
       </${MouseTarget}>
-      ${hints('↑/↓ 滚动　Esc 关闭')}
+      ${hints('PgUp/PgDn 翻页　Esc 关闭')}
     </${React.Fragment}>`);
   }
 

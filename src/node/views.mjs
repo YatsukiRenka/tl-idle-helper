@@ -33,7 +33,16 @@ const ATTRIBUTE_LABELS = Object.freeze({
 const ITEM_TYPE_NAMES = Object.freeze({ 1: '装备', 2: '道具', 3: '材料', 4: '材料', 24: '时装' });
 const CURRENCY_NAMES = Object.freeze({ 1: '金钱', 2: '元宝' });
 
-const QUALITY_TAGS = Object.freeze({ 1: '白', 2: '绿', 3: '蓝', 4: '紫', 5: '橙', 6: '红' });
+const QUALITY_TAGS = new Map([[1, '白'], [2, '绿'], [3, '蓝'], [4, '紫'], [5, '橙'], [6, '红']]);
+
+function itemQuality(item, itemTemplate = {}, equipmentTemplate = {}) {
+  const quality = item?.quality ?? itemTemplate.quality ?? equipmentTemplate.quality ?? equipmentTemplate.qualityBase ?? null;
+  const explicitTag = item?.qualityTag ?? itemTemplate.qualityTag ?? equipmentTemplate.qualityTag;
+  const tag = typeof explicitTag === 'string' ? explicitTag.trim() : '';
+  const qualityTag = tag && tag !== '未知' ? tag
+    : QUALITY_TAGS.get(typeof quality === 'string' ? Number(quality) : quality) ?? null;
+  return { quality, qualityTag };
+}
 
 const EQUIPMENT_SLOTS = Object.freeze({
   1: '武器', 2: '衣服', 3: '帽子', 4: '护腕', 5: '鞋子', 6: '项链', 7: '戒指',
@@ -213,7 +222,6 @@ function itemModel(item, kind, character, scoring = null) {
   const equipment = item?.equipTmpl ? item : null;
   const itemTemplate = item?.itemTmpl || {};
   const equipmentTemplate = equipment?.equipTmpl || {};
-  const quality = item?.quality ?? itemTemplate.quality ?? equipmentTemplate.quality ?? equipmentTemplate.qualityBase ?? null;
   const baseStats = parseJson(equipmentTemplate.baseStats, {});
   const randomStats = parseJson(equipment?.extraStats, {});
   const appraisalDetails = parseJson(equipment?.appraisalStats, {});
@@ -225,8 +233,7 @@ function itemModel(item, kind, character, scoring = null) {
     id: item.id,
     kind,
     name: equipmentTemplate.name || itemTemplate.name || item.name || '未知物品',
-    quality,
-    qualityTag: QUALITY_TAGS[quality] || '未知',
+    ...itemQuality(item, itemTemplate, equipmentTemplate),
     typeName: ITEM_TYPE_NAMES[itemTemplate.type] || '',
     count: number(item.count, 1),
     bound: item.isBound === true || number(item.isBound, 0) > 0 || item.bound === true,
@@ -798,6 +805,7 @@ function modelShop(context) {
   const shopItems = array(context.state.shop?.items);
   const categories = new Map();
   for (const item of shopItems) {
+    const itemTemplate = item.itemTmpl || {};
     const category = item.category1 || '其他';
     if (!categories.has(category)) categories.set(category, []);
     const category2 = item.category2 || '';
@@ -808,6 +816,7 @@ function modelShop(context) {
       id: item.id,
       itemId: item.itemId ?? null,
       name: item.name || item.itemTmpl?.name || '',
+      ...itemQuality(item, itemTemplate),
       type: item.type ?? null,
       typeName: ITEM_TYPE_NAMES[item.type] || '',
       category1: category,
@@ -879,11 +888,13 @@ function modelSocial(context) {
       id: item.id,
       kind: 'roleEquipId',
       name: item.equipTmpl?.name || '未知装备',
+      ...itemQuality(item, item.itemTmpl || {}, item.equipTmpl || {}),
     })),
     ...array(state.character.bagItems).map((item) => ({
       id: item.id,
       kind: 'bagItemId',
       name: item.itemTmpl?.name || '未知物品',
+      ...itemQuality(item, item.itemTmpl || {}),
     })),
   ];
   const chatRows = array(social.chat).map((entry) => {

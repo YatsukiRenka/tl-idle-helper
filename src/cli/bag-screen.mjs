@@ -4,8 +4,8 @@ import htm from 'htm';
 import { TLPolicy } from '../core/policy.mjs';
 import { useScreenInput } from './ui.mjs';
 import { MouseTarget, Panel, Selectable, SubTabs, listMove, useFocusZone, useListWindow,
-  useActionBarDividers, useRequestFocus, useRowMenu, useScreenActions, useScreenCursor } from './ui-layout.mjs';
-import { displayWidth, truncateDisplay, wrapDisplay } from './ui-format.mjs';
+  useActionBarDividers, useRequestFocus, useRowMenu, useScreenActions, useScreenCursor, useStaticPanelScroll } from './ui-layout.mjs';
+import { displayWidth, qualityName, truncateDisplay, wrapDisplay } from './ui-format.mjs';
 
 const html = htm.bind(React.createElement);
 
@@ -19,7 +19,6 @@ const BAG_TABS = [
 
 const BAG_VIEWS = [...BAG_TABS, ['settings', '设置', 'g']];
 
-const QUALITY_NAMES = ['白', '绿', '蓝', '紫', '橙', '红'];
 const SORT_OPTIONS = ['名称', '等级', '品质', '价格'];
 const ATTRIBUTE_NAMES = {
   hp: '气血', mp: '内力', ext_atk: '外攻', extAtk: '外攻', int_atk: '内攻', intAtk: '内攻',
@@ -31,11 +30,6 @@ const ATTRIBUTE_NAMES = {
   fire_ignore_def: '忽略火抗', fireIgnoreDef: '忽略火抗', poison_ignore_def: '忽略毒抗', poisonIgnoreDef: '忽略毒抗',
   holy_ignore_def: '忽略玄抗', holyIgnoreDef: '忽略玄抗',
 };
-
-function qualityName(item) {
-  if (item.qualityTag) return item.qualityTag;
-  return QUALITY_NAMES[Number(item.quality) - 1] || '未知';
-}
 
 function money(value) {
   return TLPolicy.coins(Number(value) || 0);
@@ -124,8 +118,9 @@ function summaryText(value) {
 
 function tooltipLines(item) {
   if (!item) return [];
+  const quality = qualityName(item);
   const lines = [
-    `${item.name || '未知物品'}  ${qualityName(item)}品质`,
+    `${item.name || '未知物品'}${quality ? `  ${quality}品质` : ''}`,
     ...(item.combatScoreText ? [item.combatScoreText] : []),
     ...(item.combatScoreTooltip ? [item.combatScoreTooltip] : []),
     `${item.typeName ? `类型 ${item.typeName}  ` : ''}等级要求 Lv${item.level ?? '—'}  数量 ${item.count ?? 1}  ${item.bound ? '已绑定' : '未绑定'}`,
@@ -303,7 +298,6 @@ export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onActio
     });
   };
   const [detailId, setDetailId] = useState(null);
-  const [detailScrollOffset, setDetailScrollOffset] = useState(0);
   const [boundFilter, setBoundFilter] = useState('all');
   const [sortIndex, setSortIndex] = useState(0);
   const [query, setQuery] = useState('');
@@ -370,16 +364,15 @@ export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onActio
   const detailCapacity = Math.max(1, contentPanelRows - 1);
   const showDetailPageStatus = detailExpanded && fullDetailLines.length > detailCapacity;
   const detailTextCapacity = Math.max(1, detailCapacity - Number(showDetailPageStatus));
-  const maxDetailScroll = Math.max(0, fullDetailLines.length - detailTextCapacity);
-  const detailPageStart = Math.min(detailScrollOffset, maxDetailScroll);
-  const visibleDetailLines = fullDetailLines.slice(detailPageStart, detailPageStart + detailTextCapacity);
-  const detailHasMore = detailPageStart + visibleDetailLines.length < fullDetailLines.length;
+  const detailScroll = useStaticPanelScroll('bag-detail', fullDetailLines.length, detailTextCapacity);
+  const visibleDetailLines = fullDetailLines.slice(detailScroll.start, detailScroll.end);
+  const detailHasMore = detailScroll.end < fullDetailLines.length;
   const renderedDetailLines = visibleDetailLines.map((line, index) =>
     detailHasMore && index === visibleDetailLines.length - 1
       ? truncateDisplay(`${line}…`, detailWidth)
       : truncateDisplay(line, detailWidth));
-  const detailStatus = `详情 ${detailPageStart + 1}-${Math.min(detailPageStart + detailTextCapacity, fullDetailLines.length)}/${fullDetailLines.length}`;
-  useEffect(() => { setDetailScrollOffset(0); }, [selected?.id, detailExpanded]);
+  const detailStatus = `详情 ${detailScroll.start + 1}-${detailScroll.end}/${fullDetailLines.length}`;
+  useEffect(() => { detailScroll.setStart(0); }, [selected?.id, detailExpanded]);
   const pageSize = Math.max(1, contentPanelRows - 1);
   const { start: firstVisible, end: visibleEnd } = useListWindow(items.length, activeIndex, pageSize);
   const visibleRows = items.slice(firstVisible, visibleEnd);
@@ -393,10 +386,6 @@ export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onActio
   function moveSelection(amount) {
     if (!items.length) return;
     setSelectedIndex(Math.max(0, Math.min(items.length - 1, activeIndex + amount)));
-  }
-
-  function moveDetailScroll(amount) {
-    setDetailScrollOffset((value) => Math.max(0, Math.min(maxDetailScroll, value + amount)));
   }
 
   function handleItemAction(key) {
@@ -702,7 +691,7 @@ export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onActio
     }
     return false;
   };
-  const moveDetail = (_input, key) => {
+  const moveDetail = (input, key) => {
     if (key.return) {
       if (selected) setDetailId(detailExpanded ? null : selected.id);
       return true;
@@ -712,13 +701,7 @@ export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onActio
       requestFocus('bag-list');
       return true;
     }
-    const page = Math.max(1, detailTextCapacity - 1);
-    const amount = key.upArrow ? -1 : key.downArrow ? 1 : key.pageUp ? -page : key.pageDown ? page : 0;
-    if (!amount) return false;
-    const next = Math.max(0, Math.min(maxDetailScroll, detailPageStart + amount));
-    if (next === detailPageStart) return false;
-    setDetailScrollOffset(next);
-    return true;
+    return detailScroll.onKey(input, key);
   };
   useFocusZone('bag-list', { main: tab !== 'settings', enabled: tab !== 'settings', order: 0,
     onKey: filtering ? (input, key) => {
@@ -732,7 +715,7 @@ export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onActio
   const autoSellFocused = useFocusZone('bag-auto-sell', { enabled: tab === 'settings', order: 100,
     onKey: (input, key) => moveSettings(recoveryCount, autoSellRows.length, autoSellCursor, setAutoSellCursor, input, key) });
   const settingsIndex = autoSellFocused ? recoveryCount + autoSellCursor : recoveryIndex;
-  useFocusZone('bag-detail', { enabled: tab !== 'settings', order: 100, onKey: moveDetail });
+  useFocusZone('bag-detail', { enabled: tab !== 'settings', order: 100, staticPanel: true, onKey: moveDetail });
 
   useScreenInput((input, key) => {
     if (tab === 'settings') {
@@ -902,7 +885,7 @@ export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onActio
         <${MouseTarget} flexDirection="column" flexGrow=${1} onWheel=${(delta) => moveSelection(delta * 3)}>
         ${visibleRows.length ? visibleRows.map((item, offset) => {
           const index = firstVisible + offset;
-          const metadata = [qualityName(item), `Lv${item.level ?? '—'}`];
+          const metadata = [qualityName(item), `Lv${item.level ?? '—'}`].filter(Boolean);
           if (item.bound) metadata.push('绑');
           if (Number(item.enhance) > 0) metadata.push(`+${item.enhance}`);
           const gemCount = occupiedGemCount(item);
@@ -930,17 +913,15 @@ export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onActio
         </${MouseTarget}>
       </${Panel}>
       <${Panel} title="物品详情" zone="bag-detail" columns=${detailPanelWidth} rows=${contentPanelRows} joinTop joinLeft joinBottom>
-      <${MouseTarget} flexDirection="column" flexGrow=${1}
-        onWheel=${(delta) => moveDetailScroll(delta * 3)}>
-        ${selected ? html`<${Box} flexDirection="column">
+      <${MouseTarget} flexDirection="column" flexGrow=${1} overflow="hidden"
+        onClick=${() => requestFocus('bag-detail')} onWheel=${(delta) => detailScroll.setStart((value) => value + delta * 3)}>
+        ${selected ? html`<${React.Fragment}>
           ${showDetailPageStatus
             ? html`<${Text} dimColor>${detailStatus}</${Text}>`
             : null}
-          ${renderedDetailLines.map((line, index) => index === 0
-            ? html`<${Selectable} key=${index} zone="bag-detail" selected width=${detailWidth}>${line}</${Selectable}>`
-            : html`<${Text} key=${index} wrap="truncate-end">${line}</${Text}>`)}
-        </${Box}>`
-          : html`<${Selectable} zone="bag-detail" selected width=${detailPanelWidth - 2} dimColor>无选中物品</${Selectable}>`}
+          ${renderedDetailLines.map((line, index) => html`
+            <${Text} key=${detailScroll.start + index} wrap="truncate-end">${line}</${Text}>`)}
+        </${React.Fragment}>` : html`<${Text} dimColor>无选中物品</${Text}>`}
       </${MouseTarget}>
       </${Panel}>
     </${Box}>

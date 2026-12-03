@@ -3,9 +3,9 @@ import { Box, Text } from 'ink';
 import htm from 'htm';
 import { TLPolicy } from '../core/policy.mjs';
 import { useScreenInput } from './ui.mjs';
-import { Panel, Selectable, SubTabs, listMove, useActionBarDividers, useFocusZone, useListWindow,
-  useRequestFocus, useRowMenu, useScreenActions, useScreenCursor, useZoneFocus } from './ui-layout.mjs';
-import { displayWidth, truncateDisplay } from './ui-format.mjs';
+import { MouseTarget, Panel, Selectable, SubTabs, listMove, useActionBarDividers, useFocusZone, useListWindow,
+  useRequestFocus, useRowMenu, useScreenActions, useScreenCursor, useStaticPanelScroll, useZoneFocus } from './ui-layout.mjs';
+import { displayWidth, qualityName, truncateDisplay, wrapDisplay } from './ui-format.mjs';
 
 const html = htm.bind(React.createElement);
 
@@ -64,7 +64,8 @@ function visibleRows(rows, query) {
 }
 
 function itemLabel(row, maxWidth) {
-  const suffix = [costText(row), `Lv${row.reqLevel ?? '—'}`, canPurchase(row) ? '' : '下一版本提供']
+  const suffix = [qualityName(row),
+    costText(row), `Lv${row.reqLevel ?? '—'}`, canPurchase(row) ? '' : '下一版本提供']
     .filter(Boolean).join(' ');
   const name = row.name || '未知商品';
   const nameWidth = Math.max(1, maxWidth - displayWidth(suffix) - 2);
@@ -142,8 +143,6 @@ export function ShopScreen({ model = {}, columns = 76, rows: terminalRows = 18, 
     if (key.return) { handleBuy(); return true; }
     return false;
   } });
-  useFocusZone('shop-detail', { order: 2, onKey: () => false });
-
   useScreenActions(selected ? [{ key: 'Enter', label: '购买',
     target: [selected.id ?? null, selected.name || '', selected.price ?? null, selected.currencyType ?? null,
       selected.currencyName || null, selected.maxCount ?? null, canPurchase(selected)],
@@ -164,16 +163,19 @@ export function ShopScreen({ model = {}, columns = 76, rows: terminalRows = 18, 
   });
 
   const categoryName = selectedCategory?.name || '商店';
+  const contentRows = Math.max(2, terminalRows - categoryPanelRows);
+  const listColumns = Math.max(22, Math.floor(columns * 0.58));
+  const detailColumns = Math.max(22, columns - listColumns);
   const detail = selected ? [
     selected.category2 && selected.category2 !== categoryName ? `分类 ${selected.category2}` : '',
     `类型 ${typeName(selected)}  等级要求 Lv${selected.reqLevel ?? '—'}`,
     `单价 ${costText(selected)}`,
     selected.description || '',
     canPurchase(selected) ? '' : (selected.unavailableReason || '下一版本提供'),
-  ].filter(Boolean) : [];
-  const contentRows = Math.max(2, terminalRows - categoryPanelRows);
-  const listColumns = Math.max(22, Math.floor(columns * 0.58));
-  const detailColumns = Math.max(22, columns - listColumns);
+  ].filter(Boolean).flatMap((line) => wrapDisplay(line, detailColumns - 1)) : [];
+  const scroll = useStaticPanelScroll('shop-detail', detail.length, contentRows - 2);
+  useFocusZone('shop-detail', { order: 2, staticPanel: true, onKey: scroll.onKey });
+  React.useEffect(() => { scroll.setStart(0); }, [selected?.id]);
   useActionBarDividers(listColumns - 1);
   const itemMenu = (row) => {
     if (!canPurchase(row)) return [{ key: 'Enter', label: `购买 ${row.name}`,
@@ -210,10 +212,14 @@ export function ShopScreen({ model = {}, columns = 76, rows: terminalRows = 18, 
         </${Box}>
       </${Panel}>
       <${Panel} title="详情" zone="shop-detail" columns=${detailColumns} rows=${contentRows} joinTop joinBottom joinLeft>
-        ${selected ? html`<${Box} flexDirection="column" overflow="hidden">
-          <${Selectable} zone="shop-detail" selected width=${detailColumns - 2} bold>${selected.name}</${Selectable}>
-          ${detail.map((line, index) => html`<${Text} key=${index} wrap="wrap">${line}</${Text}>`)}
-        </${Box}>` : html`<${Selectable} zone="shop-detail" selected width=${detailColumns - 2} dimColor>当前分类暂无商品</${Selectable}>`}
+        <${MouseTarget} flexDirection="column" flexGrow=${1} overflow="hidden" onClick=${() => requestFocus('shop-detail')}
+          onWheel=${(delta) => scroll.setStart((value) => value + delta)}>
+          ${selected ? html`<${React.Fragment}>
+            <${Text} bold wrap="truncate-end">${selected.name}</${Text}>
+            ${detail.slice(scroll.start, scroll.end).map((line, index) => html`
+              <${Text} key=${scroll.start + index} wrap="truncate-end">${line}</${Text}>`)}
+          </${React.Fragment}>` : html`<${Text} dimColor>当前分类暂无商品</${Text}>`}
+        </${MouseTarget}>
       </${Panel}>
     </${Box}>
   </${Box}>`;

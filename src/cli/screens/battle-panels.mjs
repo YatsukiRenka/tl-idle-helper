@@ -3,8 +3,8 @@ import { Box, Text } from 'ink';
 import htm from 'htm';
 import { useScreenInput } from '../ui.mjs';
 import { formatLargeNumber, truncateDisplay } from '../ui-format.mjs';
-import { Panel, Selectable, SubTabs, listMove, useActionBarDividers, useFocusZone, useListWindow,
-  useRequestFocus, useRowMenu, useScreenActions, useScreenCursor } from '../ui-layout.mjs';
+import { MouseTarget, Panel, Selectable, SubTabs, listMove, useActionBarDividers, useFocusZone, useListWindow,
+  useRequestFocus, useRowMenu, useScreenActions, useScreenCursor, useStaticPanelScroll } from '../ui-layout.mjs';
 
 const html = htm.bind(React.createElement);
 const QINHUANG_FLOORS = Object.freeze([
@@ -197,8 +197,6 @@ export function BattleScreen({ model = {}, status = {}, onAction = () => {}, onN
     setSkillIndex(next);
   };
   const selectedSkillNow = () => skills[selectedSkillIndex] || null;
-  const [partyIndex, setPartyIndex] = useScreenCursor('battle-party', 0);
-  const [monsterIndex, setMonsterIndex] = useScreenCursor('battle-monster', 0);
   const startReason = !model.map ? '当前未选择地图，无法战斗'
     : Number(model.map.mapType) === 1 ? '城镇中不能战斗' : connectedReason(status);
   const stopReason = connectedReason(status);
@@ -259,23 +257,23 @@ export function BattleScreen({ model = {}, status = {}, onAction = () => {}, onN
   } });
   const partyCapacity = Math.max(1, compact ? rowHeights[0] - 1 : rowHeights[1] - 1);
   const monsterCapacity = Math.max(1, rowHeights[1] - 1);
-  const partyWindow = useListWindow(party.length, partyIndex, partyCapacity);
-  const monsterWindow = useListWindow(monsters.length, monsterIndex, monsterCapacity);
-  const partyFocused = useFocusZone('battle-party', { order: 2, onKey: (_input, key) => {
-    const next = listMove(partyIndex, party.length, key, partyCapacity);
-    if (next === undefined) return false;
-    setPartyIndex(next);
-    return true;
-  } });
-  const monsterFocused = useFocusZone('battle-monsters', { order: 3, onKey: (_input, key) => {
-    const next = listMove(monsterIndex, monsters.length, key, monsterCapacity);
-    if (next === undefined) return false;
-    setMonsterIndex(next);
-    return true;
-  } });
-  useFocusZone('battle-situation', { order: 0 });
-  useFocusZone('battle-player', { order: 1 });
-  useFocusZone('battle-status', { order: 5 });
+  const partyScroll = useStaticPanelScroll('battle-party', party.length, partyCapacity);
+  const monsterScroll = useStaticPanelScroll('battle-monsters', monsters.length, monsterCapacity);
+  const statusCapacity = Math.max(1, (compact ? rowHeights[1] : rowHeights[2]) - 1);
+  const statusLines = [
+    ...(buffs.length ? buffs.map((buff) => ({
+      text: `${buff.name || '未知状态'} ${Math.ceil(buff.remainingSeconds || 0)}s`,
+    })) : [{ text: '状态 无' }]),
+    ...(model.death?.isDead ? [{
+      text: `阵亡 · ${Math.ceil(model.death.reviveSeconds || 0)} 秒后复活`, color: 'yellow',
+    }] : []),
+  ];
+  const statusScroll = useStaticPanelScroll('battle-status', statusLines.length, statusCapacity);
+  useFocusZone('battle-party', { order: 2, staticPanel: true, onKey: partyScroll.onKey });
+  useFocusZone('battle-monsters', { order: 3, staticPanel: true, onKey: monsterScroll.onKey });
+  useFocusZone('battle-situation', { order: 0, staticPanel: true });
+  useFocusZone('battle-player', { order: 1, staticPanel: true });
+  useFocusZone('battle-status', { order: 5, staticPanel: true, onKey: statusScroll.onKey });
 
   const dropText = recentDropText(model.lastDrop);
   const renderSituation = (width, capacity) => {
@@ -335,26 +333,22 @@ export function BattleScreen({ model = {}, status = {}, onAction = () => {}, onN
     return lines.slice(0, capacity).map((line, index) => html`<${Text} key=${index} wrap="truncate-end">${truncateDisplay(line, width)}</${Text}>`);
   };
   const renderParty = (width) => {
-    const visible = party.slice(partyWindow.start, partyWindow.end);
-    return visible.length ? visible.map((member, offset) => {
-      const index = partyWindow.start + offset;
-      return html`<${Selectable} key=${member.id ?? member.roleId ?? index} zone="battle-party"
-        selected=${partyFocused && index === partyIndex} active=${index === partyIndex} width=${width}
+    const visible = party.slice(partyScroll.start, partyScroll.end);
+    return visible.length ? visible.map((member, offset) => html`
+      <${MouseTarget} key=${member.id ?? member.roleId ?? partyScroll.start + offset} zone="battle-party"
         hint=${`队友 ${member.name || '未知'} Lv${member.level ?? '—'}`}
-        onWheel=${(delta) => setPartyIndex((value) => Math.max(0, Math.min(party.length - 1, value + delta)))}
-        onClick=${() => setPartyIndex(index)}>${unitSummary(member, compact)}</${Selectable}>`;
-    }) : html`<${Text} dimColor>暂无队友</${Text}>`;
+        onWheel=${(delta) => partyScroll.setStart((value) => value + delta)}>
+        <${Text} wrap="truncate-end">${truncateDisplay(unitSummary(member, compact), width)}</${Text}>
+      </${MouseTarget}>`) : html`<${Text} dimColor>暂无队友</${Text}>`;
   };
   const renderMonsters = (width) => {
-    const visible = monsters.slice(monsterWindow.start, monsterWindow.end);
-    return visible.length ? visible.map((monster, offset) => {
-      const index = monsterWindow.start + offset;
-      return html`<${Selectable} key=${monster.id ?? monster.name ?? index} zone="battle-monsters"
-        selected=${monsterFocused && index === monsterIndex} active=${index === monsterIndex} width=${width}
+    const visible = monsters.slice(monsterScroll.start, monsterScroll.end);
+    return visible.length ? visible.map((monster, offset) => html`
+      <${MouseTarget} key=${monster.id ?? monster.name ?? monsterScroll.start + offset} zone="battle-monsters"
         hint=${`怪物 ${monster.name || '未知'} Lv${monster.level ?? '—'}`}
-        onWheel=${(delta) => setMonsterIndex((value) => Math.max(0, Math.min(monsters.length - 1, value + delta)))}
-        onClick=${() => setMonsterIndex(index)}>${unitSummary(monster, compact)}</${Selectable}>`;
-    }) : html`<${Text} dimColor>暂无怪物</${Text}>`;
+        onWheel=${(delta) => monsterScroll.setStart((value) => value + delta)}>
+        <${Text} wrap="truncate-end">${truncateDisplay(unitSummary(monster, compact), width)}</${Text}>
+      </${MouseTarget}>`) : html`<${Text} dimColor>暂无怪物</${Text}>`;
   };
   const renderSkills = (width) => {
     if (!skills.length) return html`<${Text} dimColor>暂无可用技能</${Text}>`;
@@ -381,23 +375,11 @@ export function BattleScreen({ model = {}, status = {}, onAction = () => {}, onN
       </${Box}>`;
     });
   };
-  const renderStatus = (width, capacity) => {
-    const lines = [];
-    if (buffs.length) {
-      const reservedRows = Number(Boolean(model.death?.isDead));
-      const availableBuffRows = Math.max(0, capacity - reservedRows);
-      const overflow = buffs.length > availableBuffRows;
-      const shownBuffs = buffs.slice(0, Math.max(0, availableBuffRows - Number(overflow)));
-      lines.push(...shownBuffs.map((buff, index) => `${buff.name || '未知状态'} ${Math.ceil(buff.remainingSeconds || 0)}s`));
-      if (overflow && availableBuffRows > 0) lines.push(`其他状态 ${buffs.length - shownBuffs.length} 项`);
-    } else {
-      lines.push('状态 无');
-    }
-    if (model.death?.isDead) lines.push(`阵亡 · ${Math.ceil(model.death.reviveSeconds || 0)} 秒后复活`);
-    return lines.slice(0, capacity).map((line, index) => html`<${Text} key=${index}
-      color=${index > 0 && model.death?.isDead ? 'yellow' : undefined} wrap="truncate-end">
-      ${truncateDisplay(line, width)}
-    </${Text}>`);
+  const renderStatus = (width) => {
+    return statusLines.slice(statusScroll.start, statusScroll.end).map((line, offset) => html`
+      <${Text} key=${statusScroll.start + offset} color=${line.color} wrap="truncate-end">
+        ${truncateDisplay(line.text, width)}
+      </${Text}>`);
   };
   const panel = (title, zone, width, height, content, joinedLeft, joinedRight, joinedTop, joinedBottom, dividerAbove = false) => html`
     <${Panel} title=${title} zone=${zone} columns=${width} rows=${height}
@@ -528,12 +510,14 @@ export function MapScreen({ model = {}, status = {}, onAction = () => {}, onPrev
     if (key.return) { if (map) activate(map); return true; }
     return false;
   } });
-  useFocusZone('map-detail', { order: 1 });
-
   const detailLines = map ? mapDescription(map, columns - 2) : ['暂无地图'];
-  const detailContent = (width, capacity) => {
-    const lines = detailLines;
-    return lines.slice(0, capacity).map((line, index) => html`<${Text} key=${index} wrap="truncate-end">
+  const detailCapacity = Math.max(1, sideBySide ? panelAreaRows - 1 : detailPanelRows - 1);
+  const detailScroll = useStaticPanelScroll('map-detail', detailLines.length, detailCapacity);
+  useEffect(() => { detailScroll.setStart(0); }, [map?.id, detailScroll.setStart]);
+  useFocusZone('map-detail', { order: 1, staticPanel: true, onKey: detailScroll.onKey });
+
+  const detailContent = (width) => {
+    return detailLines.slice(detailScroll.start, detailScroll.end).map((line, index) => html`<${Text} key=${detailScroll.start + index} wrap="truncate-end">
       ${truncateDisplay(line, width)}
     </${Text}>`);
   };
@@ -609,14 +593,14 @@ export function MapScreen({ model = {}, status = {}, onAction = () => {}, onPrev
         ${listContent(leftWidth - 2, panelAreaRows - 1)}
       </${Panel}>
       <${Panel} title="地图详情" zone="map-detail" columns=${rightWidth} rows=${panelAreaRows} joinTop joinLeft joinBottom cursor>
-        ${detailContent(rightWidth - 1, panelAreaRows - 1)}
+        ${detailContent(rightWidth - 1)}
       </${Panel}>
     </${Box}>` : html`<${React.Fragment}>
       <${Panel} key="map-list-panel" title="地图列表" zone="map-list" columns=${columns} rows=${listPanelRows} joinTop joinBottom cursor=${filteredRows.length === 0}>
         ${listContent(columns - 2, listPanelRows - 1)}
       </${Panel}>
       <${Panel} key="map-detail-panel" title="地图详情" zone="map-detail" columns=${columns} rows=${detailPanelRows} joinTop joinBottom cursor>
-        ${detailContent(columns - 2, detailPanelRows - 1)}
+        ${detailContent(columns - 2)}
       </${Panel}>
     </${React.Fragment}>`}
   </${Box}>`;
@@ -661,6 +645,19 @@ export function PartyScreen({ model = {}, status = {}, params = {}, onAction = (
   const ownLine = own
     ? `${own.leaderName || '—'} · ${own.mapName || '秦皇地宫'} · ${partyCount(own)} · ${own.isLeader ? '队长' : '队员'} · ${own.started ? '已开始' : '等待中'}`
     : '当前没有队伍';
+  const ownLines = [
+    { text: ownLine, color: own ? 'green' : undefined },
+    ...(selectedParty ? [
+      { text: `所选队伍 · ${selectedParty.leaderName || '未知队长'}`, bold: true },
+      { text: `${selectedParty.mapName || '秦皇地宫'} · ${selectedParty.started ? '已开始' : '等待中'}` },
+      ...(selectedParty.members || []).map((member) => ({
+        text: `${member.name || '队员'} Lv${member.level ?? '—'}`,
+        key: member.roleId ?? member.id,
+      })),
+    ] : []),
+  ];
+  const ownCapacity = Math.max(1, detailPanelRows - 1);
+  const ownScroll = useStaticPanelScroll('party-own', ownLines.length, ownCapacity);
   const fallbackJoinReason = (party) => !party ? '队伍不存在，请刷新队伍列表'
     : battleStage !== 'idle' ? '战斗中无法加入队伍' : own ? '你已经在队伍中'
       : party.mapId != null && Number(party.mapId) !== Number(targetMapId) ? '该队伍不在所选楼层'
@@ -698,9 +695,10 @@ export function PartyScreen({ model = {}, status = {}, params = {}, onAction = (
     if (key.return) { join(); return true; }
     return false;
   } });
-  useFocusZone('party-own', { order: 1 });
+  useFocusZone('party-own', { order: 1, staticPanel: true, onKey: ownScroll.onKey });
   useEffect(() => { browse(); }, [params.refreshKey]);
   useEffect(() => { setSelectedMapId(defaultMapId); }, [params.mapId]);
+  useEffect(() => { ownScroll.setStart(0); }, [selectedParty?.id, own?.id, ownScroll.setStart]);
 
   const rowContent = (width, capacity) => html`<${React.Fragment}>
     ${visibleParties.slice(0, capacity).map((party, offset) => {
@@ -719,15 +717,9 @@ export function PartyScreen({ model = {}, status = {}, params = {}, onAction = (
         }}>${label}</${Selectable}>`;
     })}
   </${React.Fragment}>`;
-  const ownContent = (width, capacity) => html`<${React.Fragment}>
-    <${Text} color=${own ? 'green' : undefined} wrap="truncate-end">${truncateDisplay(ownLine, width)}</${Text}>
-    ${selectedParty && capacity > 1 ? html`<${Text} bold wrap="truncate-end">所选队伍 · ${truncateDisplay(selectedParty.leaderName || '未知队长', width - 6)}</${Text}>` : null}
-    ${selectedParty && capacity > 2 ? html`<${Text} wrap="truncate-end">${truncateDisplay(`${selectedParty.mapName || '秦皇地宫'} · ${selectedParty.started ? '已开始' : '等待中'}`, width)}</${Text}>` : null}
-    ${selectedParty?.members?.slice(0, Math.max(0, capacity - 3)).map((member, memberIndex) => html`
-      <${Text} key=${member.roleId ?? member.id ?? memberIndex} wrap="truncate-end">
-        ${truncateDisplay(`${member.name || '队员'} Lv${member.level ?? '—'}`, width)}
-      </${Text}>`)}
-  </${React.Fragment}>`;
+  const ownContent = (width) => ownLines.slice(ownScroll.start, ownScroll.end).map((line, offset) => html`
+    <${Text} key=${line.key ?? ownScroll.start + offset} color=${line.color} bold=${line.bold}
+      wrap="truncate-end">${truncateDisplay(line.text, width)}</${Text}>`);
   const actions = [
     { key: 'b', label: '返回', target: params.parent || 'battle', run: () => onNavigate(params.parent || 'battle', {}) },
     { key: '1/2', label: '切换楼层', target: targetMapId, run: (input) => {
@@ -770,14 +762,14 @@ export function PartyScreen({ model = {}, status = {}, params = {}, onAction = (
         ${rowContent(leftWidth - 2, panelAreaRows - 1)}
       </${Panel}>
       <${Panel} title="队伍详情" zone="party-own" columns=${rightWidth} rows=${panelAreaRows} joinTop joinLeft joinBottom cursor>
-        ${ownContent(rightWidth - 1, panelAreaRows - 1)}
+        ${ownContent(rightWidth - 1)}
       </${Panel}>
     </${Box}>` : html`<${React.Fragment}>
       <${Panel} key="party-list-panel" title="队伍列表" zone="party-list" columns=${columns} rows=${listPanelRows} joinTop joinBottom cursor=${filteredParties.length === 0}>
         ${rowContent(columns - 2, listPanelRows - 1)}
       </${Panel}>
       <${Panel} key="party-own-panel" title="队伍详情" zone="party-own" columns=${columns} rows=${detailPanelRows} joinTop joinBottom cursor>
-        ${ownContent(columns - 2, detailPanelRows - 1)}
+        ${ownContent(columns - 2)}
       </${Panel}>
     </${React.Fragment}>`}
   </${Box}>`;

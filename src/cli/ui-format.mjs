@@ -1,6 +1,14 @@
 import { TLPolicy } from '../core/policy.mjs';
 
 const MARK = /\p{Mark}/u;
+const QUALITY_NAMES = new Map([[1, '白'], [2, '绿'], [3, '蓝'], [4, '紫'], [5, '橙'], [6, '红']]);
+
+export function qualityName(item) {
+  const tag = typeof item?.qualityTag === 'string' ? item.qualityTag.trim() : '';
+  if (tag && tag !== '未知') return tag;
+  const quality = item?.quality;
+  return QUALITY_NAMES.get(typeof quality === 'string' ? Number(quality) : quality) ?? null;
+}
 
 export function characterWidth(character) {
   const code = character.codePointAt(0);

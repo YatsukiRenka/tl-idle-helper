@@ -3,8 +3,9 @@ import { Box, Text } from 'ink';
 import htm from 'htm';
 import { useScreenInput } from '../ui.mjs';
 import { MouseTarget, Panel, Selectable, SubTabs, listMove, useFocusZone, useListWindow,
-  useActionBarDividers, useRequestFocus, useRowMenu, useScreenActions, useScreenCursor } from '../ui-layout.mjs';
-import { displayWidth, formatLargeNumber, formatMoney, truncateDisplay, wrapDisplay } from '../ui-format.mjs';
+  useActionBarDividers, useRequestFocus, useRowMenu, useScreenActions, useScreenCursor,
+  useStaticPanelScroll } from '../ui-layout.mjs';
+import { displayWidth, formatLargeNumber, formatMoney, qualityName, truncateDisplay, wrapDisplay } from '../ui-format.mjs';
 
 const html = htm.bind(React.createElement);
 
@@ -58,15 +59,11 @@ function valueText(value) {
   return '';
 }
 
-function qualityTag(value) {
-  const names = { 1: '白', 2: '绿', 3: '蓝', 4: '紫', 5: '橙', 6: '红' };
-  return names[value] || value || '未知';
-}
-
 function equipmentLabel(item) {
   if (!item) return '—';
   const enhance = Number(item.enhance || 0);
-  return `${item.name || '未知装备'} [${item.qualityTag || qualityTag(item.quality)}]${enhance ? ` +${enhance}` : ''}${item.locked ? ' · 已锁' : ''}`;
+  const quality = qualityName(item);
+  return `${item.name || '未知装备'}${quality ? ` [${quality}]` : ''}${enhance ? ` +${enhance}` : ''}${item.locked ? ' · 已锁' : ''}`;
 }
 
 function itemAttributeLines(attributes = {}) {
@@ -105,8 +102,6 @@ function genderName(value) {
 export function CharacterScreen({ model = {}, status, onAction = () => {}, onToast = () => {}, columns = 80, rows = 24 }) {
   const worn = model.worn || [];
   const [selected, setSelected] = useScreenCursor('role-equipment-row', 0);
-  const [attributeCursor, setAttributeCursor] = useScreenCursor('role-attribute-row', 0);
-  const [detailCursor, setDetailCursor] = useScreenCursor('role-detail-row', 0);
   const [section, setSection] = useScreenCursor('role-section', 0);
   const [filter, setFilter] = useState('');
   const [filtering, setFiltering] = useState(false);
@@ -149,13 +144,13 @@ export function CharacterScreen({ model = {}, status, onAction = () => {}, onToa
     if (next === index) takeOff();
     else {
       setSelected(next);
-      setDetailCursor(0);
+      detailScroll.setStart(0);
     }
   }
 
   function moveSelection(delta) {
     setSelected((current) => Math.max(0, Math.min(filteredWorn.length - 1, current + delta)));
-    setDetailCursor(0);
+    detailScroll.setStart(0);
   }
 
   const summary = [
@@ -166,6 +161,12 @@ export function CharacterScreen({ model = {}, status, onAction = () => {}, onToa
     profile.moneyCopper != null || profile.money != null
       ? `银钱 ${formatMoney(profile.moneyCopper ?? profile.money)}` : null,
   ].filter(Boolean);
+  const summaryContent = [
+    ...summary.flatMap((line) => wrapDisplay(line, leftWidth - 2)),
+    ...(model.canLevelUp ? ['可升级'] : []),
+  ];
+  const visibleSummary = summaryContent.length ? summaryContent : ['暂无资料'];
+  const overviewScroll = useStaticPanelScroll('role-profile', visibleSummary.length, listCapacity);
 
   const attributeRows = Array.isArray(attributes)
     ? attributes.filter((row) => row?.label &&
@@ -175,12 +176,16 @@ export function CharacterScreen({ model = {}, status, onAction = () => {}, onToa
       !['id', 'level', 'upgradeExp'].includes(key) && ATTRIBUTE_NAMES.has(key) &&
       (typeof value === 'number' || typeof value === 'string' || typeof value === 'boolean'))
       .map(([key, value]) => [key, ATTRIBUTE_NAMES.get(key), value]);
+  const attributeLines = attributeRows.flatMap(([, label, value]) =>
+    wrapDisplay(`${label}  ${valueText(value)}`, rightWidth - 1));
+  const attributeContent = attributeLines.length ? attributeLines : ['暂无属性'];
+  const attributeScroll = useStaticPanelScroll('role-attributes', attributeContent.length, listCapacity);
   const itemStats = itemAttributeLines(item?.attributes);
   const gems = Array.isArray(item?.gems) ? item.gems : [];
   const setName = item?.set?.name || (typeof item?.setBonus === 'string' ? item.setBonus : item?.setBonus?.name);
-  const attributeWindow = useListWindow(attributeRows.length, attributeCursor, listCapacity);
+  const itemQuality = qualityName(item);
   const detailRows = item ? [
-    `${item.name || '未知装备'} · ${item.qualityTag || qualityTag(item.quality)} · Lv${item.level ?? '—'}`,
+    `${item.name || '未知装备'}${itemQuality ? ` · ${itemQuality}` : ''} · Lv${item.level ?? '—'}`,
     `强化 +${item.enhance ?? 0} · ${item.appraisal ? '已鉴定' : '未鉴定'}`,
     ...(item.combatScoreText ? [item.combatScoreText] : []),
     ...(item.combatScoreTooltip ? [item.combatScoreTooltip] : []),
@@ -190,12 +195,13 @@ export function CharacterScreen({ model = {}, status, onAction = () => {}, onToa
     ...itemStats,
     ...(item.locked ? ['已锁定'] : []),
   ].flatMap((line) => wrapDisplay(line, rightWidth - 1)) : [];
-  const detailWindow = useListWindow(detailRows.length, detailCursor, listCapacity);
+  const detailContent = detailRows.length ? detailRows : ['暂无穿戴装备'];
+  const detailScroll = useStaticPanelScroll('role-equipment-detail', detailContent.length, listCapacity);
   const moveEquipment = (input, key) => {
     const next = listMove(index, filteredWorn.length, key, listCapacity);
     if (next !== undefined) {
       setSelected(next);
-      setDetailCursor(0);
+      detailScroll.setStart(0);
       return true;
     }
     if (key.return) {
@@ -215,33 +221,23 @@ export function CharacterScreen({ model = {}, status, onAction = () => {}, onToa
     }
     return false;
   };
-  const moveAttributes = (_input, key) => {
-    if (!attributeRows.length) return false;
-    const next = listMove(attributeCursor, attributeRows.length, key, listCapacity);
-    if (next === undefined) return false;
-    setAttributeCursor(next);
-    return true;
-  };
   const moveDetails = (_input, key) => {
     if (key.escape) {
       requestFocus('role-tabs');
       return true;
     }
-    if (!detailRows.length) return false;
-    const next = listMove(detailCursor, detailRows.length, key, listCapacity);
-    if (next === undefined) return false;
-    setDetailCursor(next);
-    return true;
+    return detailScroll.onKey(_input, key);
   };
 
-  useFocusZone('role-overview', { main: true, order: 0,
-    onKey: section === 0 ? undefined : filtering ? (input, key) => {
+  useFocusZone('role-overview', { main: true, order: 0, staticPanel: section === 0,
+    onKey: section === 0 ? overviewScroll.onKey : filtering ? (input, key) => {
       if (key.return || key.escape) { setFiltering(false); return true; }
       if (key.backspace || key.delete) { setFilter((value) => value.slice(0, -1)); setSelected(0); return true; }
       if (input && !key.ctrl && !key.meta) { setFilter((value) => value + input); setSelected(0); }
       return true;
     } : moveEquipment, editing: section === 1 && filtering });
-  useFocusZone('role-details', { order: 100, onKey: section === 0 ? moveAttributes : moveDetails });
+  useFocusZone('role-details', { order: 100, staticPanel: true,
+    onKey: section === 0 ? attributeScroll.onKey : moveDetails });
 
   const profileActionButtons = model.canLevelUp
     ? [{ key: 'U', label: '升级', target: null, run: () => onAction({ name: 'levelUp', args: {} }) }] : [];
@@ -266,8 +262,6 @@ export function CharacterScreen({ model = {}, status, onAction = () => {}, onToa
     if (section === 1 && input === 'l') { toggleLock(); return true; }
     return false;
   });
-  const visibleAttributes = attributeRows.slice(attributeWindow.start, attributeWindow.end);
-  const visibleDetails = detailRows.slice(detailWindow.start, detailWindow.end);
   const menuForItem = (rowItem) => [
     { key: 'u', label: `卸下 ${rowItem?.name || '装备'}`,
       reason: rowItem?.locked ? '装备已锁定，请先按住 Shift 左键点击装备解锁' : null,
@@ -287,24 +281,22 @@ export function CharacterScreen({ model = {}, status, onAction = () => {}, onToa
     </${Panel}>
     ${section === 0 ? html`<${Box} flexDirection="row" flexGrow=${1}>
       <${Panel} title="资料" zone="role-overview" columns=${leftWidth} rows=${panelRows} joinTop joinRight joinBottom>
-        ${summary.map((line, index) => index === 0
-          ? html`<${Selectable} key=${index} zone="role-overview" selected width=${leftWidth - 2}>
+        ${visibleSummary.slice(overviewScroll.start, overviewScroll.end).map((line, offset) => {
+          const index = overviewScroll.start + offset;
+          const levelStatus = model.canLevelUp && index === summaryContent.length - 1;
+          return html`<${Text} key=${index} bold=${summary.length > 0 && index === 0}
+            color=${levelStatus ? 'green' : undefined} dimColor=${!summaryContent.length} wrap="truncate-end">
             ${truncateDisplay(line, leftWidth - 2)}
-          </${Selectable}>`
-          : html`<${Text} key=${index} wrap="truncate-end">${truncateDisplay(line, leftWidth - 2)}</${Text}>`)}
-        ${!summary.length ? html`<${Selectable} zone="role-overview" selected width=${leftWidth - 2} dimColor>暂无资料</${Selectable}>` : null}
-        ${model.canLevelUp ? html`<${Text} color="green">可升级</${Text}>` : null}
+          </${Text}>`;
+        })}
       </${Panel}>
       <${Panel} title="属性" zone="role-details" columns=${rightWidth} rows=${panelRows} joinTop joinLeft joinBottom>
         <${MouseTarget} flexDirection="column" flexGrow=${1} onWheel=${(delta) =>
-          setAttributeCursor((value) => Math.max(0, Math.min(attributeRows.length - 1, value + delta * 3)))}>
-          ${visibleAttributes.map(([key, label, value], offset) => {
-            const rowIndex = attributeWindow.start + offset;
-            return html`<${Selectable} key=${key} zone="role-details" width=${rightWidth - 1}
-              selected=${rowIndex === attributeCursor} hint=${`${label} ${valueText(value)}`}
-              onClick=${() => setAttributeCursor(rowIndex)}>${`${label}  ${valueText(value)}`}</${Selectable}>`;
-          })}
-          ${!visibleAttributes.length ? html`<${Selectable} zone="role-details" selected width=${rightWidth - 1} dimColor>暂无属性</${Selectable}>` : null}
+          attributeScroll.setStart((value) => value + delta * 3)}>
+          ${attributeContent.slice(attributeScroll.start, attributeScroll.end).map((line, offset) => html`
+            <${Text} key=${attributeScroll.start + offset} dimColor=${!attributeLines.length} wrap="truncate-end">
+              ${truncateDisplay(line, rightWidth - 1)}
+            </${Text}>`)}
         </${MouseTarget}>
       </${Panel}>
     </${Box}>` : html`<${Box} flexDirection="row" flexGrow=${1}>
@@ -325,7 +317,7 @@ export function CharacterScreen({ model = {}, status, onAction = () => {}, onToa
             hint=${`卸下 ${row.item?.name || '装备'}`}
             onRightClick=${() => {
               setSelected(rowIndex);
-              setDetailCursor(0);
+              detailScroll.setStart(0);
               openRowMenu(menuForItem(row.item));
             }} onClick=${() => selectRow(rowIndex)}>${itemText}</${Selectable}>`;
         })}
@@ -334,14 +326,11 @@ export function CharacterScreen({ model = {}, status, onAction = () => {}, onToa
       </${Panel}>
       <${Panel} title="装备详情" zone="role-details" columns=${rightWidth} rows=${panelRows} joinTop joinLeft joinBottom>
         <${MouseTarget} flexDirection="column" flexGrow=${1} onWheel=${(delta) =>
-          setDetailCursor((value) => Math.max(0, Math.min(detailRows.length - 1, value + delta * 3)))}>
-          ${visibleDetails.length ? visibleDetails.map((line, offset) => {
-            const rowIndex = detailWindow.start + offset;
-            return html`<${Selectable} key=${rowIndex} zone="role-details" width=${rightWidth - 1}
-              selected=${rowIndex === detailCursor} hint="装备属性详情" onClick=${() => setDetailCursor(rowIndex)}>
-              ${line}
-            </${Selectable}>`;
-          }) : html`<${Selectable} zone="role-details" selected width=${rightWidth - 1} dimColor>暂无穿戴装备</${Selectable}>`}
+          detailScroll.setStart((value) => value + delta * 3)}>
+          ${detailContent.slice(detailScroll.start, detailScroll.end).map((line, offset) => html`
+            <${Text} key=${detailScroll.start + offset} dimColor=${!detailRows.length} wrap="truncate-end">
+              ${truncateDisplay(line, rightWidth - 1)}
+            </${Text}>`)}
         </${MouseTarget}>
       </${Panel}>
     </${Box}>`}

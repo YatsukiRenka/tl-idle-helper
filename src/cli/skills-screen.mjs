@@ -1,10 +1,10 @@
-import React, { useState } from 'react';
+import React from 'react';
 import { Box, Text } from 'ink';
 import htm from 'htm';
 import { TLPolicy } from '../core/policy.mjs';
 import { useScreenInput } from './ui.mjs';
 import { MouseTarget, Panel, Selectable, SubTabs, listMove, useFocusZone, useListWindow,
-  useScreenActions, useScreenCursor, useRowMenu } from './ui-layout.mjs';
+  useRequestFocus, useScreenActions, useScreenCursor, useRowMenu, useStaticPanelScroll } from './ui-layout.mjs';
 import { formatLargeNumber, truncateDisplay, wrapDisplay } from './ui-format.mjs';
 
 const html = htm.bind(React.createElement);
@@ -78,31 +78,10 @@ function legacyDetailLines(skill, width) {
   return details.flatMap((line) => wrapDisplay(line, width));
 }
 
-function visibleDetailPage(lines, offset, capacity, width) {
-  const start = Math.min(offset, Math.max(0, lines.length - capacity));
-  const visible = lines.slice(start, start + capacity);
-  const hasMore = start + visible.length < lines.length;
-  const rendered = visible.map((line, index) => hasMore && index === visible.length - 1
+function visibleDetailPage(lines, { start, end }, width) {
+  return lines.slice(start, end).map((line, index) => end < lines.length && index === end - start - 1
     ? truncateDisplay(`${line}…`, width)
     : truncateDisplay(line, width));
-  return { start, rendered };
-}
-
-function scrollDetail(lines, offset, setOffset, capacity, key) {
-  const page = Math.max(1, capacity - 1);
-  const amount = key.upArrow ? -1 : key.downArrow ? 1 : key.pageUp ? -page : key.pageDown ? page : 0;
-  if (amount) {
-    const maxOffset = Math.max(0, lines.length - capacity);
-    const next = Math.max(0, Math.min(maxOffset, offset + amount));
-    if (next === offset) return false;
-    setOffset(next);
-    return true;
-  }
-  if (key.home || key.end) {
-    setOffset(key.home ? 0 : Math.max(0, lines.length - capacity));
-    return true;
-  }
-  return false;
 }
 
 export function SkillsScreen({ model = {}, status, onAction = () => {}, columns = 80, rows = 24 }) {
@@ -111,9 +90,8 @@ export function SkillsScreen({ model = {}, status, onAction = () => {}, columns 
   const [skillIndex, setSkillIndex] = useScreenCursor('skills-skill', 0);
   const [legacyIndex, setLegacyIndex] = useScreenCursor('skills-legacy', 0);
   const [stanceChoice, setStanceChoice] = useScreenCursor('skills-stance-choice', 0);
-  const [skillDetailOffset, setSkillDetailOffset] = useScreenCursor('skills-detail-offset', 0);
-  const [legacyDetailOffset, setLegacyDetailOffset] = useScreenCursor('skills-legacy-detail-offset', 0);
   const openRowMenu = useRowMenu();
+  const requestFocus = useRequestFocus();
   const hearts = model.hearts || [];
   const safeHeartIndex = hearts.length ? Math.min(heartIndex, hearts.length - 1) : 0;
   const selectedHeart = hearts[safeHeartIndex] || null;
@@ -126,9 +104,6 @@ export function SkillsScreen({ model = {}, status, onAction = () => {}, columns 
   const roleName = status?.role?.name || '技能';
   const roleLevel = status?.role?.level ?? '—';
   const sect = sectName(status?.role?.sect);
-
-  React.useEffect(() => { setSkillDetailOffset(0); }, [selectedSkill?.id]);
-  React.useEffect(() => { setLegacyDetailOffset(0); }, [selectedLegacy?.id]);
 
   function changeTab(nextTab) {
     setTab(nextTab);
@@ -203,8 +178,14 @@ export function SkillsScreen({ model = {}, status, onAction = () => {}, columns 
   const heartWindow = useListWindow(hearts.length, safeHeartIndex, heartCapacity);
   const skillWindow = useListWindow(heartSkills.length, safeSkillIndex, skillCapacity);
   const legacyWindow = useListWindow(legacySkills.length, safeLegacyIndex, legacyCapacity);
-  const skillDetailPage = visibleDetailPage(skillDetails, skillDetailOffset, skillDetailCapacity, skillDetailWidth);
-  const legacyDetailPage = visibleDetailPage(legacyDetails, legacyDetailOffset, legacyDetailCapacity, legacyDetailWidth);
+  const skillScroll = useStaticPanelScroll('skills-detail', skillDetails.length, skillDetailCapacity);
+  const legacyScroll = useStaticPanelScroll('skills-legacy-detail', legacyDetails.length, legacyDetailCapacity);
+  const { setStart: setSkillDetailOffset } = skillScroll;
+  const { setStart: setLegacyDetailOffset } = legacyScroll;
+  const skillDetailPage = visibleDetailPage(skillDetails, skillScroll, skillDetailWidth);
+  const legacyDetailPage = visibleDetailPage(legacyDetails, legacyScroll, legacyDetailWidth);
+  React.useEffect(() => { setSkillDetailOffset(0); }, [selectedSkill?.id]);
+  React.useEffect(() => { setLegacyDetailOffset(0); }, [selectedLegacy?.id]);
 
   const moveHeart = (key) => {
     const next = listMove(safeHeartIndex, hearts.length, key, heartCapacity);
@@ -238,15 +219,15 @@ export function SkillsScreen({ model = {}, status, onAction = () => {}, columns 
     if (key.return) { if (selectedSkill) activateSkill(); return true; }
     return false;
   } });
-  useFocusZone('skill-detail', { order: 2, enabled: tab === 0 && skillDetailCapacity > 0,
-    onKey: (_input, key) => scrollDetail(skillDetails, skillDetailOffset, setSkillDetailOffset, skillDetailCapacity, key) });
+  useFocusZone('skill-detail', { order: 2, staticPanel: true, enabled: tab === 0 && skillDetailCapacity > 0,
+    onKey: skillScroll.onKey });
   useFocusZone('legacy-skills', { order: 0, enabled: tab === 1, onKey: (_input, key) => {
     if (moveLegacy(key)) return true;
     if (key.return) { upgradeLegacy(); return true; }
     return false;
   } });
-  useFocusZone('legacy-detail', { order: 1, enabled: tab === 1 && legacyDetailCapacity > 0,
-    onKey: (_input, key) => scrollDetail(legacyDetails, legacyDetailOffset, setLegacyDetailOffset, legacyDetailCapacity, key) });
+  useFocusZone('legacy-detail', { order: 1, staticPanel: true, enabled: tab === 1 && legacyDetailCapacity > 0,
+    onKey: legacyScroll.onKey });
   useFocusZone('stance-skills', { order: 3, enabled: tab === 0, onKey: (_input, key) => {
     if (key.leftArrow || key.rightArrow) {
       setStanceChoice(key.leftArrow ? 0 : 1);
@@ -362,11 +343,10 @@ export function SkillsScreen({ model = {}, status, onAction = () => {}, columns 
                 ${`${index === safeSkillIndex ? '› ' : '  '}${skill.name} · ${state}`}
               </${Selectable}>`;
             }) : html`<${Selectable} zone="skill-list" selected width=${rightColumns - 1} dimColor>该心法暂无技能</${Selectable}>`}
-            ${skillDetailCapacity ? html`<${MouseTarget} flexDirection="column" height=${skillDetailCapacity} flexShrink=${0}
-              overflow="hidden" onWheel=${(delta) => setSkillDetailOffset((value) =>
-                Math.max(0, Math.min(Math.max(0, skillDetails.length - skillDetailCapacity), value + delta * 3)))}>
-              ${skillDetailPage.rendered.map((line, index) => html`<${Selectable} key=${index} zone="skill-detail"
-                selected=${index === 0} width=${skillDetailWidth}>${line}</${Selectable}>`)}
+            ${skillDetailCapacity ? html`<${MouseTarget} onClick=${() => requestFocus('skill-detail')}
+              flexDirection="column" height=${skillDetailCapacity} flexShrink=${0} overflow="hidden"
+              onWheel=${(delta) => setSkillDetailOffset((value) => value + delta * 3)}>
+              ${skillDetailPage.map((line, index) => html`<${Text} key=${index} wrap="truncate-end">${line}</${Text}>`)}
             </${MouseTarget}>` : null}
           </${Box}>
         </${Panel}>
@@ -400,11 +380,10 @@ export function SkillsScreen({ model = {}, status, onAction = () => {}, columns 
               ${`${index === safeLegacyIndex ? '› ' : '  '}${skillName(skill)}  ${skillLevel(skill)}/${skillCap(skill)}`}
             </${Selectable}>`;
           }) : html`<${Selectable} zone="legacy-skills" selected width=${columns - 2} dimColor>暂无门派技能</${Selectable}>`}
-          ${legacyDetailCapacity ? html`<${MouseTarget} flexDirection="column" height=${legacyDetailCapacity} flexShrink=${0}
-            overflow="hidden" onWheel=${(delta) => setLegacyDetailOffset((value) =>
-              Math.max(0, Math.min(Math.max(0, legacyDetails.length - legacyDetailCapacity), value + delta * 3)))}>
-            ${legacyDetailPage.rendered.map((line, index) => html`<${Selectable} key=${index} zone="legacy-detail"
-              selected=${index === 0} width=${legacyDetailWidth}>${line}</${Selectable}>`)}
+          ${legacyDetailCapacity ? html`<${MouseTarget} onClick=${() => requestFocus('legacy-detail')}
+            flexDirection="column" height=${legacyDetailCapacity} flexShrink=${0} overflow="hidden"
+            onWheel=${(delta) => setLegacyDetailOffset((value) => value + delta * 3)}>
+            ${legacyDetailPage.map((line, index) => html`<${Text} key=${index} wrap="truncate-end">${line}</${Text}>`)}
           </${MouseTarget}>` : null}
         </${Box}>
       </${Panel}>

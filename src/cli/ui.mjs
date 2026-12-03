@@ -8,7 +8,7 @@ import { BagScreen } from './bag-screen.mjs';
 import { SkillsScreen } from './skills-screen.mjs';
 import { ShopScreen } from './shop-screen.mjs';
 import { AutopilotScreen } from './screens/autopilot.mjs';
-import { UiOverlay, helpRows } from './ui-overlays.mjs';
+import { UiOverlay, helpPageSize, helpRows } from './ui-overlays.mjs';
 import { displayWidth, formatLargeNumber, formatMoney, truncateDisplay } from './ui-format.mjs';
 import { ActionBarDividersContext, findMouseTarget, FocusContext, HoverContext, MouseContext, MouseLayer, MouseTarget, Panel,
   ScreenActionsContext, Selectable, SubTabs, listMove, useFocusZone, useListWindow } from './ui-layout.mjs';
@@ -198,11 +198,11 @@ function preparingRole(overlay) {
 
 function ScreenContent({ screen, model, status, params, roleId, overlayOpen, columns, rows, onAction, onPreview, onCommand, onNavigate, onToast }) {
   const Component = SCREEN_COMPONENTS[screen];
-  useFocusZone('content', { main: true, enabled: !Component });
+  useFocusZone('content', { main: true, staticPanel: true, enabled: !Component });
   if (!Component) {
     const tab = SCREEN_TABS.find((entry) => entry.id === screen);
     return html`<${Panel} title=${tab?.label || '页面'} zone="content" columns=${columns} rows=${rows} joinTop joinBottom>
-      <${Selectable} zone="content" selected width=${columns - 2}>下一版本提供</${Selectable}>
+      <${Text} wrap="truncate-end">下一版本提供</${Text}>
     </${Panel}>`;
   }
   return html`<${Component} model=${model ?? {}} status=${status} params=${params} roleId=${roleId} overlayOpen=${overlayOpen} columns=${columns} rows=${rows}
@@ -817,8 +817,11 @@ export function ClientApp({
       return true;
     }
     if (active.type === 'help') {
-      const next = listMove(active.selected ?? 0, helpRows(active).length, key, 5);
-      if (next !== undefined) setOverlay({ ...active, selected: next });
+      const size = helpPageSize(overlayRows, logVisible);
+      const offsets = Math.max(1, helpRows(active).length - size + 1);
+      const offset = Math.min(active.offset ?? 0, offsets - 1);
+      const next = listMove(offset, offsets, key, Math.max(1, size - 1));
+      if (next !== undefined) setOverlay({ ...active, offset: next });
       return true;
     }
     return true;

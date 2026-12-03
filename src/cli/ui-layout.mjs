@@ -21,6 +21,7 @@ export function Panel({ title, zone, columns, rows, joinTop = false, joinBottom 
   const zones = Array.isArray(zone) ? zone : [zone];
   const focused = (!focus?.overlay || layer === 'overlay')
     && (active ?? Boolean(focus?.focused && zones.includes(focus.focused)));
+  const staticPanel = focus?.staticZones?.has(focus.focused);
   const borderColor = focused ? 'green' : undefined;
   const width = Math.max(2, columns);
   const leftWidth = Number(!joinLeft);
@@ -41,7 +42,7 @@ export function Panel({ title, zone, columns, rows, joinTop = false, joinBottom 
   const bottom = `${joinLeft ? '' : bottomLeftGlyph ?? '└'}${'─'.repeat(innerWidth)}${omitRight ? '' : joinRight ? '┴' : '┘'}`;
   const bodyRows = rows == null ? undefined : Math.max(0, rows - (joinBottom ? 1 : 2));
   return html`<${Box} flexDirection="column" width=${width} flexShrink=${0} overflow="hidden">
-    <${Text} color=${borderColor} wrap="truncate-end">${topLeft}${focused && cursor
+    <${Text} color=${borderColor} wrap="truncate-end">${topLeft}${focused && cursor && !staticPanel
       ? html`<${Text} inverse bold>${heading}</${Text}>` : heading}${topEnd}</${Text}>
     ${bodyRows !== 0 ? html`<${Box} width=${width} height=${bodyRows}
       borderStyle="single" borderTop=${false} borderBottom=${false} borderLeft=${!joinLeft}
@@ -78,14 +79,15 @@ export function useScreenActions(actions, target = null) {
   }, [register, signature]);
 }
 
-export function useFocusZone(id, { main = false, primary = false, onKey, editing = false, enabled = true, order = 0 } = {}) {
+export function useFocusZone(id, { main = false, primary = false, onKey, editing = false,
+  enabled = true, order = 0, staticPanel = false } = {}) {
   const focus = React.useContext(FocusContext);
   const register = focus?.register;
   const handler = React.useRef(onKey);
   handler.current = onKey;
   React.useLayoutEffect(() => {
-    if (enabled && id) return register?.({ id, main, primary, order, editing, handler });
-  }, [register, id, main, primary, order, editing, enabled]);
+    if (enabled && id) return register?.({ id, main, primary, order, editing, staticPanel, handler });
+  }, [register, id, main, primary, order, editing, enabled, staticPanel]);
   return Boolean(enabled && id && focus?.focused === id);
 }
 
@@ -139,6 +141,27 @@ export function useListWindow(length, selected, capacity) {
   return { start, end: Math.min(length, start + size) };
 }
 
+export function useStaticPanelScroll(key, length, capacity) {
+  const size = Math.max(1, Math.floor(capacity));
+  const [offset, setOffset] = useScreenCursor(`${key}-scroll`, 0);
+  const maxStart = Math.max(0, length - size);
+  const start = Math.max(0, Math.min(maxStart, offset));
+  const end = Math.min(length, start + size);
+  const setStart = React.useCallback((nextValue) => setOffset((current) => {
+    const next = typeof nextValue === 'function' ? nextValue(Math.min(current, maxStart)) : nextValue;
+    return Math.max(0, Math.min(maxStart, next));
+  }), [setOffset, maxStart]);
+  const onKey = React.useCallback((_input, key) => {
+    const page = Math.max(1, size - 1);
+    const next = key.pageUp ? start - page : key.pageDown ? start + page
+      : key.home ? 0 : key.end ? maxStart : start;
+    if (next === start) return false;
+    setStart(next);
+    return true;
+  }, [maxStart, setStart, size, start]);
+  return { start, end, onKey, setStart };
+}
+
 export function MouseTarget({ onClick, onWheel, onRightClick, hint, zone, children, ...boxProps }) {
   const { register, refresh } = React.useContext(MouseContext) || {};
   const layer = React.useContext(MouseLayer);
@@ -167,13 +190,15 @@ function CursorText({ children, zone, selected, active, width, color, bold, dimC
   const hovered = React.useContext(HoveredTarget);
   const layer = React.useContext(MouseLayer);
   const focused = !focus || (focus.overlay ? layer === 'overlay' : focus.focused === zone);
-  const cursor = selected && focused;
+  const staticPanel = focus?.staticZones?.has(zone);
+  const cursor = selected && focused && !staticPanel;
+  const emphasize = !staticPanel && (selected || active);
   let value = children;
   if (typeof value === 'string' && typeof width === 'number') {
     value = truncateDisplay(value, width);
     if (cursor) value += ' '.repeat(Math.max(0, width - displayWidth(value)));
   }
-  return html`<${Text} inverse=${cursor} underline=${hovered} bold=${bold || selected || active}
+  return html`<${Text} inverse=${cursor} underline=${hovered} bold=${bold || emphasize}
     color=${cursor ? 'green' : color} dimColor=${Boolean(dimColor)}
     wrap="truncate-end">${value}</${Text}>`;
 }

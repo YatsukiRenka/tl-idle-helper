@@ -2,9 +2,9 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Box, Text } from 'ink';
 import htm from 'htm';
 import { useScreenInput } from '../ui.mjs';
-import { Panel, Selectable, SubTabs, listMove, useFocusZone, useListWindow,
-  useRequestFocus, useRowMenu, useScreenActions, useScreenCursor, useZoneFocus } from '../ui-layout.mjs';
-import { formatLargeNumber, formatMoney } from '../ui-format.mjs';
+import { MouseTarget, Panel, Selectable, SubTabs, listMove, useFocusZone, useListWindow,
+  useRequestFocus, useRowMenu, useScreenActions, useScreenCursor, useStaticPanelScroll, useZoneFocus } from '../ui-layout.mjs';
+import { formatLargeNumber, formatMoney, qualityName, wrapDisplay } from '../ui-format.mjs';
 
 const html = htm.bind(React.createElement);
 const SECTIONS = ['chat', 'system', 'online', 'leaderboard'];
@@ -92,7 +92,8 @@ function listText(section, row) {
   if (section === 'system') return messageText(row);
   if (section === 'share') {
     const kind = row.kind === 'roleEquipId' ? '装备' : '道具';
-    return `${row.name || '未知物品'} · ${kind} · #${row.id ?? '—'}`;
+    const quality = qualityName(row);
+    return `${row.name || '未知物品'}${quality ? ` ${quality}` : ''} · ${kind} · #${row.id ?? '—'}`;
   }
   return personText(row);
 }
@@ -119,7 +120,9 @@ function attributeRows(attributes) {
 
 function equipmentName(entry) {
   const item = entry?.item || entry?.equipment || entry || {};
-  return item.name || item.equipTmpl?.name || item.template?.name || '未知装备';
+  const name = item.name || item.equipTmpl?.name || item.template?.name || '未知装备';
+  const quality = qualityName(item);
+  return quality ? `${name} ${quality}` : name;
 }
 
 function profileValue(name, value) {
@@ -135,39 +138,29 @@ function PlayerDetail({ detail, requestedRoleId, columns = 80, rows = 24 }) {
   const attributes = matchesRequest ? (detail?.attributes || profile?.attributes) : null;
   const displayedAttributes = attributeRows(attributes);
   const worn = matchesRequest ? (detail?.worn || detail?.equipments || []) : [];
-  const [selected, setSelected] = useScreenCursor('social-player-detail', 0);
+  const requestFocus = useRequestFocus();
   const lines = [
     ...profileRows(profile).map(([name, value]) => ({ label: PROFILE_LABELS[name] || name, value: profileValue(name, value) })),
     ...(displayedAttributes.length ? [{ label: '属性', heading: true }] : []),
     ...displayedAttributes.map(([name, value]) => ({ label: attributeName(name), value: field(value) })),
     ...(worn.length ? [{ label: '装备', heading: true }] : []),
     ...worn.map((entry) => ({ label: entry.slotName || entry.slot || '装备', value: equipmentName(entry) })),
-  ];
-  const selectedIndex = Math.max(0, Math.min(selected, Math.max(0, lines.length - 1)));
-  const capacity = Math.max(1, rows - 3);
-  const window = useListWindow(lines.length, selectedIndex, capacity);
-
-  useFocusZone('social-detail', { main: true, order: 0, onKey: (_input, key) => {
-    const next = listMove(selectedIndex, lines.length, key, capacity);
-    if (next === undefined) return false;
-    setSelected(next);
-    return true;
-  } });
+  ].flatMap(({ label, value, heading }) => wrapDisplay(`${label}${value == null ? '' : `　${value}`}`, columns - 2)
+    .map((text) => ({ text, heading })));
+  const scroll = useStaticPanelScroll('social-detail', lines.length, rows - 2);
+  useFocusZone('social-detail', { main: true, staticPanel: true, onKey: scroll.onKey });
+  useEffect(() => { scroll.setStart(0); }, [resultRoleId, requestedRoleId]);
 
   return html`<${Panel} title=${profile ? `${profile.nickname || profile.name || '玩家'} Lv${profile.level ?? '—'} · ${profile.sect || '—'} · 战力 ${field(profile.combatPower)}` : '玩家资料'}
-    zone="social-detail" columns=${columns} rows=${rows} joinTop joinBottom cursor=${!profile || lines.length === 0}>
-    ${profile ? html`<${Box} flexDirection="column" height="100%" overflow="hidden">
-      ${lines.slice(window.start, window.end).map((line, offset) => {
-        const index = window.start + offset;
-        return html`<${Selectable} key=${`${line.label}-${index}`} zone="social-detail" selected=${index === selectedIndex}
-          width=${columns - 2} hint=${line.heading ? line.label : `${line.label}${line.value == null ? '' : ` ${line.value}`}`}
-          onWheel=${(delta) => setSelected((value) => Math.max(0, Math.min(lines.length - 1, value + delta)))}
-          onClick=${() => setSelected(index)} bold=${Boolean(line.heading)}>
-          ${`${line.label}${line.value == null ? '' : `　${line.value}`}`}
-        </${Selectable}>`;
-      })}
-      <${Text} dimColor>${selectedIndex + 1}/${lines.length} · 只读</${Text}>
-    </${Box}>` : html`<${Text} dimColor>正在读取玩家资料</${Text}>`}
+    zone="social-detail" columns=${columns} rows=${rows} joinTop joinBottom>
+    <${MouseTarget} flexDirection="column" flexGrow=${1} overflow="hidden" onClick=${() => requestFocus('social-detail')}
+      onWheel=${(delta) => scroll.setStart((value) => value + delta)}>
+      ${profile ? html`<${React.Fragment}>
+        ${lines.slice(scroll.start, scroll.end).map(({ text, heading }, index) => html`
+          <${Text} key=${scroll.start + index} bold=${Boolean(heading)} wrap="truncate-end">${text}</${Text}>`)}
+        <${Text} dimColor>只读</${Text}>
+      </${React.Fragment}>` : html`<${Text} dimColor>正在读取玩家资料</${Text}>`}
+    </${MouseTarget}>
   </${Panel}>`;
 }
 
