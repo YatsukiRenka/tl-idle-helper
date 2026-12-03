@@ -1,0 +1,712 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Box, Text } from 'ink';
+import htm from 'htm';
+import { useScreenInput } from '../ui.mjs';
+import { formatLargeNumber, truncateDisplay } from '../ui-format.mjs';
+import { Panel, Selectable, SubTabs, listMove, useFocusZone, useListWindow,
+  useRowMenu, useScreenActions, useScreenCursor } from '../ui-layout.mjs';
+
+const html = htm.bind(React.createElement);
+const QINHUANG_FLOORS = Object.freeze([
+  { id: 20054, label: '一层' },
+  { id: 20055, label: '二层' },
+]);
+
+const BATTLE_TABS = Object.freeze([
+  { label: '战斗', key: '' },
+  { label: '地图', key: 'm' },
+  { label: '秦皇队伍', key: 'p' },
+]);
+
+function qinhuangMapId(mapId) {
+  return QINHUANG_FLOORS.find((floor) => Number(floor.id) === Number(mapId))?.id || QINHUANG_FLOORS[0].id;
+}
+
+function progress(value, width = 12) {
+  if (!Number.isFinite(value)) return '—';
+  const percent = Math.max(0, Math.min(100, value));
+  const filled = Math.round(percent * width / 100);
+  return `${'█'.repeat(filled)}${'░'.repeat(width - filled)} ${Math.round(percent)}%`;
+}
+
+function duration(seconds) {
+  const value = Math.max(0, Math.floor(seconds || 0));
+  const minutes = Math.floor(value / 60);
+  return `${String(minutes).padStart(2, '0')}:${String(value % 60).padStart(2, '0')}`;
+}
+
+function rate(value) {
+  return Number.isFinite(value) ? formatLargeNumber(value) : '—';
+}
+
+function skillState(skill) {
+  if (skill.queued) return '已预约';
+  if (['missingMp', 'no-mp', '缺蓝'].includes(skill.state)) return '缺蓝';
+  if (['missingRage', 'no-rage', '怒气不足'].includes(skill.state)) return '怒气不足';
+  if (['stance', '姿态'].includes(skill.state)) return '姿态';
+  if (['cooldown', '冷却'].includes(skill.state) || skill.cooldownSeconds > 0)
+    return `${Math.max(1, Math.ceil(skill.cooldownSeconds || 0))}s`;
+  return skill.stateText || (skill.state === 'ready' || skill.state === '就绪' || !skill.state ? '' : String(skill.state));
+}
+
+function skillReason(skill, active) {
+  if (!active) return '战斗中才能施展技能';
+  if (skill.stanceBlocked || skill.state === 'stance') return '姿态不足，无法施展该技能';
+  if (['cooldown', '冷却'].includes(skill.state) || Number(skill.cooldownSeconds) > 0) return '技能冷却中';
+  if (['missingMp', 'no-mp', '缺蓝'].includes(skill.state)) return '内力不足';
+  if (['missingRage', 'no-rage', '怒气不足'].includes(skill.state)) return '怒气不足';
+  return '';
+}
+
+function skillAt(skills, slot) {
+  return skills.find((skill) => Number(skill.slot) === Number(slot)) || skills[Number(slot) - 1];
+}
+
+function connectedReason(status) {
+  return status?.connection?.state && status.connection.state !== 'online'
+    ? '连接已断开，正在等待重连' : '';
+}
+
+function recentDropText(drop) {
+  return (drop?.items || []).map((item) => `${item.name || '未知物品'}${item.count > 1 ? ` ×${item.count}` : ''}`).join('、');
+}
+
+function unitSummary(unit, compact = false) {
+  const hp = Number.isFinite(unit.hp?.percent) ? `${Math.round(unit.hp.percent)}%` : '—';
+  if (compact) return `${unit.name || '未知'} Lv${unit.level ?? '—'} ${hp}${unit.dead ? ' 阵亡' : ''}`;
+  return `${unit.name || '未知'} Lv${unit.level ?? '—'} ${progress(unit.hp?.percent, 5)}${unit.dead ? ' 阵亡' : ''}`;
+}
+
+function rowWidths(columns, count) {
+  const width = Math.floor(columns / count);
+  return Array.from({ length: count }, (_, index) => index === count - 1 ? columns - width * (count - 1) : width);
+}
+
+function mapLevel(map) {
+  const range = map.levelRange;
+  if (range && typeof range === 'object') {
+    const minimum = range.min ?? range.minimum ?? range.from;
+    const maximum = range.max ?? range.maximum ?? range.to;
+    if (minimum != null && maximum != null) return `${minimum}-${maximum}`;
+    if (minimum != null) return String(minimum);
+    if (maximum != null) return String(maximum);
+  }
+  if (typeof range === 'string') return range.replace(/^Lv/iu, '');
+  if (typeof range === 'number') return String(range);
+  return map.reqLevel ?? '—';
+}
+
+function mapEntryReason(map) {
+  return map.enterReason || (map.canEnter === false ? '暂不可进入' : '');
+}
+
+function mapCostText(map) {
+  return (map.costs || []).map((cost) => `${cost.name || (cost.itemId == null ? '道具' : cost.itemId)} ×${cost.required ?? cost.count ?? '—'}`)
+    .join('、') || '无';
+}
+
+function mapDescription(map, columns) {
+  const entries = [
+    `${map.name || '地图'} · Lv${mapLevel(map)}`,
+    ...(map.enterReason && map.enterReason !== '战斗中无法切换地图' ? [map.enterReason] : []),
+    `入场消耗 ${mapCostText(map)}`,
+    map.description || '',
+    `怪物 ${(map.monsters || []).map((item) => `${item.name || item.id || '未知'} Lv${item.level ?? '—'}${item.count ? ` ×${item.count}` : item.appearance ? ` ${item.appearance}%` : ''}`).join('、') || '—'}`,
+    `首领 ${[...(map.leaders || []), ...(map.bosses || [])].map((item) => `${item.name || item.id || '未知'} Lv${item.level ?? '—'}`).join('、') || '—'}`,
+    `掉落 ${[...(map.monsters || []), ...(map.leaders || []), ...(map.bosses || [])].flatMap((item) => item.drops || []).slice(0, 4).map((drop) => `${drop.name || drop.itemId || '未知'} ${drop.chance ?? ''}`).join('、') || '—'}`,
+  ];
+  if (map.rates) {
+    entries.push(`本角色经验 ${rate(map.rates.exp)}/时`);
+    entries.push(`本角色净金 ${rate(map.rates.net)}/时`);
+  }
+  return entries.filter(Boolean).map((line) => truncateDisplay(line, columns));
+}
+
+function mapRefs(map) {
+  const refs = [
+    ...(map.monsters || []).map((item) => ({ id: item.id, category: 'MONSTER', item })),
+    ...(map.leaders || []).map((item) => ({ id: item.id, category: 'LEADER', item })),
+    ...(map.bosses || []).map((item) => ({ id: item.id, category: 'BOSS', item })),
+  ].filter((ref) => ref.id != null);
+  return [...new Map(refs.map((ref) => [`${ref.category}:${ref.id}`, ref])).values()];
+}
+
+function hasMonsterDetails(item) {
+  return item.detailsLoaded === true || item.loaded === true || item.templateLoaded === true;
+}
+
+function availableMapDetails(map, inFlight, requested) {
+  return mapRefs(map).filter(({ id, category, item }) => {
+    const key = `${map.id}:${category}:${id}`;
+    return !hasMonsterDetails(item) && !inFlight.has(key) && !requested.has(key);
+  });
+}
+
+function requestMapDetails(map, sendPreview, inFlight, requested) {
+  const refs = availableMapDetails(map, inFlight, requested);
+  if (!refs.length) return;
+  for (const ref of refs) inFlight.add(`${map.id}:${ref.category}:${ref.id}`);
+  const clearInFlight = () => {
+    for (const ref of refs) inFlight.delete(`${map.id}:${ref.category}:${ref.id}`);
+  };
+  let pending;
+  try {
+    pending = sendPreview('monsterDetails', { mapId: map.id, refs: refs.map(({ id, category }) => ({ id, category })) });
+  } catch {
+    clearInFlight();
+    return;
+  }
+  Promise.resolve(pending).then((result) => {
+    for (const ref of refs) {
+      const key = `${map.id}:${ref.category}:${ref.id}`;
+      inFlight.delete(key);
+      if (result?.ok !== false) requested.add(key);
+    }
+  }, clearInFlight);
+}
+
+function navigateBattleTab(index, model, onNavigate) {
+  if (index === 1) onNavigate('maps', { parent: 'battle' });
+  else if (index === 2) onNavigate('party', { parent: 'battle', mapId: qinhuangMapId(model.map?.id) });
+  else onNavigate('battle', {});
+}
+
+export function BattleScreen({ model = {}, status = {}, onAction = () => {}, onNavigate = () => {},
+  onToast = () => {}, columns = 80, rows = 24 }) {
+  const skills = model.skills || [];
+  const player = model.player || {};
+  const party = (model.party || []).filter((member) => !member.own &&
+    (player.id == null || String(member.id) !== String(player.id)));
+  const monsters = model.monsters || [];
+  const buffs = model.buffs || [];
+  const active = Boolean(model.stage && model.stage !== 'idle');
+  const context = `${model.map?.name || '未选择地图'} · ${active ? '战斗中' : '空闲'}`;
+  const compact = rows <= 12;
+  const [skillIndex, setSkillIndex] = useScreenCursor('battle-skill', 0);
+  const skillIndexRef = useRef(skillIndex);
+  skillIndexRef.current = skills.length ? Math.min(skillIndexRef.current, skills.length - 1) : 0;
+  const updateSkillIndex = (index) => {
+    const next = Math.max(0, Math.min(index, Math.max(0, skills.length - 1)));
+    skillIndexRef.current = next;
+    setSkillIndex(next);
+  };
+  const selectedSkillNow = () => skills[skillIndexRef.current] || null;
+  const [partyIndex, setPartyIndex] = useScreenCursor('battle-party', 0);
+  const [monsterIndex, setMonsterIndex] = useScreenCursor('battle-monster', 0);
+  const startReason = !model.map ? '当前未选择地图，无法战斗'
+    : Number(model.map.mapType) === 1 ? '城镇中不能战斗' : connectedReason(status);
+  const stopReason = connectedReason(status);
+  const queueSkill = (skill) => {
+    if (!skill) return;
+    const reason = skillReason(skill, active) || stopReason;
+    if (reason) onToast(reason, 'warning');
+    else onAction({ name: 'queueSkill', args: { skillId: skill.id } });
+  };
+  const navigate = (screen) => onNavigate(screen, screen === 'maps'
+    ? { parent: 'battle' } : { parent: 'battle', mapId: qinhuangMapId(model.map?.id) });
+  const actions = [
+    { key: 'b', label: active ? '停止战斗' : '开始战斗', reason: active ? stopReason : startReason,
+      run: () => onAction({ name: active ? 'stopBattle' : 'startBattle', args: {} }) },
+    { key: 'm', label: '地图', run: () => navigate('maps') },
+    { key: 'p', label: '秦皇队伍', run: () => navigate('party') },
+    { key: '1-9', label: '预约技能', reason: skills.length ? '' : '没有可用技能',
+      run: (input) => queueSkill(/^\d$/u.test(String(input)) ? skillAt(skills, input) : selectedSkillNow()) },
+  ];
+  useScreenActions(actions);
+
+  const availableRows = Math.max(1, rows - 2);
+  const panelAreaRows = Math.max(7, availableRows);
+  const compactTopRows = Math.ceil(panelAreaRows / 2);
+  const baseSituationRows = Math.floor(panelAreaRows * 0.22);
+  const situationRows = Math.min(panelAreaRows - 6, Math.max(5, baseSituationRows));
+  const situationGrowth = situationRows - baseSituationRows;
+  const partyRows = Math.max(3, Math.floor(panelAreaRows * 0.39) - Math.ceil(situationGrowth / 2));
+  const rowHeights = compact ? [compactTopRows, panelAreaRows - compactTopRows] : [
+    situationRows,
+    partyRows,
+    panelAreaRows - situationRows - partyRows,
+  ];
+  const [firstThree, secondThree, thirdThree] = rowWidths(columns, 3);
+  const [leftWidth, rightWidth] = rowWidths(columns, 2);
+  const skillPanelWidth = compact ? secondThree : leftWidth;
+  const skillInnerWidth = skillPanelWidth - (compact ? 1 : 2);
+  const skillColumns = Math.max(1, Math.min(2, Math.floor((skillInnerWidth + 1) / 18)));
+  const skillSlotWidth = Math.max(1, Math.floor((skillInnerWidth - skillColumns + 1) / skillColumns));
+  const skillPanelHeight = compact ? rowHeights[1] : rowHeights[2];
+  const skillBodyRows = Math.max(1, skillPanelHeight - 1);
+  const skillWindow = useListWindow(skills.length, skillIndex, skillColumns * skillBodyRows);
+  const visibleSkills = skills.slice(skillWindow.start, skillWindow.end);
+
+  const skillFocused = useFocusZone('battle-skills', { main: true, order: 4, onKey: (_input, key) => {
+    const currentIndex = skillIndexRef.current;
+    const next = listMove(currentIndex, skills.length, {
+      ...key, upArrow: key.upArrow || key.leftArrow, downArrow: key.downArrow || key.rightArrow,
+    });
+    if (next !== undefined) updateSkillIndex(next);
+    else if (key.return) queueSkill(skills[currentIndex]);
+    else return false;
+    return true;
+  } });
+  const partyCapacity = Math.max(1, compact ? rowHeights[0] - 1 : rowHeights[1] - 1);
+  const monsterCapacity = Math.max(1, rowHeights[1] - 1);
+  const partyWindow = useListWindow(party.length, partyIndex, partyCapacity);
+  const monsterWindow = useListWindow(monsters.length, monsterIndex, monsterCapacity);
+  const partyFocused = useFocusZone('battle-party', { order: 2, onKey: (_input, key) => {
+    const next = listMove(partyIndex, party.length, key, partyCapacity);
+    if (next === undefined) return false;
+    setPartyIndex(next);
+    return true;
+  } });
+  const monsterFocused = useFocusZone('battle-monsters', { order: 3, onKey: (_input, key) => {
+    const next = listMove(monsterIndex, monsters.length, key, monsterCapacity);
+    if (next === undefined) return false;
+    setMonsterIndex(next);
+    return true;
+  } });
+  useFocusZone('battle-situation', { order: 0 });
+  useFocusZone('battle-player', { order: 1 });
+  useFocusZone('battle-status', { order: 5 });
+
+  const dropText = recentDropText(model.lastDrop);
+  const renderSituation = (width, capacity) => {
+    const people = `${party.length + 1}/${model.partySize || party.length + 1}人`;
+    const personLine = `${people} · ${active ? '战斗中' : '空闲'} · ${duration(model.battleSeconds)}`;
+    const mapLine = `地图 ${model.map?.name || '未选择地图'}`;
+    const rates = model.rates || {};
+    const valueWidth = Math.max(1, Math.floor((width - 8) / 3));
+    const rateLine = `经${truncateDisplay(rate(rates.exp), valueWidth)} 金${truncateDisplay(rate(rates.gold), valueWidth)} 杀${truncateDisplay(rate(rates.kills), valueWidth)}`;
+    const dropLine = `掉落 ${dropText || '—'}`;
+    const lines = capacity >= 6 ? [
+      mapLine,
+      personLine,
+      `经验 ${rate(rates.exp)}/时`,
+      `金币 ${rate(rates.gold)}/时`,
+      `击杀 ${rate(rates.kills)}/时`,
+      dropLine,
+    ] : capacity >= 5 ? [
+      mapLine,
+      personLine,
+      `经验 ${rate(rates.exp)}/时 · 金币 ${rate(rates.gold)}/时`,
+      `击杀 ${rate(rates.kills)}/时`,
+      dropLine,
+    ] : capacity >= 4 ? [
+      mapLine,
+      personLine,
+      rateLine,
+      dropLine,
+    ] : capacity >= 3 ? [
+      `${mapLine} · ${people}`,
+      rateLine,
+      dropLine,
+    ] : capacity === 2 ? [
+      `${mapLine} · ${people}`,
+      dropLine,
+    ] : [
+      `${model.map?.name || '未选择地图'} · ${dropLine}`,
+    ];
+    return lines.slice(0, capacity).map((line, index) => html`<${Text} key=${index} wrap="truncate-end">${truncateDisplay(line, width)}</${Text}>`);
+  };
+  const renderPlayer = (width, capacity) => [
+    `${player.name || '你'} Lv${player.level ?? '—'}`,
+    `气血 ${progress(player.hp?.percent, compact ? 3 : 5)}  内力 ${progress(player.mp?.percent, compact ? 3 : 5)}`,
+    `怒气 ${progress(player.rage, 3)}`,
+  ].slice(0, capacity).map((line, index) => html`<${Text} key=${index} wrap="truncate-end">${truncateDisplay(line, width)}</${Text}>`);
+  const renderParty = (width) => {
+    const visible = party.slice(partyWindow.start, partyWindow.end);
+    return visible.length ? visible.map((member, offset) => {
+      const index = partyWindow.start + offset;
+      return html`<${Selectable} key=${member.id ?? member.roleId ?? index} zone="battle-party"
+        selected=${partyFocused && index === partyIndex} active=${index === partyIndex} width=${width}
+        hint=${`队友 ${member.name || '未知'} Lv${member.level ?? '—'}`}
+        onWheel=${(delta) => setPartyIndex((value) => Math.max(0, Math.min(party.length - 1, value + delta)))}
+        onClick=${() => setPartyIndex(index)}>${unitSummary(member, compact)}</${Selectable}>`;
+    }) : html`<${Text} dimColor>暂无队友</${Text}>`;
+  };
+  const renderMonsters = (width) => {
+    const visible = monsters.slice(monsterWindow.start, monsterWindow.end);
+    return visible.length ? visible.map((monster, offset) => {
+      const index = monsterWindow.start + offset;
+      return html`<${Selectable} key=${monster.id ?? monster.name ?? index} zone="battle-monsters"
+        selected=${monsterFocused && index === monsterIndex} active=${index === monsterIndex} width=${width}
+        hint=${`怪物 ${monster.name || '未知'} Lv${monster.level ?? '—'}`}
+        onWheel=${(delta) => setMonsterIndex((value) => Math.max(0, Math.min(monsters.length - 1, value + delta)))}
+        onClick=${() => setMonsterIndex(index)}>${unitSummary(monster, compact)}</${Selectable}>`;
+    }) : html`<${Text} dimColor>暂无怪物</${Text}>`;
+  };
+  const renderSkills = (width) => {
+    if (!skills.length) return html`<${Text} dimColor>暂无可用技能</${Text}>`;
+    const lineCount = Math.ceil(visibleSkills.length / skillColumns);
+    return Array.from({ length: lineCount }, (_, rowIndex) => {
+      const row = visibleSkills.slice(rowIndex * skillColumns, (rowIndex + 1) * skillColumns);
+      const cells = row.map((skill, columnIndex) => {
+        const index = skillWindow.start + rowIndex * skillColumns + columnIndex;
+        const cellWidth = columnIndex === row.length - 1 ? width - (skillSlotWidth + 1) * columnIndex : skillSlotWidth;
+        const reason = skillReason(skill, active) || stopReason;
+        const label = `[${skill.slot || index + 1}] ${skill.name || '技能'}${skillState(skill) ? ` ${skillState(skill)}` : ''}`;
+        return html`<${Selectable} key=${skill.id ?? index} zone="battle-skills"
+          selected=${skillFocused && index === skillIndex} active=${index === skillIndex}
+          width=${cellWidth} flexShrink=${0} dimColor=${Boolean(reason)}
+          hint=${reason || `预约 ${skill.name || '技能'}`}
+          onWheel=${(delta) => updateSkillIndex(skillIndexRef.current + delta)}
+          onClick=${() => {
+            updateSkillIndex(index);
+            queueSkill(skill);
+          }}>${truncateDisplay(label, cellWidth)}</${Selectable}>`;
+      });
+      return html`<${Box} key=${rowIndex} flexDirection="row" flexShrink=${0}>
+        ${cells.flatMap((cell, index) => index ? [html`<${Text} key=${`gap-${index}`}> </${Text}>`, cell] : [cell])}
+      </${Box}>`;
+    });
+  };
+  const renderStatus = (width, capacity) => {
+    const lines = [];
+    if (buffs.length) {
+      const reservedRows = Number(Boolean(model.death?.isDead));
+      const availableBuffRows = Math.max(0, capacity - reservedRows);
+      const overflow = buffs.length > availableBuffRows;
+      const shownBuffs = buffs.slice(0, Math.max(0, availableBuffRows - Number(overflow)));
+      lines.push(...shownBuffs.map((buff, index) => `${buff.name || '未知状态'} ${Math.ceil(buff.remainingSeconds || 0)}s`));
+      if (overflow && availableBuffRows > 0) lines.push(`其他状态 ${buffs.length - shownBuffs.length} 项`);
+    } else {
+      lines.push('状态 无');
+    }
+    if (model.death?.isDead) lines.push(`阵亡 · ${Math.ceil(model.death.reviveSeconds || 0)} 秒后复活`);
+    return lines.slice(0, capacity).map((line, index) => html`<${Text} key=${index}
+      color=${index > 0 && model.death?.isDead ? 'yellow' : undefined} wrap="truncate-end">
+      ${truncateDisplay(line, width)}
+    </${Text}>`);
+  };
+  const panel = (title, zone, width, height, content, joinedLeft, joinedRight, joinedTop, joinedBottom) => html`
+    <${Panel} title=${title} zone=${zone} columns=${width} rows=${height}
+      joinLeft=${joinedLeft} joinRight=${joinedRight} joinTop=${joinedTop} joinBottom=${joinedBottom}>
+      ${content(Math.max(1, width - (joinedLeft ? 1 : 2)), Math.max(0, height - (joinedBottom ? 1 : 2)))}
+    </${Panel}>`;
+
+  let panels;
+  if (compact) {
+    panels = html`<${Box} flexDirection="column" width=${columns} flexGrow=${1}>
+      <${Box} flexDirection="row" width=${columns} flexShrink=${0}>
+        ${panel('战况', 'battle-situation', firstThree, rowHeights[0], renderSituation, false, true, false, true)}
+        ${panel('自己', 'battle-player', secondThree, rowHeights[0], renderPlayer, true, true, false, true)}
+        ${panel(`队友 ${party.length}`, 'battle-party', thirdThree, rowHeights[0], renderParty, true, false, false, true)}
+      </${Box}>
+      <${Box} flexDirection="row" width=${columns} flexShrink=${0}>
+        ${panel(`怪物 ${monsters.length}`, 'battle-monsters', firstThree, rowHeights[1], renderMonsters, false, true, true, true)}
+        ${panel(`技能 ${skills.length ? `${Math.min(skillIndex + 1, skills.length)}/${skills.length}` : ''}`,
+          'battle-skills', secondThree, rowHeights[1], renderSkills, true, true, true, true)}
+        ${panel('状态', 'battle-status', thirdThree, rowHeights[1], renderStatus, true, false, true, true)}
+      </${Box}>
+    </${Box}>`;
+  } else {
+    panels = html`<${Box} flexDirection="column" width=${columns} flexGrow=${1}>
+      <${Box} flexDirection="row" width=${columns} flexShrink=${0}>
+        ${panel('战况', 'battle-situation', leftWidth, rowHeights[0], renderSituation, false, true, false, true)}
+        ${panel('自己', 'battle-player', rightWidth, rowHeights[0], renderPlayer, true, false, false, true)}
+      </${Box}>
+      <${Box} flexDirection="row" width=${columns} flexShrink=${0}>
+        ${panel(`队友 ${party.length}`, 'battle-party', leftWidth, rowHeights[1], renderParty, false, true, true, true)}
+        ${panel(`怪物 ${monsters.length}`, 'battle-monsters', rightWidth, rowHeights[1], renderMonsters, true, false, true, true)}
+      </${Box}>
+      <${Box} flexDirection="row" width=${columns} flexShrink=${0}>
+        ${panel(`技能 ${skills.length ? `${Math.min(skillIndex + 1, skills.length)}/${skills.length}` : ''}`,
+          'battle-skills', leftWidth, rowHeights[2], renderSkills, false, true, true, true)}
+        ${panel('状态', 'battle-status', rightWidth, rowHeights[2], renderStatus, true, false, true, true)}
+      </${Box}>
+    </${Box}>`;
+  }
+
+  return html`<${Box} flexDirection="column" width=${columns} flexGrow=${1} overflow="hidden">
+    <${Panel} title=${`战斗 · ${context}`} zone="battle-subtabs" columns=${columns} rows=${2} joinTop joinBottom>
+      <${SubTabs} labels=${BATTLE_TABS} active=${0} columns=${columns - 2} zone="battle-subtabs" order=${-100}
+        onSelect=${(index) => navigateBattleTab(index, model, onNavigate)} />
+    </${Panel}>
+    ${panels}
+  </${Box}>`;
+}
+
+export function MapScreen({ model = {}, status = {}, onAction = () => {}, onPreview, onNavigate = () => {}, onToast = () => {}, columns = 80, rows = 24 }) {
+  const mapRows = useMemo(() => (model.regions || []).flatMap((region) =>
+    (region.maps || []).map((map) => ({ ...map, region: region.name }))), [model.regions]);
+  const [selected, setSelected] = useScreenCursor('map-row', 0);
+  const openRowMenu = useRowMenu();
+  const [filter, setFilter] = useState('');
+  const [filtering, setFiltering] = useState(false);
+  const inFlightDetails = useRef(new Set());
+  const requestedDetails = useRef(new Set());
+  const filteredRows = mapRows.filter((entry) => `${entry.region} ${entry.name} ${entry.description || ''}`.toLocaleLowerCase().includes(filter.toLocaleLowerCase()));
+  const index = filteredRows.length ? Math.min(selected, filteredRows.length - 1) : 0;
+  const map = filteredRows[index];
+  const stage = model.battleStage ?? status.battle?.stage ?? 'idle';
+  const battleRunning = stage !== 'idle';
+  const previousMapId = useRef(model.currentMapId);
+  const onlineReason = connectedReason(status);
+  const panelAreaRows = Math.max(2, rows - 2);
+  const sideBySide = columns >= 90 && rows >= 15;
+  const listPanelRows = sideBySide ? panelAreaRows : Math.max(3, Math.floor(panelAreaRows * 0.48));
+  const detailPanelRows = sideBySide ? panelAreaRows : Math.max(2, panelAreaRows - listPanelRows);
+  const listCapacity = Math.max(1, listPanelRows - (sideBySide ? 3 : 2));
+  const { start, end } = useListWindow(filteredRows.length, index, listCapacity);
+  const visibleRows = filteredRows.slice(start, end);
+  const [leftWidth, rightWidth] = rowWidths(columns, 2);
+
+  useEffect(() => {
+    if (previousMapId.current != null && model.currentMapId != null && previousMapId.current !== model.currentMapId)
+      onNavigate('battle', {});
+    previousMapId.current = model.currentMapId;
+  }, [model.currentMapId, onNavigate]);
+
+  useEffect(() => {
+    if (map && onPreview) requestMapDetails(map, onPreview, inFlightDetails.current, requestedDetails.current);
+  }, [map, onPreview]);
+
+  const visitParty = (mapId = map?.id) => onNavigate('party', { parent: 'maps', mapId: qinhuangMapId(mapId) });
+  const mapReason = (entry) => Number(entry.id) === 20055 ? ''
+    : battleRunning ? '战斗中无法切换地图' : mapEntryReason(entry) || onlineReason;
+  const activate = (entry) => {
+    if (Number(entry.id) === 20055) { visitParty(entry.id); return; }
+    const reason = mapReason(entry);
+    if (reason) { onToast(reason, 'warning'); return; }
+    if (Number(entry.id) === 20054) {
+      const sameFloor = Number(model.currentMapId) === 20054;
+      onAction({ name: sameFloor ? 'qinhuangSoloBattle' : 'qinhuangSoloEnter', args: sameFloor ? {} : { mapId: entry.id } });
+    } else onAction({ name: 'travel', args: { mapId: entry.id } });
+  };
+  const listFocused = useFocusZone('map-list', { main: true, order: 0, editing: filtering, onKey: (input, key) => {
+    if (filtering) {
+      if (key.escape || key.return) { setFiltering(false); return true; }
+      if (key.backspace || key.delete) { setFilter((value) => value.slice(0, -1)); setSelected(0); return true; }
+      if (input && !key.ctrl && !key.meta) { setFilter((value) => value + input); setSelected(0); return true; }
+      return true;
+    }
+    const next = listMove(index, filteredRows.length, key, listCapacity);
+    if (next !== undefined) { setSelected(next); return true; }
+    if (key.return) { if (map) activate(map); return true; }
+    return false;
+  } });
+  useFocusZone('map-detail', { order: 1 });
+
+  const detailLines = map ? mapDescription(map, columns - 2) : ['暂无地图'];
+  const detailContent = (width, capacity) => {
+    const lines = [...(battleRunning ? ['战斗中无法切换地图'] : []), ...detailLines];
+    return lines.slice(0, capacity).map((line, index) => html`<${Text} key=${index} wrap="truncate-end">
+      ${truncateDisplay(line, width)}
+    </${Text}>`);
+  };
+  const listContent = (width, capacity) => html`<${React.Fragment}>
+    ${visibleRows.slice(0, Math.max(1, capacity - 1)).map((entry, offset) => {
+      const rowIndex = start + offset;
+      const selectedRow = rowIndex === index;
+      const reason = mapReason(entry);
+      const rateSuffix = entry.rates ? ` · ${rate(entry.rates.exp)}/时` : '';
+      const region = entry.region && !entry.name?.startsWith(entry.region) ? `${entry.region} · ` : '';
+      const label = `${region}${entry.name} Lv${mapLevel(entry)}${reason ? ` · ${reason}` : rateSuffix}`;
+      return html`<${Selectable} key=${entry.id ?? `${entry.name ?? 'map'}-${rowIndex}`}
+        zone="map-list" selected=${listFocused && selectedRow} active=${selectedRow} width=${width}
+        hint=${reason || `选择地图 ${entry.name || ''}`}
+        onWheel=${(delta) => setSelected((value) => Math.max(0, Math.min(filteredRows.length - 1, value + delta)))}
+        onClick=${() => { setSelected(rowIndex); if (listFocused && selectedRow) activate(entry); }}
+        onRightClick=${() => { setSelected(rowIndex); openRowMenu(rowMenu(entry, rowIndex)); }}>${label}</${Selectable}>`;
+    })}
+    <${Text} dimColor>${filteredRows.length ? `${index + 1}/${filteredRows.length}` : '0/0'}${filter ? ` · ${filtering ? '/' : '筛选 '}${filter}` : ''}</${Text}>
+    ${filtering && capacity > 2 ? html`<${Text} color="yellow">输入筛选 · Enter 完成 · Esc 取消</${Text}>` : null}
+  </${React.Fragment}>`;
+  const returnToBattle = () => {
+    if (battleRunning) onAction({ name: 'stopBattle', args: {} });
+    else onNavigate('battle', {});
+  };
+  const requestDetails = (entry = map) => {
+    if (entry) requestMapDetails(entry, (name, args) => onAction({ name, args }),
+      inFlightDetails.current, requestedDetails.current);
+  };
+  const rowMenu = (entry, rowIndex) => {
+    const id = Number(entry.id);
+    const sameFloor = id === 20054 && Number(model.currentMapId) === 20054;
+    return [
+      {
+        key: 'Enter',
+        label: id === 20055 ? `打开 ${entry.name} 队伍`
+          : id === 20054 ? sameFloor ? '秦皇地宫一层开始战斗' : '进入秦皇地宫一层' : `前往 ${entry.name}`,
+        reason: id === 20055 ? '' : mapReason(entry),
+        run: () => { setSelected(rowIndex); activate(entry); },
+      },
+      { key: 'd', label: '地图详情', run: () => { setSelected(rowIndex); requestDetails(entry); } },
+    ];
+  };
+  const actions = [
+    { key: 'b', label: battleRunning ? '停止战斗' : '返回战斗', reason: battleRunning ? onlineReason : '', run: returnToBattle },
+    { key: 'p', label: '秦皇队伍', run: () => visitParty() },
+    { key: 'd', label: '详情', run: requestDetails },
+    { key: '/', label: filtering ? '完成筛选' : '筛选', run: () => { setFiltering(true); setFilter(''); setSelected(0); } },
+    { key: 'Enter', label: '前往地图', reason: map ? mapReason(map) : '暂无地图', run: () => map && activate(map) },
+  ];
+  useScreenActions(actions);
+  useScreenInput((_input, key) => { if (key.escape && filtering) setFiltering(false); });
+  const selectBattleTab = (tab) => {
+    if (tab === 0) onNavigate('battle', {});
+    else if (tab === 1) onNavigate('maps', { parent: 'battle' });
+    else visitParty(model.currentMapId);
+  };
+
+  return html`<${Box} flexDirection="column" width=${columns} flexGrow=${1} overflow="hidden">
+    <${Panel} title=${`战斗 · ${map ? `地图 · ${map.region}` : '地图选择'}`} zone="battle-subtabs"
+      columns=${columns} rows=${2} joinTop joinBottom>
+      <${SubTabs} labels=${BATTLE_TABS} active=${1} columns=${columns - 2} zone="battle-subtabs" order=${-100}
+        onSelect=${selectBattleTab} />
+    </${Panel}>
+    ${sideBySide ? html`<${Box} flexDirection="row" width=${columns} flexGrow=${1}>
+      <${Panel} title="地图列表" zone="map-list" columns=${leftWidth} rows=${panelAreaRows} joinRight joinBottom>
+        ${listContent(leftWidth - 2, panelAreaRows - 1)}
+      </${Panel}>
+      <${Panel} title="地图详情" zone="map-detail" columns=${rightWidth} rows=${panelAreaRows} joinLeft joinBottom>
+        ${detailContent(rightWidth - 1, panelAreaRows - 1)}
+      </${Panel}>
+    </${Box}>` : html`<${React.Fragment}>
+      <${Panel} key="map-list-panel" title="地图列表" zone="map-list" columns=${columns} rows=${listPanelRows} joinBottom>
+        ${listContent(columns - 2, listPanelRows - 1)}
+      </${Panel}>
+      <${Panel} key="map-detail-panel" title="地图详情" zone="map-detail" columns=${columns} rows=${detailPanelRows} joinTop joinBottom>
+        ${detailContent(columns - 2, detailPanelRows - 1)}
+      </${Panel}>
+    </${React.Fragment}>`}
+  </${Box}>`;
+}
+
+function partyCount(party) {
+  const members = party.memberCount ?? party.members?.length ?? 0;
+  return `${members}/${party.capacity ?? '—'}`;
+}
+
+function ownCanStart(party) {
+  return Boolean(party?.isLeader && !party.started);
+}
+
+export function PartyScreen({ model = {}, status = {}, params = {}, onAction = () => {}, onNavigate = () => {}, columns = 80, rows = 24 }) {
+  const parties = model.parties || [];
+  const defaultMapId = qinhuangMapId(params.mapId ?? model.currentMapId);
+  const [selectedMapId, setSelectedMapId] = useScreenCursor('party-floor', defaultMapId);
+  const [selected, setSelected] = useScreenCursor('party-row', 0);
+  const openRowMenu = useRowMenu();
+  const [filter, setFilter] = useState('');
+  const [filtering, setFiltering] = useState(false);
+  const targetMapId = selectedMapId ?? defaultMapId;
+  const filteredParties = parties.filter((party) => `${party.leaderName || ''} ${party.mapName || ''}`.toLocaleLowerCase().includes(filter.toLocaleLowerCase()));
+  const index = filteredParties.length ? Math.min(selected, filteredParties.length - 1) : 0;
+  const selectedParty = filteredParties[index];
+  const currentBattleTab = params.parent === 'maps' ? 1 : 2;
+  const battleStage = status.battle?.stage || model.battleStage || 'idle';
+  const busyReason = connectedReason(status);
+  const panelAreaRows = Math.max(2, rows - 3);
+  const sideBySide = columns >= 90 && rows >= 15;
+  const listPanelRows = sideBySide ? panelAreaRows : Math.max(3, Math.floor(panelAreaRows * 0.58));
+  const detailPanelRows = sideBySide ? panelAreaRows : Math.max(2, panelAreaRows - listPanelRows);
+  const listCapacity = Math.max(1, listPanelRows - (sideBySide ? 3 : 2));
+  const listWindow = useListWindow(filteredParties.length, index, listCapacity);
+  const visibleParties = filteredParties.slice(listWindow.start, listWindow.end);
+  const [leftWidth, rightWidth] = rowWidths(columns, 2);
+  const own = model.myParty;
+  const ownLine = own
+    ? `${own.leaderName || '—'} · ${own.mapName || '秦皇地宫'} · ${partyCount(own)} · ${own.isLeader ? '队长' : '队员'} · ${own.started ? '已开始' : '等待中'}`
+    : '当前没有队伍';
+  const joinReasonFor = (party) => !party ? '队伍不存在，请刷新队伍列表'
+    : battleStage !== 'idle' ? '战斗中无法加入队伍' : own ? '你已经在队伍中' : busyReason;
+  const joinReason = joinReasonFor(selectedParty);
+  const createReason = battleStage !== 'idle' ? '战斗中无法创建队伍' : own ? '你已经在队伍中' : busyReason;
+  const startReason = !own || !own.isLeader ? '只有队长可以开始队伍' : own.started ? '队伍已经开始' : busyReason;
+  const leaveReason = own ? busyReason : '当前没有秦皇地宫队伍';
+  const join = (party = selectedParty) => {
+    if (party) onAction({ name: 'qinhuangJoin', args: { partyId: party.id, mapId: targetMapId } });
+  };
+  const browse = () => onAction({ name: 'qinhuangBrowse', args: {} });
+  const create = (enterImmediately) => onAction({ name: 'qinhuangCreate', args: { mapId: targetMapId, enterImmediately } });
+  const listFocused = useFocusZone('party-list', { main: true, order: 0, editing: filtering, onKey: (input, key) => {
+    if (filtering) {
+      if (key.escape || key.return) { setFiltering(false); return true; }
+      if (key.backspace || key.delete) { setFilter((value) => value.slice(0, -1)); setSelected(0); return true; }
+      if (input && !key.ctrl && !key.meta) { setFilter((value) => value + input); setSelected(0); return true; }
+      return true;
+    }
+    const next = listMove(index, filteredParties.length, key, listCapacity);
+    if (next !== undefined) { setSelected(next); return true; }
+    if (key.return) { join(); return true; }
+    return false;
+  } });
+  useFocusZone('party-own', { order: 1 });
+  useEffect(() => { browse(); }, [params.refreshKey]);
+  useEffect(() => { setSelectedMapId(defaultMapId); }, [params.mapId]);
+
+  const rowContent = (width, capacity) => html`<${React.Fragment}>
+    ${visibleParties.slice(0, Math.max(1, capacity - 1)).map((party, offset) => {
+      const rowIndex = listWindow.start + offset;
+      const selectedRow = rowIndex === index;
+      const label = `${party.leaderName || '未知队长'} · ${partyCount(party)} · ${party.started ? '已开始' : '等待中'}`;
+      return html`<${Selectable} key=${party.id ?? `${party.leaderName ?? 'party'}-${rowIndex}`}
+        zone="party-list" selected=${listFocused && selectedRow} active=${selectedRow} width=${width}
+        hint=${`加入 ${party.leaderName || '秦皇地宫队伍'}`}
+        onWheel=${(delta) => setSelected((value) => Math.max(0, Math.min(filteredParties.length - 1, value + delta)))}
+        onClick=${() => { setSelected(rowIndex); if (listFocused && selectedRow) join(party); }}
+        onRightClick=${() => {
+          setSelected(rowIndex);
+          openRowMenu([{ key: 'j', label: `加入 ${party.leaderName || '所选队伍'}`,
+            reason: joinReasonFor(party), run: () => join(party) }]);
+        }}>${label}</${Selectable}>`;
+    })}
+    <${Text} dimColor>${filteredParties.length ? `${index + 1}/${filteredParties.length}` : '0/0'}${filter ? ` · ${filter}` : ''}</${Text}>
+    ${filtering && capacity > 2 ? html`<${Text} color="yellow">输入筛选 · Enter 完成 · Esc 取消</${Text}>` : null}
+  </${React.Fragment}>`;
+  const ownContent = (width, capacity) => html`<${React.Fragment}>
+    <${Text} color=${own ? 'green' : undefined} wrap="truncate-end">${truncateDisplay(ownLine, width)}</${Text}>
+    ${selectedParty && capacity > 1 ? html`<${Text} bold wrap="truncate-end">所选队伍 · ${truncateDisplay(selectedParty.leaderName || '未知队长', width - 6)}</${Text}>` : null}
+    ${selectedParty && capacity > 2 ? html`<${Text} wrap="truncate-end">${truncateDisplay(`${selectedParty.mapName || '秦皇地宫'} · ${selectedParty.started ? '已开始' : '等待中'}`, width)}</${Text}>` : null}
+    ${selectedParty?.members?.slice(0, Math.max(0, capacity - 3)).map((member, memberIndex) => html`
+      <${Text} key=${member.roleId ?? member.id ?? memberIndex} wrap="truncate-end">
+        ${truncateDisplay(`${member.name || '队员'} Lv${member.level ?? '—'}`, width)}
+      </${Text}>`)}
+  </${React.Fragment}>`;
+  const actions = [
+    { key: 'b', label: '返回', run: () => onNavigate(params.parent || 'battle', {}) },
+    { key: '1/2', label: '切换楼层', run: (input) => {
+      const floorIndex = String(input) === '1' ? 0 : String(input) === '2' ? 1 : targetMapId === 20055 ? 0 : 1;
+      setSelectedMapId(QINHUANG_FLOORS[floorIndex].id);
+    } },
+    { key: 'r', label: '刷新队伍', run: browse },
+    { key: 'j', label: '加入所选队伍', reason: joinReason, run: () => join() },
+    { key: 'c', label: '创建并进入', reason: createReason, run: () => create(true) },
+    { key: 'C', label: '创建预组队', reason: createReason, run: () => create(false) },
+    { key: 's', label: '开始队伍', reason: startReason, run: () => onAction({ name: 'qinhuangStart', args: {} }) },
+    { key: 'l', label: '离开队伍', reason: leaveReason, run: () => onAction({ name: 'qinhuangLeave', args: {} }) },
+    { key: '/', label: filtering ? '完成筛选' : '筛选', run: () => { setFiltering(true); setFilter(''); setSelected(0); } },
+  ];
+  useScreenActions(actions);
+  useScreenInput((_input, key) => { if (key.escape && filtering) setFiltering(false); });
+  const selectBattleTab = (tab) => {
+    if (tab === 0) onNavigate('battle', {});
+    else if (tab === 1) onNavigate('maps', { parent: 'battle' });
+    else onNavigate('party', { parent: params.parent || 'battle', mapId: targetMapId });
+  };
+  const selectFloor = (index) => setSelectedMapId(QINHUANG_FLOORS[index].id);
+
+  return html`<${Box} flexDirection="column" width=${columns} flexGrow=${1} overflow="hidden">
+    <${Panel} title="战斗 · 秦皇地宫队伍" zone="battle-subtabs" columns=${columns} rows=${2} joinTop joinBottom>
+      <${SubTabs} labels=${BATTLE_TABS} active=${currentBattleTab} columns=${columns - 2} zone="battle-subtabs" order=${-100}
+        onSelect=${selectBattleTab} />
+    </${Panel}>
+    <${SubTabs} labels=${QINHUANG_FLOORS.map((floor, index) => ({ label: floor.label, key: String(index + 1) }))}
+      active=${targetMapId === 20055 ? 1 : 0} columns=${columns} zone="party-floors" order=${-90}
+      onSelect=${selectFloor} />
+    ${sideBySide ? html`<${Box} flexDirection="row" width=${columns} flexGrow=${1}>
+      <${Panel} title="队伍列表" zone="party-list" columns=${leftWidth} rows=${panelAreaRows} joinRight joinBottom>
+        ${rowContent(leftWidth - 2, panelAreaRows - 1)}
+      </${Panel}>
+      <${Panel} title="队伍详情" zone="party-own" columns=${rightWidth} rows=${panelAreaRows} joinLeft joinBottom>
+        ${ownContent(rightWidth - 1, panelAreaRows - 1)}
+      </${Panel}>
+    </${Box}>` : html`<${React.Fragment}>
+      <${Panel} key="party-list-panel" title="队伍列表" zone="party-list" columns=${columns} rows=${listPanelRows} joinBottom>
+        ${rowContent(columns - 2, listPanelRows - 1)}
+      </${Panel}>
+      <${Panel} key="party-own-panel" title="队伍详情" zone="party-own" columns=${columns} rows=${detailPanelRows} joinTop joinBottom>
+        ${ownContent(columns - 2, detailPanelRows - 1)}
+      </${Panel}>
+    </${React.Fragment}>`}
+  </${Box}>`;
+}

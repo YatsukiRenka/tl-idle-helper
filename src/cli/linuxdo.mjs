@@ -9,6 +9,7 @@ const REQUEST_TIMEOUT = 15_000;
 const RESPONSE_LIMIT = 64 * 1024;
 const SUCCESS_PAGE = '登录信息已交给命令行，可以关闭此页';
 
+export const LINUXDO_USERSCRIPT_URL = 'https://raw.githubusercontent.com/YatsukiRenka/tl-idle-helper/main/tl-autopilot.user.js';
 export const LINUXDO_TIMEOUT_MESSAGE =
   '等待 3 分钟未收到登录信息。需要在该浏览器安装 TL挂机助手 油猴脚本，并在弹出的页面完成 linux.do 授权。';
 
@@ -86,6 +87,42 @@ export function openSystemBrowser(address, { platform = process.platform, spawnP
   });
   child.on?.('error', () => {});
   child.unref?.();
+}
+
+export function canOpenSystemBrowser({ platform = process.platform, env = process.env } = {}) {
+  if (platform === 'win32' || platform === 'darwin') return true;
+  return platform === 'linux' && Boolean(env?.DISPLAY || env?.WAYLAND_DISPLAY);
+}
+
+export function linuxDoCodeAddress(site = 'tl', siteHosts = SITE_HOSTS) {
+  const host = siteHosts[site];
+  if (!host) throw new Error('站点必须是 tl、tl2 或 tl3');
+  return `https://${host}/?tl-cli=code`;
+}
+
+export function parseLinuxDoCode(value, fallbackSite = 'tl', siteHosts = SITE_HOSTS) {
+  if (!siteHosts[fallbackSite]) throw new Error('站点必须是 tl、tl2 或 tl3');
+  const code = typeof value === 'string' ? value.trim() : '';
+  if (!code || /[\r\n\t]/u.test(code)) throw new Error('请输入有效的 linux.do 登录码');
+
+  for (const [site, host] of Object.entries(siteHosts)) {
+    if (code.startsWith(`${host}:`)) {
+      const ticket = code.slice(host.length + 1);
+      if (!ticket) throw new Error('linux.do 登录码不能为空');
+      return { site, ticket };
+    }
+    if (code.startsWith(`${site}:`)) {
+      const ticket = code.slice(site.length + 1);
+      if (!ticket) throw new Error('linux.do 登录码不能为空');
+      return { site, ticket };
+    }
+  }
+
+  const hostPrefix = /^([a-z0-9.-]+(?::\d+)?):/iu.exec(code)?.[1];
+  if (hostPrefix && hostPrefix.includes('.')) {
+    throw new Error('登录码中的站点不受支持');
+  }
+  return { site: fallbackSite, ticket: code };
 }
 
 function requestJson(url, { httpsModule = https, timeoutMs = REQUEST_TIMEOUT, signal } = {}) {
@@ -170,7 +207,7 @@ function closeServer(server) {
   });
 }
 
-export async function receiveLinuxDoLogin({
+async function receiveLocalLinuxDoLogin({
   site = 'tl',
   onAddress = (address) => process.stdout.write(`请在浏览器打开：${address}\n`),
   openBrowser = openSystemBrowser,
@@ -179,6 +216,7 @@ export async function receiveLinuxDoLogin({
   timeoutMs = HANDOFF_TIMEOUT,
   serverFactory = createServer,
   signal,
+  onTicket = () => {},
 } = {}) {
   if (!SITE_HOSTS[site]) throw new Error('站点必须是 tl、tl2 或 tl3');
   if (signal?.aborted) throw new Error('已取消');
@@ -219,6 +257,7 @@ export async function receiveLinuxDoLogin({
     accepted = true;
     clearTimeout(timeout);
     const ticket = tickets[0];
+    onTicket(ticket);
     void (async () => {
       let password = '';
       try {
@@ -269,4 +308,130 @@ export async function receiveLinuxDoLogin({
     clearTimeout(timeout);
     await closeServer(server);
   }
+}
+
+async function exchangeAndSaveCode(code, site, { exchangeTicket, saveCredentials, signal }) {
+  const parsed = parseLinuxDoCode(code, site);
+  if (signal?.aborted) throw new Error('已取消');
+  let password = '';
+  try {
+    const credentials = await exchangeTicket(parsed.ticket, parsed.site, { signal });
+    if (signal?.aborted) throw new Error('已取消');
+    password = credentials.password;
+    return await saveCredentials({ ...credentials, site: parsed.site });
+  } catch (error) {
+    const detail = typeof error === 'string' ? error : error?.message;
+    throw new Error(safeMessage(detail, 'linux.do 登录失败', [parsed.ticket, password]));
+  }
+}
+
+async function receiveLinuxDoLoginWithCode(options) {
+  const {
+    site = 'tl', code = '', readCode, noBrowser = false, onCodeAddress = (address) =>
+      process.stdout.write(`请在浏览器中打开 ${address} 获取登录码\n`),
+    onAddress, openBrowser = openSystemBrowser, exchangeTicket = exchangeLinuxDoTicket,
+    saveCredentials = (credentials) => credentials, timeoutMs = HANDOFF_TIMEOUT,
+    serverFactory = createServer, signal, platform = process.platform, env = process.env,
+  } = options;
+  if (!SITE_HOSTS[site]) throw new Error('站点必须是 tl、tl2 或 tl3');
+  if (signal?.aborted) throw new Error('已取消');
+  onCodeAddress(linuxDoCodeAddress(site));
+
+  if (typeof code === 'string' && code.trim()) {
+    return exchangeAndSaveCode(code, site, { exchangeTicket, saveCredentials, signal });
+  }
+  if (typeof readCode !== 'function') {
+    throw new Error('缺少登录码输入，请在游戏站点页面使用命令行登录码');
+  }
+
+  const localEnabled = !noBrowser && canOpenSystemBrowser({ platform, env });
+  const localController = new AbortController();
+  const inputController = new AbortController();
+  let chosen = false;
+  let choose;
+  const selection = new Promise((resolve) => {
+    choose = (value) => {
+      if (chosen) return false;
+      chosen = true;
+      resolve(value);
+      return true;
+    };
+  });
+  const abortAll = () => {
+    const error = new Error('已取消');
+    localController.abort();
+    inputController.abort();
+    choose({ kind: 'error', error });
+  };
+  if (signal) signal.addEventListener('abort', abortAll, { once: true });
+
+  let localDone = !localEnabled;
+  let inputDone = false;
+  let localError;
+  let inputError;
+  const chooseFailureWhenDone = () => {
+    if (localDone && inputDone) choose({ kind: 'error', error: inputError || localError || new Error('未收到 linux.do 登录信息') });
+  };
+  const localPromise = localEnabled
+    ? receiveLocalLinuxDoLogin({
+      site,
+      onAddress,
+      openBrowser,
+      exchangeTicket,
+      saveCredentials,
+      timeoutMs,
+      serverFactory,
+      signal: localController.signal,
+      onTicket: () => choose({ kind: 'local' }),
+    }).then((value) => {
+      localDone = true;
+      return { value };
+    }, (error) => {
+      localDone = true;
+      localError = error;
+      chooseFailureWhenDone();
+      return { error };
+    })
+    : null;
+
+  const inputSignal = AbortSignal.any([inputController.signal, ...(signal ? [signal] : [])]);
+  const codePromise = Promise.resolve().then(() => readCode(inputSignal)).then(
+    (value) => {
+      inputDone = true;
+      choose({ kind: 'code', value });
+      chooseFailureWhenDone();
+    },
+    (error) => {
+      inputDone = true;
+      inputError = error;
+      chooseFailureWhenDone();
+    },
+  );
+
+  try {
+    const selected = await selection;
+    if (selected.kind === 'error') throw selected.error;
+    if (selected.kind === 'local') {
+      inputController.abort();
+      const local = await localPromise;
+      if (local.error) throw local.error;
+      return local.value;
+    }
+
+    localController.abort();
+    return await exchangeAndSaveCode(selected.value, site, { exchangeTicket, saveCredentials, signal });
+  } finally {
+    if (signal) signal.removeEventListener('abort', abortAll);
+    localController.abort();
+    inputController.abort();
+    void codePromise;
+    await localPromise;
+  }
+}
+
+export function receiveLinuxDoLogin(options = {}) {
+  if (options.code !== undefined || options.readCode || options.noBrowser) {
+    return receiveLinuxDoLoginWithCode(options);
+  }
+  return receiveLocalLinuxDoLogin(options);
 }

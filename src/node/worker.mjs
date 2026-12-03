@@ -561,9 +561,35 @@ async function runLocked() {
     };
   }
 
+  const sentLogHistoryRoles = new Set();
+  const pendingLogHistoryRoles = new Set();
+  function publishLogHistory(roleId) {
+    if (!roleId || sentLogHistoryRoles.has(roleId) || pendingLogHistoryRoles.has(roleId)) return;
+    pendingLogHistoryRoles.add(roleId);
+    void (async () => {
+      try { await controller.logReady; } catch {}
+      if (quitting || controller.roleId !== roleId) return;
+
+      const current = controller.logs.filter((entry) => !roleId || !entry.role || entry.role === roleId);
+      let saved = [];
+      if (controller.logDatabaseOn) {
+        try { saved = await logStore.read(100, roleId); } catch {}
+      }
+      if (quitting || controller.roleId !== roleId) return;
+
+      const entries = [...TLPolicy.logMissing(current, saved), ...saved]
+        .sort((left, right) => Number(right.at) - Number(left.at))
+        .slice(0, 100)
+        .reverse();
+      parentPort.postMessage({ type: 'logs', entries: publicData(entries) });
+      sentLogHistoryRoles.add(roleId);
+    })().catch(() => {}).finally(() => pendingLogHistoryRoles.delete(roleId));
+  }
+
   function publishStatus() {
     monitorPersistence();
     const value = publicData(status()), serialized = JSON.stringify(value);
+    publishLogHistory(TLPolicy.num(value.role?.id));
     if (serialized === lastStatus) return;
     lastStatus = serialized;
     parentPort.postMessage({ type: 'status', status: value });

@@ -1,9 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Box, Text } from 'ink';
 import htm from 'htm';
-import { useScreenInput } from '../ui.mjs';
 import { formatLargeNumber, formatMoney, truncateDisplay } from '../ui-format.mjs';
-import { MouseTarget, ScreenHeader, SubTabs, useListWindow, useScreenKeys } from '../ui-layout.mjs';
+import { useScreenInput } from '../ui.mjs';
+import { Panel, Selectable, SubTabs, listMove, useFocusZone, useListWindow,
+  useRequestFocus, useScreenActions, useScreenCursor, useZoneFocus } from '../ui-layout.mjs';
 
 const html = htm.bind(React.createElement);
 
@@ -123,49 +124,76 @@ function flattenConfig(value, prefix = '') {
     value: displayValue(value) }];
 }
 
-function DataRow({ label, value, color }) {
-  return html`<${Box} justifyContent="space-between" width="100%">
-    <${Text} color=${color}>${label}</${Text}><${Text} color=${color}>${value}</${Text}>
-  </${Box}>`;
-}
-
-function StatusPanel({ model, status }) {
+function StatusSnapshot({ model, status, columns, rows }) {
+  const [cursor, setCursor] = useScreenCursor('status-row', 0);
   const live = status || model.status || {};
   const connection = live.connection || model.connection;
   const connected = connection?.state === 'online' || connection === 'online';
   const enabled = Boolean(live.enabled ?? model.enabled);
   const busy = Boolean(live.busy ?? model.busy);
   const reason = live.reason || model.reason || connection?.message;
+  const lines = [
+    { label: '状态', value: `${enabled ? '●' : '○'} ${enabled ? '托管中' : '已暂停'}`, color: enabled ? 'green' : undefined },
+    { label: '连接', value: connection?.message || (connected ? '在线' : '未连接'), color: connected ? 'green' : 'yellow' },
+    { label: '原因', value: reason || (enabled ? 'Space 暂停托管' : 'Space 开始托管'), color: reason ? 'yellow' : undefined },
+  ];
+  if (busy) lines.push({ label: '计划', value: '正在执行计划', color: 'yellow' });
+  useFocusZone('autopilot-status', { main: true, order: 0, onKey: (_input, key) => {
+    const next = listMove(cursor, lines.length, key);
+    if (next === undefined) return false;
+    setCursor(next);
+    return true;
+  } });
+  return html`<${Panel} title="状态" zone="autopilot-status" columns=${columns} rows=${rows} joinTop joinRight joinBottom>
+    ${lines.map((line, index) => html`
+      <${Selectable} key=${line.label} zone="autopilot-status" width=${columns - 2}
+        selected=${index === cursor} hint=${`${line.label} ${line.value}`} onClick=${() => setCursor(index)}>
+        ${`${line.label}　${line.value}`}
+      </${Selectable}>`)}
+  </${Panel}>`;
+}
+
+function RatesPanel({ model, status, columns, rows }) {
+  const [cursor, setCursor] = useScreenCursor('rates-row', 0);
+  const live = status || model.status || {};
   const rates = live.rates || model.rates;
   const rateLines = [
     ['经验', rates?.exp, shortNumber], ['收入', rates?.gold, coins], ['净收入', rates?.net, coins],
     ['击杀', rates?.kills, shortNumber], ['药品消耗', rates?.potion, coins],
   ].map(([label, value, format]) => `${label}　${value == null ? '暂无数据' : `${format(value)}/时`}`);
-  return html`<${Box} flexDirection="column">
-    <${Text} bold color=${enabled ? 'green' : undefined}>${enabled ? '● 托管中' : '○ 已暂停'} · ${busy ? '正在执行计划' : connected ? '游戏已连接' : '等待连接'}</${Text}>
-    <${DataRow} label="连接" value=${connection?.message || (connected ? '在线' : '未连接')}
-      color=${connected ? 'green' : 'yellow'} />
-    <${DataRow} label="状态" value=${reason || (enabled ? '按 Space 暂停托管' : '按 Space 开始托管')}
-      color=${reason ? 'yellow' : undefined} />
-    <${Box} flexDirection="column" marginTop=${1}>
-      <${Text} bold>每小时收益</${Text}>
-      ${rateLines.map((line) => html`<${Text} key=${line}>${line}</${Text}>`)}
-    </${Box}>
+  useFocusZone('autopilot-rates', { order: 1, onKey: (_input, key) => {
+    const next = listMove(cursor, rateLines.length, key);
+    if (next === undefined) return false;
+    setCursor(next);
+    return true;
+  } });
+  return html`<${Panel} title="每小时收益" zone="autopilot-rates" columns=${columns} rows=${rows} joinTop joinLeft joinBottom>
+    ${rateLines.map((line, index) => html`<${Selectable} key=${line} zone="autopilot-rates"
+      width=${columns - 2} selected=${index === cursor} hint=${line} onClick=${() => setCursor(index)}>${line}</${Selectable}>`)}
+  </${Panel}>`;
+}
+
+function StatusPanel({ model, status, columns, rows }) {
+  return html`<${Box} flexDirection="row" width=${columns} height=${rows}>
+    <${StatusSnapshot} model=${model} status=${status} columns=${Math.floor(columns / 2)} rows=${rows} />
+    <${RatesPanel} model=${model} status=${status} columns=${columns - Math.floor(columns / 2)} rows=${rows} />
   </${Box}>`;
 }
 
-function LogPanel({ model, params, onNavigate, editingRef, columns = 80, rows = 24 }) {
-  const [editing, setEditing] = useState(false);
+function LogPanel({ model, params, onNavigate, columns = 80, rows = 24 }) {
+  const [editing, setEditing] = useScreenCursor('log-editing', false);
   const [query, setQuery] = useState(params?.query || '');
   const [history, setHistory] = useState([]);
-  const [selected, setSelected] = useState(0);
-  const selectedRef = useRef(selected);
-  selectedRef.current = selected;
+  const [selected, setSelected] = useScreenCursor('log-row', 0);
+  const focusRequest = useRequestFocus();
   const level = params?.level || 'all';
-  const labels = { all: '全部', notice: '提示', warning: '警告' };
   const entries = Array.isArray(model.log?.entries) ? model.log.entries : [];
   const canPageBack = model.log?.cursor != null;
-  const capacity = Math.max(1, rows - (editing ? 7 : 6));
+  const filterRows = 2;
+  const listRows = Math.max(2, rows - filterRows);
+  const capacity = Math.max(1, listRows - 2);
+  const pageSize = 12;
+  const selectedRow = entries.length ? Math.min(selected, entries.length - 1) : 0;
   const window = useListWindow(entries.length, selected, capacity);
   const newestKey = entries[0] ? `${entries[0].at || entries[0].time || ''}-${entries[0].text || ''}` : '';
   const previousNewest = useRef(newestKey);
@@ -178,13 +206,9 @@ function LogPanel({ model, params, onNavigate, editingRef, columns = 80, rows = 
     }
   }, [newestKey, newestIndex]);
 
-  function moveSelection(delta) {
-    setSelected((value) => Math.max(0, Math.min(entries.length - 1, value + delta)));
-  }
-
   function olderPage() {
-    if (selected < entries.length - 1) {
-      moveSelection(capacity);
+    if (selectedRow < entries.length - 1) {
+      setSelected((value) => Math.min(entries.length - 1, value + pageSize));
       return;
     }
     if (!canPageBack) return;
@@ -194,8 +218,8 @@ function LogPanel({ model, params, onNavigate, editingRef, columns = 80, rows = 
   }
 
   function newerPage() {
-    if (selected > 0) {
-      moveSelection(-capacity);
+    if (selectedRow > 0) {
+      setSelected((value) => Math.max(0, value - pageSize));
       return;
     }
     const previous = history.at(-1);
@@ -209,173 +233,248 @@ function LogPanel({ model, params, onNavigate, editingRef, columns = 80, rows = 
     }
   }
 
-  useScreenInput((input, key) => {
-    if (editing) {
-      if (key.escape) {
-        editingRef.current = false;
-        setEditing(false);
-        setQuery(params?.query || '');
-      } else if (key.return) {
-        editingRef.current = false;
-        setEditing(false);
-        setHistory([]);
-        onNavigate('autopilot', { cursor: null, query: query.trim(), level });
-      } else if (key.backspace || key.delete) {
-        setQuery((value) => value.slice(0, -1));
-      } else if (input && !key.ctrl && !key.meta) {
-        setQuery((value) => value + input);
-      }
-      return true;
+  useFocusZone('autopilot-log', { main: true, order: 0, enabled: !editing, onKey: (_input, key) => {
+    if (key.pageDown) { olderPage(); return true; }
+    if (key.pageUp) { newerPage(); return true; }
+    const next = listMove(selectedRow, entries.length, key, capacity);
+    if (next === undefined) return false;
+    setSelected(next);
+    return true;
+  } });
+
+  useFocusZone('autopilot-log-search', { order: 1, enabled: true, editing, onKey: (input, key) => {
+    if (key.escape) {
+      setEditing(false);
+      setQuery(params?.query || '');
+      focusRequest('autopilot-log');
+    } else if (key.return) {
+      setEditing(false);
+      setHistory([]);
+      onNavigate('autopilot', { cursor: null, query: query.trim(), level });
+      focusRequest('autopilot-log');
+    } else if (key.backspace || key.delete) {
+      setQuery((value) => value.slice(0, -1));
+    } else if (input && !key.ctrl && !key.meta) {
+      setQuery((value) => value + input);
     }
-    if (input === '/') {
-      editingRef.current = true;
+    return true;
+  } });
+
+  useScreenInput((input, key) => {
+    if (editing) return false;
+    if (input === '/' && !key.ctrl && !key.meta) {
       setEditing(true);
       setQuery(params?.query || '');
-    } else if (input === 'l') {
+      focusRequest('autopilot-log-search');
+      return true;
+    }
+    if (input === 'l' && !key.ctrl && !key.meta) {
       const next = level === 'all' ? 'notice' : level === 'notice' ? 'warning' : 'all';
       setHistory([]);
       setSelected(0);
       onNavigate('autopilot', { cursor: null, query: params?.query || '', level: next });
-    } else if (input === 'n' || key.pageDown) {
-      olderPage();
-    } else if (input === 'p' || key.pageUp) {
-      newerPage();
-    } else if (input === 'h' || key.home) {
+      return true;
+    }
+    if (input === 'n' || key.pageDown) { olderPage(); return true; }
+    if (input === 'p' || key.pageUp) { newerPage(); return true; }
+    if (input === 'h' || key.home) {
       setHistory([]);
       setSelected(0);
       onNavigate('autopilot', { cursor: null, query: params?.query || '', level });
-    } else if (key.upArrow || input === 'k') {
-      moveSelection(-1);
-    } else if (key.downArrow || input === 'j') {
-      moveSelection(1);
-    } else if (key.end) {
-      setSelected(newestIndex);
-    } else {
-      return false;
+      return true;
     }
-    return true;
+    return false;
   });
 
-  return html`<${Box} flexDirection="column" flexGrow=${1}>
-    <${Text} dimColor>筛选「${params?.query || '无'}」 · ${labels[level] || '全部'}${canPageBack ? ' · 还有更早记录' : ''}</${Text}>
-    ${editing ? html`<${Text}>筛选内容　${query}█</${Text}>` : null}
-    <${MouseTarget} flexDirection="column" flexGrow=${1} onWheel=${(delta) => moveSelection(delta)}>
-      ${entries.length ? entries.slice(window.start, window.end).map((entry, offset) => {
-        const index = window.start + offset;
-        return html`<${MouseTarget} key=${`${entry.at || entry.time || 'log'}-${index}`} onClick=${() => index === selected ? null : setSelected(index)}>
-          <${Text} inverse=${index === selected} wrap="truncate-end">${index === selected ? '› ' : '  '}<${Text} dimColor>${logTime(entry)} </${Text}><${Text} color=${logColor(entry.level)}>${entry.level === 'warning' ? '!' : '·'} </${Text}><${Text} color=${logColor(entry.level)}>${truncateDisplay(entry.text || '', Math.max(10, columns - 20))}</${Text}></${Text}>
-        </${MouseTarget}>`;
-      }) : html`<${Text} dimColor>暂无符合条件的日志</${Text}>`}
-    </${MouseTarget}>
-    <${Text} dimColor>${entries.length ? `${selected + 1}/${entries.length}` : '0/0'}</${Text}>
+  const filterFocused = useZoneFocus('autopilot-log-filter');
+  const searchFocused = useZoneFocus('autopilot-log-search');
+
+  /* Existing page state is retained while the worker fetches another page. */
+  const searchText = editing ? query : params?.query || '';
+  const searchHint = editing ? `筛选内容　${query}█` : `筛选：${searchText || '无'}　/ 编辑`;
+  const levelIndex = level === 'warning' ? 2 : level === 'notice' ? 1 : 0;
+
+  return html`<${Box} flexDirection="column" width=${columns} height=${rows}>
+    <${Panel} title="日志筛选" active=${filterFocused || searchFocused}
+      columns=${columns} rows=${filterRows} joinTop joinBottom=${true}>
+      <${Box} flexDirection="row" justifyContent="space-between">
+        <${Selectable} zone="autopilot-log-search"
+          width=${Math.max(1, columns - 18)} selected=${editing || searchFocused}
+          hint="编辑日志筛选" onClick=${() => { setEditing(true); focusRequest('autopilot-log-search'); }}>
+          ${truncateDisplay(searchHint, Math.max(1, columns - 18))}
+        </${Selectable}>
+        ${editing ? null : html`<${SubTabs} labels=${['全部', '提示', '警告']} active=${levelIndex}
+          columns=${16} zone="autopilot-log-filter" order=${2}
+          onSelect=${(index) => onNavigate('autopilot', { cursor: null, query: params?.query || '', level: ['all', 'notice', 'warning'][index] })} />`}
+      </${Box}>
+    </${Panel}>
+    <${Panel} title=${`日志 ${entries.length ? `${selected + 1}/${entries.length}` : '0/0'}`}
+      zone="autopilot-log" columns=${columns} rows=${listRows} joinTop joinBottom>
+      ${canPageBack ? html`<${Text} dimColor>还有更早记录</${Text}>` : null}
+      <${Box} flexDirection="column" flexGrow=${1}>
+        ${entries.length ? entries.slice(window.start, window.end).map((entry, offset) => {
+          const index = window.start + offset;
+          return html`<${Selectable} key=${`${entry.at || entry.time || 'log'}-${index}`} zone="autopilot-log"
+            width=${columns - 2} selected=${index === selectedRow}
+            color=${logColor(entry.level)} hint="查看日志"
+            onWheel=${(delta) => setSelected((value) => Math.max(0, Math.min(entries.length - 1, value + delta * 3)))}
+            onClick=${() => setSelected(index)}>
+            ${`${index === selectedRow ? '› ' : '  '}${logTime(entry)} ${entry.level === 'warning' ? '!' : '·'} ${truncateDisplay(entry.text || '', Math.max(1, columns - 24))}`}
+          </${Selectable}>`;
+        }) : html`<${Selectable} zone="autopilot-log" width=${columns - 2} selected dimColor>暂无符合条件的日志</${Selectable}>`}
+      </${Box}>
+    </${Panel}>
   </${Box}>`;
 }
 
-function PlanPanel({ plan, terminalRows = 24 }) {
-  const [selected, setSelected] = useState(0);
+function PlanPanel({ plan, columns, rows }) {
   const planRows = Array.isArray(plan) ? plan : [];
-  const capacity = Math.max(1, terminalRows - 4);
+  const [selected, setSelected] = useScreenCursor('plan-row', 0);
+  const capacity = Math.max(1, rows - 3);
   const window = useListWindow(planRows.length, selected, capacity);
-  useScreenInput((input, key) => {
-    const delta = key.pageDown || input === 'n' ? capacity : key.pageUp || input === 'p' ? -capacity
-      : key.downArrow || input === 'j' ? 1 : key.upArrow || input === 'k' ? -1 : 0;
-    if (key.home) setSelected(0);
-    else if (key.end) setSelected(Math.max(0, planRows.length - 1));
-    else if (delta) setSelected((value) => Math.max(0, Math.min(planRows.length - 1, value + delta)));
-    else return false;
+  useFocusZone('autopilot-plan', { main: true, order: 0, onKey: (_input, key) => {
+    const next = listMove(selected, planRows.length, key, capacity);
+    if (next === undefined) return false;
+    setSelected(next);
     return true;
-  });
-  return html`<${Box} flexDirection="column" flexGrow=${1}>
-    ${planRows.length ? html`<${MouseTarget} flexDirection="column" flexGrow=${1} onWheel=${(delta) => setSelected((value) => Math.max(0, Math.min(planRows.length - 1, value + delta)))}>
-      ${planRows.slice(window.start, window.end).map((item, offset) => {
+  } });
+  return html`<${Panel} title=${`计划 ${planRows.length ? `${selected + 1}/${planRows.length}` : '0/0'}`}
+    zone="autopilot-plan" columns=${columns} rows=${rows} joinTop joinBottom>
+    <${Box} flexDirection="column" flexGrow=${1}>
+      ${planRows.length ? planRows.slice(window.start, window.end).map((item, offset) => {
         const index = window.start + offset;
-        const parts = [item.type || '', item.requiresTown ? '需要城镇' : '', item.coinCost ? coins(item.coinCost) : '', item.expCost ? `${shortNumber(item.expCost)}经验` : ''].filter(Boolean);
-        return html`<${MouseTarget} key=${`${item.type || item.label}-${index}`} onClick=${() => index === selected ? null : setSelected(index)}>
-          <${Text} inverse=${index === selected} wrap="truncate-end">${index === selected ? '› ' : '  '}${index + 1}. ${item.label || item.type || '计划'}${parts.length ? ` · ${parts.join(' · ')}` : ''}</${Text}>
-        </${MouseTarget}>`;
-      })}
-    </${MouseTarget}>` : html`<${Text} dimColor>当前没有待执行计划</${Text}>`}
-    <${Text} dimColor>${planRows.length ? `${selected + 1}/${planRows.length}` : '0/0'} · 暂停期间的执行计划</${Text}>
-  </${Box}>`;
-}
-
-function StatisticsPanel({ statistics, rows = 24 }) {
-  const stats = statistics || {};
-  const [selectedMap, setSelectedMap] = useState(0);
-  const fields = [
-    ['战斗时间', 'battle', (value) => time(value)], ['经验', 'exp', shortNumber], ['铜钱收入', 'gold', coins],
-    ['出售收入', 'sell', coins], ['药品花费', 'potion', coins], ['击杀', 'kills', shortNumber], ['阵亡', 'deaths', shortNumber],
-  ];
-  const periods = [['本小时', stats.hour], ['上一小时', stats.previous], ['今日', stats.today], ['近24小时', stats.day24]];
-  const mapRows = Array.isArray(stats.maps) ? stats.maps : [];
-  const mapCapacity = Math.max(1, rows - 14);
-  const mapWindow = useListWindow(mapRows.length, selectedMap, mapCapacity);
-  useScreenInput((input, key) => {
-    if (input === 'n' || key.pageDown) setSelectedMap((value) => Math.max(0, Math.min(mapRows.length - 1, value + mapCapacity)));
-    else if (input === 'p' || key.pageUp) setSelectedMap((value) => Math.max(0, value - mapCapacity));
-    else if (key.upArrow || input === 'k') setSelectedMap((value) => Math.max(0, value - 1));
-    else if (key.downArrow || input === 'j') setSelectedMap((value) => Math.max(0, Math.min(mapRows.length - 1, value + 1)));
-    else if (key.home) setSelectedMap(0);
-    else if (key.end) setSelectedMap(Math.max(0, mapRows.length - 1));
-    else return false;
-    return true;
-  });
-  return html`<${Box} flexDirection="column" flexGrow=${1}>
-    <${Box} flexDirection="column" marginBottom=${1}>
-      ${fields.map(([label, key, format]) => html`<${Box} key=${key} justifyContent="space-between">
-        <${Text}>${label}</${Text}>${periods.map(([name, period]) => html`<${Text} key=${name} dimColor>${name} ${format(period?.[key] || 0)}</${Text}>`)}
-      </${Box}>`)}
+        const parts = [item.type || '', item.requiresTown ? '需要城镇' : '', item.coinCost ? coins(item.coinCost) : '',
+          item.expCost ? `${shortNumber(item.expCost)}经验` : ''].filter(Boolean);
+        const line = `${index + 1}. ${item.label || item.type || '计划'}${parts.length ? ` · ${parts.join(' · ')}` : ''}`;
+        return html`<${Selectable} key=${`${item.type || item.label}-${index}`} zone="autopilot-plan"
+          width=${columns - 2} selected=${index === selected} hint=${line} onClick=${() => setSelected(index)}
+          onWheel=${(delta) => setSelected((value) => Math.max(0, Math.min(planRows.length - 1, value + delta * 3)))}>
+          ${line}
+        </${Selectable}>`;
+      }) : html`<${Selectable} zone="autopilot-plan" width=${columns - 2} selected dimColor>当前没有待执行计划</${Selectable}>`}
     </${Box}>
-    <${Text} bold>地图记录（按战斗时间）</${Text}>
-    ${mapRows.length ? html`<${MouseTarget} flexDirection="column" flexGrow=${1}
-      onWheel=${(delta) => setSelectedMap((value) => Math.max(0, Math.min(mapRows.length - 1, value + delta)))}>
-      ${mapRows.slice(mapWindow.start, mapWindow.end).map((entry, offset) => {
-        const index = mapWindow.start + offset;
-        return html`<${MouseTarget} key=${entry.mapId ?? index} onClick=${() => index === selectedMap ? null : setSelectedMap(index)}>
-          <${Text} inverse=${index === selectedMap} wrap="truncate-end">${index === selectedMap ? '› ' : '  '}${index + 1}. ${entry.mapName || `地图 ${entry.mapId ?? '—'}`} · ${time(entry.battle)} · 经验 ${shortNumber(entry.exp)} · 净收入 ${coins((entry.gold || 0) + (entry.sell || 0) - (entry.potion || 0))}</${Text}>
-        </${MouseTarget}>`;
-      })}
-    </${MouseTarget}>` : html`<${Text} dimColor>暂无地图统计</${Text}>`}
-    <${Text} dimColor>${mapRows.length ? `地图 ${selectedMap + 1}/${mapRows.length}` : '地图 0/0'}</${Text}>
+    <${Text} dimColor>暂停期间的执行计划</${Text}>
+  </${Panel}>`;
+}
+
+function StatisticsPanel({ statistics, columns, rows }) {
+  const stats = statistics || {};
+  const [selectedMap, setSelectedMap] = useScreenCursor('statistics-map', 0);
+  const [selectedPeriod, setSelectedPeriod] = useScreenCursor('statistics-period', 0);
+  const [selectedMetric, setSelectedMetric] = useScreenCursor('statistics-metric', 0);
+  const periods = [
+    ['本小时', stats.hour], ['上一小时', stats.previous], ['今日', stats.today], ['近24小时', stats.day24],
+  ];
+  const [periodName, period] = periods[selectedPeriod] || periods[0];
+  const fields = [
+    ['战斗时间', time(period?.battle)], ['经验', shortNumber(period?.exp || 0)],
+    ['铜钱收入', coins(period?.gold || 0)], ['出售收入', coins(period?.sell || 0)],
+    ['药品花费', coins(period?.potion || 0)], ['击杀 / 阵亡', `${shortNumber(period?.kills || 0)} / ${shortNumber(period?.deaths || 0)}`],
+  ];
+  const mapRows = Array.isArray(stats.maps) ? stats.maps : [];
+  const mapCapacity = Math.max(1, rows - 3);
+  const mapWindow = useListWindow(mapRows.length, selectedMap, mapCapacity);
+  useFocusZone('autopilot-stat-summary', { order: 0, main: true, onKey: (_input, key) => {
+    const next = listMove(selectedMetric, fields.length, key);
+    if (next === undefined) return false;
+    setSelectedMetric(next);
+    return true;
+  } });
+  useFocusZone('autopilot-stat-maps', { order: 1, onKey: (_input, key) => {
+    const next = listMove(selectedMap, mapRows.length, key, mapCapacity);
+    if (next === undefined) return false;
+    setSelectedMap(next);
+    return true;
+  } });
+  const summaryFocused = useZoneFocus('autopilot-stat-summary');
+  const periodsFocused = useZoneFocus('autopilot-stat-period-tabs');
+  return html`<${Box} flexDirection="row" width=${columns} height=${rows}>
+    <${Panel} title=${`收益 ${periodName}`} active=${summaryFocused || periodsFocused} columns=${Math.floor(columns / 2)}
+      rows=${rows} joinTop joinRight joinBottom>
+      <${SubTabs} labels=${periods.map(([label]) => ({ label, key: '' }))} active=${selectedPeriod}
+        columns=${Math.floor(columns / 2) - 2} zone="autopilot-stat-period-tabs" order=${1}
+        onSelect=${setSelectedPeriod} />
+      ${fields.map(([label, value], index) => html`<${Selectable} key=${label} zone="autopilot-stat-summary"
+        width=${Math.floor(columns / 2) - 2} selected=${index === selectedMetric}
+        hint=${`${label} ${value}`} onClick=${() => setSelectedMetric(index)}>
+        ${`${label}　${value}`}
+      </${Selectable}>`)}
+    </${Panel}>
+    <${Panel} title=${`地图记录 ${mapRows.length ? `${selectedMap + 1}/${mapRows.length}` : '0/0'}`}
+      zone="autopilot-stat-maps" columns=${columns - Math.floor(columns / 2)} rows=${rows} joinTop joinLeft joinBottom>
+      <${Box} flexDirection="column" flexGrow=${1}>
+        ${mapRows.length ? mapRows.slice(mapWindow.start, mapWindow.end).map((entry, offset) => {
+          const index = mapWindow.start + offset;
+          const line = `${index + 1}. ${entry.mapName || `地图 ${entry.mapId ?? '—'}`} · ${time(entry.battle)} · 经验 ${shortNumber(entry.exp)} · 净收入 ${coins((entry.gold || 0) + (entry.sell || 0) - (entry.potion || 0))}`;
+          return html`<${Selectable} key=${entry.mapId ?? index} zone="autopilot-stat-maps"
+            width=${columns - Math.floor(columns / 2) - 1} selected=${index === selectedMap}
+            hint=${line} onClick=${() => setSelectedMap(index)}
+            onWheel=${(delta) => setSelectedMap((value) => Math.max(0, Math.min(mapRows.length - 1, value + delta * 3)))}>
+            ${line}
+          </${Selectable}>`;
+        }) : html`<${Selectable} zone="autopilot-stat-maps" width=${columns - Math.floor(columns / 2) - 1} selected dimColor>暂无地图统计</${Selectable}>`}
+      </${Box}>
+    </${Panel}>
   </${Box}>`;
 }
 
-function SettingsPanel({ config, terminalRows = 24 }) {
+function SettingsPanel({ config, columns, rows }) {
   const groups = configGroups(config);
-  const [selectedGroup, setSelectedGroup] = useState(0);
-  const [selectedField, setSelectedField] = useState(0);
+  const [selectedGroup, setSelectedGroup] = useScreenCursor('settings-group', 0);
+  const [selectedField, setSelectedField] = useScreenCursor('settings-field', 0);
   const group = groups[selectedGroup];
-  const rows = group ? flattenConfig(group.value) : [];
-  const capacity = Math.max(1, terminalRows - 4);
-  const window = useListWindow(rows.length, selectedField, capacity);
-
-  function changeGroup(delta) {
-    setSelectedGroup((value) => Math.max(0, Math.min(groups.length - 1, value + delta)));
+  const fields = group ? flattenConfig(group.value) : [];
+  const groupCapacity = Math.max(1, rows - 3);
+  const fieldCapacity = Math.max(1, rows - 3);
+  const groupWindow = useListWindow(groups.length, selectedGroup, groupCapacity);
+  const fieldWindow = useListWindow(fields.length, selectedField, fieldCapacity);
+  useFocusZone('autopilot-settings-groups', { main: true, order: 0, onKey: (_input, key) => {
+    const next = listMove(selectedGroup, groups.length, key, groupCapacity);
+    if (next === undefined) return false;
+    setSelectedGroup(next);
     setSelectedField(0);
-  }
-
-  useScreenInput((input, key) => {
-    if (input === 'n' || key.pageDown) changeGroup(1);
-    else if (input === 'p' || key.pageUp) changeGroup(-1);
-    else if (input === 'j' || key.downArrow) setSelectedField((value) => Math.min(Math.max(0, rows.length - 1), value + 1));
-    else if (input === 'k' || key.upArrow) setSelectedField((value) => Math.max(0, value - 1));
-    else if (key.home) setSelectedField(0);
-    else if (key.end) setSelectedField(Math.max(0, rows.length - 1));
-    else return false;
     return true;
-  });
-  return html`<${Box} flexDirection="column" flexGrow=${1}>
-    <${Text} dimColor>分组 ${groups.length ? `${selectedGroup + 1}/${groups.length}` : '0/0'} · ${group?.label || '无配置分组'}</${Text}>
-    <${MouseTarget} flexDirection="column" flexGrow=${1} onWheel=${(delta) => setSelectedField((value) => Math.max(0, Math.min(rows.length - 1, value + delta)))}>
-      ${rows.slice(window.start, window.end).map((row, offset) => {
-        const index = window.start + offset;
-        return html`<${MouseTarget} key=${`${row.label}-${index}`} onClick=${() => index === selectedField ? null : setSelectedField(index)}>
-          <${Text} inverse=${index === selectedField} wrap="truncate-end">${index === selectedField ? '› ' : '  '}${row.label}　${row.value}</${Text}>
-        </${MouseTarget}>`;
-      })}
-      ${!rows.length ? html`<${Text} dimColor>暂无配置</${Text}>` : null}
-    </${MouseTarget}>
-    <${Text} dimColor>${rows.length ? `${selectedField + 1}/${rows.length}` : '0/0'} · 只读配置</${Text}>
+  } });
+  useFocusZone('autopilot-settings-fields', { order: 1, onKey: (_input, key) => {
+    const next = listMove(selectedField, fields.length, key, fieldCapacity);
+    if (next === undefined) return false;
+    setSelectedField(next);
+    return true;
+  } });
+  const firstWidth = Math.max(22, Math.floor(columns * 0.34));
+  return html`<${Box} flexDirection="row" width=${columns} height=${rows}>
+    <${Panel} title=${`分组 ${groups.length ? `${selectedGroup + 1}/${groups.length}` : '0/0'}`}
+      zone="autopilot-settings-groups" columns=${firstWidth} rows=${rows} joinTop joinRight joinBottom>
+      <${Box} flexDirection="column">
+        ${groups.slice(groupWindow.start, groupWindow.end).map((entry, offset) => {
+          const index = groupWindow.start + offset;
+          return html`<${Selectable} key=${entry.key} zone="autopilot-settings-groups" width=${firstWidth - 2}
+            selected=${index === selectedGroup} hint=${entry.label} onClick=${() => { setSelectedGroup(index); setSelectedField(0); }}
+            onWheel=${(delta) => {
+              setSelectedGroup((value) => Math.max(0, Math.min(groups.length - 1, value + delta * 3)));
+              setSelectedField(0);
+            }}>
+            ${entry.label}
+          </${Selectable}>`;
+        })}
+      </${Box}>
+    </${Panel}>
+    <${Panel} title=${group?.label || '只读配置'} zone="autopilot-settings-fields"
+      columns=${columns - firstWidth} rows=${rows} joinTop joinLeft joinBottom>
+      <${Box} flexDirection="column" flexGrow=${1}>
+        ${fields.length ? fields.slice(fieldWindow.start, fieldWindow.end).map((entry, offset) => {
+          const index = fieldWindow.start + offset;
+          const value = truncateDisplay(`${entry.label}　${entry.value}`, columns - firstWidth - 3);
+          return html`<${Selectable} key=${`${entry.label}-${index}`} zone="autopilot-settings-fields"
+            width=${columns - firstWidth - 1} selected=${index === selectedField} hint={value}
+            onClick=${() => setSelectedField(index)}
+            onWheel=${(delta) => setSelectedField((current) => Math.max(0, Math.min(fields.length - 1, current + delta * 3)))}>
+            ${value}
+          </${Selectable}>`;
+        }) : html`<${Selectable} zone="autopilot-settings-fields" width=${columns - firstWidth - 1} selected dimColor>暂无配置</${Selectable}>`}
+      </${Box}>
+      <${Text} dimColor>${`只读配置　${fields.length ? `${selectedField + 1}/${fields.length}` : '0/0'}`}</${Text}>
+    </${Panel}>
   </${Box}>`;
 }
 
@@ -389,52 +488,47 @@ export function actions(model = {}, status = model.status) {
 
 export function AutopilotScreen({ model = {}, status, params = {}, columns = 80, rows = 24,
   onCommand = () => {}, onNavigate = () => {}, onToast = () => {} }) {
-  const [section, setSection] = useState('status');
-  const editingLogRef = useRef(false);
+  const [section, setSection] = useScreenCursor('section', 'status');
   const liveStatus = status || model.status || {};
   const enabled = Boolean(liveStatus.enabled ?? model.enabled);
   const currentIndex = SECTIONS.findIndex(([id]) => id === section);
   const sectionLabel = SECTIONS[currentIndex]?.[1] || '状态';
-  const hintsBySection = {
-    status: [['Space', enabled ? '暂停托管' : '开始托管'], ['s', '停止战斗']],
-    log: [['↑↓', '选择'], ['n/PgDn', '更早'], ['p/PgUp', '更新'], ['h', '最新'], ['/', '筛选'], ['l', '级别']],
-    plan: [['↑↓', '选择'], ['n/PgDn', '下一页'], ['p/PgUp', '上一页']],
-    statistics: [['↑↓', '选择地图'], ['n/PgDn', '下一页'], ['p/PgUp', '上一页']],
-    settings: [['↑↓', '选择字段'], ['n/PgDn', '下一组'], ['p/PgUp', '上一组']],
-  };
-  useScreenKeys([...(hintsBySection[section] || []), ['1-5', '切换面板']]);
-
+  const screenActions = actions(model, liveStatus).map((entry) => ({
+    ...entry,
+    run: () => { void onCommand(entry.name, entry.args); },
+  }));
+  useScreenActions(screenActions);
   useScreenInput((input, key) => {
-    if (section === 'log' && editingLogRef.current) return false;
     if (/^[1-5]$/.test(input)) {
       setSection(SECTIONS[Number(input) - 1][0]);
       return true;
     }
-    if (input === ' ' || key.space) {
-      const action = enabled ? 'pause' : 'start';
-      void onCommand(action, {});
-      return true;
-    } else if (input === 's') {
-      void onCommand('stopBattle', {});
+    if (section === 'log' && input === 'l' && !key.ctrl && !key.meta) {
+      const level = params?.level || 'all';
+      const next = level === 'all' ? 'notice' : level === 'notice' ? 'warning' : 'all';
+      onNavigate('autopilot', { cursor: null, query: params?.query || '', level: next });
       return true;
     }
     return false;
   });
 
-  let panel;
-  if (section === 'status') panel = html`<${StatusPanel} model=${model} status=${liveStatus} />`;
-  else if (section === 'log') panel = html`<${LogPanel} model=${model} params=${params} onNavigate=${onNavigate}
-    editingRef=${editingLogRef} columns=${columns} rows=${rows} />`;
-  else if (section === 'plan') panel = html`<${PlanPanel} plan=${model.plan} terminalRows=${rows} />`;
-  else if (section === 'statistics') panel = html`<${StatisticsPanel} statistics=${model.statistics} rows=${rows} />`;
-  else panel = html`<${SettingsPanel} config=${model.config} terminalRows=${rows} />`;
+  const contentRows = Math.max(2, rows - 2);
+  let content;
+  if (section === 'status') content = html`<${StatusPanel} model=${model} status=${liveStatus} columns=${columns} rows=${contentRows} />`;
+  else if (section === 'log') content = html`<${LogPanel} model=${model} params=${params} onNavigate=${onNavigate}
+    columns=${columns} rows=${contentRows} />`;
+  else if (section === 'plan') content = html`<${PlanPanel} plan=${model.plan} columns=${columns} rows=${contentRows} />`;
+  else if (section === 'statistics') content = html`<${StatisticsPanel} statistics=${model.statistics} columns=${columns} rows=${contentRows} />`;
+  else content = html`<${SettingsPanel} config=${model.config} columns=${columns} rows=${contentRows} />`;
 
-  return html`<${Box} flexDirection="column" width="100%" flexGrow=${1}>
-    <${ScreenHeader} title="托管" context=${sectionLabel} />
-    <${SubTabs} labels=${SECTIONS.map(([, label]) => label)} active=${currentIndex}
-      onSelect=${(index) => setSection(SECTIONS[index][0])} columns=${columns} />
-    <${Box} flexDirection="column" flexGrow=${1}>
-      ${panel}
+  return html`<${Box} flexDirection="column" width=${columns} height=${rows}>
+    <${Panel} title=${`托管 · ${sectionLabel}`} zone="autopilot-sections" columns=${columns} rows=${2} joinTop joinBottom>
+      <${SubTabs} labels=${SECTIONS.map(([, label]) => label)} active=${currentIndex}
+        onSelect=${(index) => setSection(SECTIONS[index][0])} columns=${columns - 2}
+        zone="autopilot-sections" order=${-100} />
+    </${Panel}>
+    <${Box} flexDirection="column" height=${contentRows}>
+      ${content}
     </${Box}>
   </${Box}>`;
 }

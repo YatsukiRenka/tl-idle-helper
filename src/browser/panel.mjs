@@ -468,6 +468,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
           const b = e.target.closest('button');
           if (!b) return;
           const action = b.dataset.action;
+          if (action === 'cliLoginCode') { location.href = '/?tl-cli=code'; return; }
           if (action === 'tradeTab' || action === 'tradeSelect') {
             this.selectTrade(action, b);
             return;
@@ -1355,6 +1356,14 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
       buildPage(status, s) {
         const f = (l, p, o) => this.field(l, p, o);
         const g = (title, content, first = false, options = {}) => this.sectionHTML(title, content, first, options);
+        const hasHandoffParameter = (value) => /(?:^|[?&])(?:tl-cli|ticket)(?:=|&|$)/u.test(String(value || ''));
+        const hashQuery = typeof location === 'undefined' ? '' : (location.hash || '').split('?').slice(1).join('?');
+        const loginHandoff = typeof location !== 'undefined' &&
+          (hasHandoffParameter(location.search) || hasHandoffParameter(hashQuery)) ||
+          typeof document !== 'undefined' && typeof document.querySelector === 'function' &&
+          Boolean(document.querySelector('[data-tl-cli-login-code]'));
+        const loginCodeButton = loginHandoff ? '' :
+          '<button type="button" class="btn" data-action="cliLoginCode">命令行登录码</button>';
         let html = '';
         if (this.section === 'stats') {
           html = this.statsHTML(status.stats, s?.maps, status);
@@ -1676,7 +1685,8 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             g('配置', this.help(HELP.json) + '<input class="config-file" type="file" accept=".json" hidden>' +
             '<div class="info-bar tone-err" role="alert"><span aria-hidden="true">!</span><span class="error"></span></div><div class="actions">' +
             [['importConfig', '导入配置文件'], ['export', '导出精简配置'], ['exportFull', '导出全量配置'], ['reset', '重置配置'], ['diagnostics', '导出诊断']]
-              .map(([action, label]) => '<button type="button" class="btn" data-action="' + action + '">' + label + '</button>').join('') + '</div>') +
+              .map(([action, label]) => '<button type="button" class="btn" data-action="' + action + '">' + label + '</button>').join('') +
+            loginCodeButton + '</div>') +
             g('浏览器数据库', f('使用浏览器数据库保存日志', 'storage.indexedDB') +
             '<div class="database-data">' + this.databaseHTML() + '</div><button type="button" class="btn" data-action="clearDatabase">清理数据库</button>') +
             g('伪装', f('开启伪装', 'disguise.enabled') +

@@ -8,13 +8,13 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { addAccount, assertUniqueAccounts, findAccount, readAccounts, removeAccount, selectAccount, setAccount } from '../node/accounts.mjs';
 import { resolveHome } from '../node/home.mjs';
-import { receiveLinuxDoLogin } from './linuxdo.mjs';
+import { LINUXDO_USERSCRIPT_URL, receiveLinuxDoLogin } from './linuxdo.mjs';
 import { createSupervisor } from './supervisor.mjs';
 
 const packageFile = fileURLToPath(new URL('../../package.json', import.meta.url));
 const cliVersion = JSON.parse(readFileSync(packageFile, 'utf8')).version || '0.0.0';
 const sites = new Set(['tl', 'tl2', 'tl3']);
-const optionNames = ['help', 'version', 'site', 'username', 'name', 'yes', 'purge', 'autostart', 'relogin-after', 'linuxdo'];
+const optionNames = ['help', 'version', 'site', 'username', 'name', 'yes', 'purge', 'autostart', 'relogin-after', 'linuxdo', 'no-browser'];
 
 export function helpText() {
   return `TL挂机助手 CLI ${cliVersion}
@@ -23,14 +23,14 @@ export function helpText() {
   tl
   tl accounts list
   tl accounts add [--site tl|tl2|tl3] [--username 账号] [--name 显示名] [--relogin-after 分钟]
-  tl accounts add --linuxdo [--site tl|tl2|tl3] [--name 显示名]
+  tl accounts add --linuxdo [--site tl|tl2|tl3] [--name 显示名] [--no-browser]
   tl accounts set <名称|id> [--name 显示名] [--autostart on|off] [--relogin-after 分钟]
   tl accounts remove <名称|id> [--yes] [--purge]
   tl run [名称|id ...]
   tl --version
   tl --help
 
-密码登录通过隐藏输入或标准输入读取密码，linux.do 登录通过油猴脚本交接。账号密码以明文保存在本机配置目录。`;
+密码登录通过隐藏输入或标准输入读取密码，linux.do 登录通过油猴脚本获取登录码。没有浏览器时可粘贴登录码。账号密码以明文保存在本机配置目录。`;
 }
 
 function parseCommandLine(args) {
@@ -50,6 +50,7 @@ function parseCommandLine(args) {
         autostart: { type: 'string' },
         'relogin-after': { type: 'string' },
         linuxdo: { type: 'boolean' },
+        'no-browser': { type: 'boolean' },
       },
     });
   } catch (error) {
@@ -96,6 +97,36 @@ async function askVisible(query, input, output) {
   } finally {
     reader.close();
   }
+}
+
+async function askAbortable(query, input, output, signal) {
+  if (signal?.aborted) throw new Error('已取消');
+  const reader = createInterface({ input, output, terminal: Boolean(input.isTTY) });
+  output.write(input.isTTY ? query : `${query}\n`);
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener('abort', onAbort);
+      reader.off('line', onLine);
+      reader.off('close', onClose);
+      reader.close();
+      if (error) reject(error);
+      else resolve(value);
+    };
+    const onLine = (line) => finish(null, line);
+    const onClose = () => finish(new Error('标准输入已结束'));
+    const onAbort = () => finish(new Error('已取消'));
+    reader.once('line', onLine);
+    reader.once('close', onClose);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function readLoginCode(io, signal) {
+  const query = '请在游戏页面打开上方地址获取登录码，或直接粘贴登录码：';
+  return askAbortable(query, io.stdin, io.stdin.isTTY ? io.stdout : io.stderr, signal);
 }
 
 async function askHidden(query, input, output) {
@@ -195,7 +226,7 @@ function reloginAfter(values) {
 }
 
 async function addAccountCommand(home, values, io, linuxDoLogin) {
-  rejectUnexpectedOptions(values, new Set(['site', 'username', 'name', 'relogin-after', 'linuxdo']));
+  rejectUnexpectedOptions(values, new Set(['site', 'username', 'name', 'relogin-after', 'linuxdo', 'no-browser']));
   const reloginAfterRevokeMinutes = reloginAfter(values);
   if (values.linuxdo && values.username !== undefined) throw new Error('--linuxdo 不能与 --username 同时使用');
   io.stdout.write('账号密码以明文保存在本机配置目录。\n');
@@ -204,14 +235,30 @@ async function addAccountCommand(home, values, io, linuxDoLogin) {
     const site = (values.site ?? 'tl').trim().toLowerCase();
     if (!sites.has(site)) throw new Error('站点必须是 tl、tl2 或 tl3');
     if (/[\r\n]/.test(values.name ?? '')) throw new Error('显示名不能包含换行');
-    account = await linuxDoLogin({
+    const login = await linuxDoLogin({
       site,
-      onAddress: (url) => io.stdout.write(`请在浏览器中打开 ${url}\n`),
-      saveCredentials: (credentials) => addAccount(home, {
-        ...credentials, site, name: values.name, linuxdo: true, reloginAfterRevokeMinutes,
-      }),
+      env: io.env,
+      noBrowser: Boolean(values['no-browser']),
+      readCode: (signal) => readLoginCode(io, signal),
+      onCodeAddress: (url) => io.stdout.write(`请在游戏站点打开 ${url}，获取并粘贴登录码。\n油猴脚本安装或更新地址：${LINUXDO_USERSCRIPT_URL}\n`),
+      onAddress: (url) => io.stdout.write(`本机浏览器自动交接地址 ${url}\n`),
+      saveCredentials: async (credentials) => {
+        const loginSite = credentials.site || site;
+        const saved = await addAccount(home, {
+          ...credentials, site: loginSite, name: values.name, linuxdo: true, reloginAfterRevokeMinutes,
+        }, { reportPasswordChange: true });
+        const message = saved.passwordChanged === null ? '已保存账号'
+          : saved.passwordChanged ? '已更新账号（密码与上次不同）' : '已更新账号（密码未变）';
+        return { account: saved.account, message };
+      },
     });
+    account = login?.account || login;
+    if (login?.message) {
+      io.stdout.write(`${login.message} ${accountLabel(account)}：${account.site} ${account.username}\n`);
+      return;
+    }
   } else {
+    if (values['no-browser'] !== undefined) throw new Error('--no-browser 只能与 --linuxdo 一起使用');
     const input = await collectAccountInput(values, io);
     account = await addAccount(home, { ...input, reloginAfterRevokeMinutes });
   }

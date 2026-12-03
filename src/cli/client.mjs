@@ -30,22 +30,46 @@ function readPreferences(file) {
   }
 }
 
+function publicLogEntry(account, entry) {
+  return {
+    at: entry.at,
+    time: entry.time,
+    role: entry.role,
+    level: entry.level,
+    text: workerError(account, entry.text),
+  };
+}
+
+function mergeLogEntries(account, previous, incoming) {
+  const entries = new Map();
+  for (const raw of [...previous, ...incoming]) {
+    if (!raw || typeof raw !== 'object') continue;
+    const entry = publicLogEntry(account, raw);
+    const key = JSON.stringify([entry.role, entry.at, entry.time, entry.level, entry.text]);
+    entries.set(key, entry);
+  }
+  return [...entries.values()]
+    .sort((left, right) => Number(left.at) - Number(right.at))
+    .slice(-100);
+}
+
 export async function runClient(accounts, home, io, { linuxDoLogin, spawnWorker, renderClient = render } = {}) {
   const preferencesFile = path.join(home, 'cli.json');
   const preferences = readPreferences(preferencesFile);
+  let showLog = preferences.showLog !== false;
   const lastRole = accounts.find((account) => account.id === preferences.lastRoleId) || accounts[0];
   const terminal = createTerminalMouse(io.stdin, io.stdout);
   let screen = 'battle', screenParams = {}, selectedRoleId = lastRole?.id ?? null;
   let stopping = false;
   const roles = new Map(accounts.map((account) => [
-    account.id, { account: publicAccount(account), status: null, models: {}, error: null },
+    account.id, { account: publicAccount(account), status: null, models: {}, logs: [], error: null },
   ]));
   const pending = new Map(), subscribers = new Set();
   const abort = new AbortController();
   let current = snapshot();
 
   function snapshot() {
-    return { roles: [...roles.values()], selectedRoleId, screen, screenParams };
+    return { roles: [...roles.values()], selectedRoleId, screen, screenParams, showLog };
   }
 
   function publish() {
@@ -77,12 +101,13 @@ export async function runClient(accounts, home, io, { linuxDoLogin, spawnWorker,
       const role = roles.get(id);
       if (message?.type === 'status') {
         update(id, { status: message.status, error: message.status.connection.state === 'online' ? null : role.error });
+      } else if (message?.type === 'log' && message.entry) {
+        update(id, { logs: mergeLogEntries(account, role.logs || [], [message.entry]) });
+      } else if (message?.type === 'logs' && Array.isArray(message.entries)) {
+        update(id, { logs: mergeLogEntries(account, role.logs || [], message.entries) });
       } else if (message?.type === 'view' && id === selectedRoleId && message.screen === screen) {
         const model = message.model || {};
-        const display = screen === 'battle' && !Array.isArray(model.logHistory)
-          ? { ...model, logHistory: [...(role.models.battle?.logHistory || []), ...(model.logs || [])].slice(-100) }
-          : model;
-        update(id, { models: { ...role.models, [screen]: display } });
+        update(id, { models: { ...role.models, [screen]: model } });
       } else if (message?.type === 'reply') {
         const entry = pending.get(message.id);
         if (!entry || entry.roleId !== id) return;
@@ -137,20 +162,34 @@ export async function runClient(accounts, home, io, { linuxDoLogin, spawnWorker,
   async function onAddAccount(values, options = {}) {
     if (stopping) throw new Error('正在退出');
     const signal = options.signal ? AbortSignal.any([options.signal, abort.signal]) : abort.signal;
-    let account;
+    let account, message;
     try {
       account = values.linuxdo
         ? await linuxDoLogin({
-          site: values.site, signal, onAddress: options.onAddress,
-          saveCredentials: (credentials) => {
+          site: values.site, code: values.code, readCode: options.readCode,
+          noBrowser: options.noBrowser, signal, onAddress: options.onAddress,
+          onCodeAddress: options.onCodeAddress,
+          saveCredentials: async (credentials) => {
             if (signal.aborted || stopping) throw new Error('添加账号已取消');
-            return addAccount(home, {
-              ...credentials, site: values.site, name: values.name?.trim(), linuxdo: true,
-            });
+            const site = credentials.site || values.site;
+            const saved = await addAccount(home, {
+              ...credentials, site, name: values.name?.trim(), linuxdo: true,
+            }, { reportPasswordChange: true, signal });
+            if (saved.passwordChanged !== null) {
+              return {
+                account: saved.account,
+                message: `已更新账号（密码${saved.passwordChanged ? '与上次不同' : '未变'}）`,
+              };
+            }
+            return { account: saved.account, message: '' };
           },
         })
         : await addAccount(home, { ...values, username: values.username?.trim(), name: values.name?.trim() });
       if (signal.aborted || stopping) throw new Error('添加账号已取消');
+      if (values.linuxdo && account && typeof account === 'object' && 'account' in account) {
+        message = account.message;
+        account = account.account;
+      }
     } catch (error) {
       throw new Error(workerError(values, error.message));
     }
@@ -163,7 +202,15 @@ export async function runClient(accounts, home, io, { linuxDoLogin, spawnWorker,
         void sendRequest(account.id, { type: 'command', name: 'relogin', args: {} }).catch(() => {});
       }
     }
-    return accountView;
+    return message ? { ...accountView, message } : accountView;
+  }
+
+  function onToggleLog(nextValue) {
+    const next = Boolean(nextValue);
+    atomicWriteSync(preferencesFile, `${JSON.stringify({ ...preferences, showLog: next })}\n`);
+    preferences.showLog = next;
+    showLog = next;
+    publish();
   }
 
   function stop(code = 0) {
@@ -180,7 +227,7 @@ export async function runClient(accounts, home, io, { linuxDoLogin, spawnWorker,
   };
   const getSnapshot = () => current;
   const callbacks = {
-    onSelectRole, onNavigate, onAddAccount,
+    onSelectRole, onNavigate, onAddAccount, onToggleLog,
     mouse: terminal.mouse,
     onInput: (id) => supervisor.send(id, { type: 'input' }),
     onAction: (id, { name, args }) => sendRequest(id, { type: 'action', name, args }),
@@ -206,6 +253,7 @@ export async function runClient(accounts, home, io, { linuxDoLogin, spawnWorker,
     instance = renderClient(html`<${Session} />`, {
       stdin: terminal.stdin, stdout: io.stdout, stderr: io.stderr,
       interactive: true, alternateScreen: true, exitOnCtrlC: false, incrementalRendering: true,
+      maxFps: 30,
     });
     terminalExit = instance.waitUntilExit();
     for (const account of accounts) supervisor.add(account);

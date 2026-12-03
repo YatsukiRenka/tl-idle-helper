@@ -1,84 +1,120 @@
 import React from 'react';
 import { Box, Text } from 'ink';
 import htm from 'htm';
-import { MouseTarget, ScreenHeader } from './ui-layout.mjs';
+import { MouseTarget, Panel, Selectable } from './ui-layout.mjs';
+import { linuxDoCodeAddress } from './linuxdo.mjs';
 
 const html = htm.bind(React.createElement);
+const USERSCRIPT_PAGE = 'https://greasyfork.org/zh-CN/scripts/606230';
 
-function Card({ title, context, children }) {
-  return html`<${Box} flexDirection="column" flexGrow=${1}>
-    <${ScreenHeader} title=${title} context=${context} />
-    ${children}
-  </${Box}>`;
+export function helpRows(overlay) {
+  return [
+    'Tab / Shift+Tab 切焦点　[ / ] 切屏　, / . 切角色',
+    'Ctrl+T 托管　Ctrl+P 命令　Ctrl+L 日志　? 帮助　Esc 返回',
+    'Ctrl+C 关闭窗口或双按退出　Ctrl+Q 双按退出',
+    '↑/↓ 移动列表　←/→ 移动页签或技能　Enter 操作　PgUp/PgDn 翻页',
+    'Home/End 跳转列表　鼠标悬停查看操作　右键打开行菜单',
+    '滚轮滚动列表　Shift+拖动 选择终端文字',
+    ...overlay.actions.map(([key, label]) => `${key || 'Enter'} ${label}`),
+  ];
 }
 
-export function UiOverlay({ overlay, onRow, onWheel }) {
+export function UiOverlay({ overlay, columns, rows, joinBottom, wide, onRow, onWheel, onKey }) {
   if (!overlay) return null;
+  const width = columns - 2;
+  const card = (title, children) => html`<${Panel} title=${title} columns=${columns} rows=${rows}
+    joinTop joinBottom=${joinBottom} bottomLeftGlyph=${wide ? '┴' : undefined} active>${children}</${Panel}>`;
+  const hints = (value) => html`<${Text} dimColor wrap="truncate-end">${value}</${Text}>`;
 
   if (overlay.type === 'palette') {
-    return html`<${Card} title="命令面板" context=${overlay.entries.length ? `${overlay.selected + 1}/${overlay.allEntries.length}` : '0/0'}>
-      <${Text}>⌕ ${overlay.query || '搜索页面或当前页面操作'}</${Text}>
+    const listFocus = overlay.focus === 'list';
+    const position = overlay.entries.length ? `${overlay.selected + 1}/${overlay.matchCount}` : '0/0';
+    return html`<${React.Fragment}>
+    <${Panel} title="命令面板" columns=${columns} rows=${2} joinTop joinBottom active=${!listFocus}>
+      <${Selectable} width=${width} selected=${!listFocus} hint="编辑搜索" onClick=${() => onRow('query')}>
+        ${`⌕ ${overlay.query || '搜索页面或当前页面操作'}`}
+      </${Selectable}>
+    </${Panel}>
+    <${Panel} title=${`命令 ${position}`} columns=${columns} rows=${rows - 2} joinTop joinBottom=${joinBottom}
+      bottomLeftGlyph=${wide ? '┴' : undefined} active=${listFocus}>
+      ${hints('Tab 焦点　↑/↓ 选择　Enter 执行　Esc 关闭　[ / ] 切屏　, / . 切角色')}
       <${MouseTarget} flexDirection="column" flexGrow=${1} onWheel=${onWheel}>
         ${overlay.entries.length ? overlay.entries.map((entry, index) => {
-          const position = index + (overlay.offset || 0);
-          const selected = position === overlay.selected;
-          return html`<${MouseTarget} key=${entry.id} onClick=${() => onRow(position)}>
-            <${Text} inverse=${selected} wrap="truncate-end">
-              ${selected ? '›' : ' '} ${entry.label}${entry.key ? `  ${entry.key}` : ''}${entry.kind === 'screen' ? '  页面' : ''}
-            </${Text}>
-          </${MouseTarget}>`;
+          const row = index + overlay.offset;
+          const selected = row === overlay.selected;
+          const label = `${selected ? '›' : ' '} ${entry.label}${entry.key ? `  ${entry.key}` : ''}${entry.kind === 'screen' ? '  页面' : ''}`;
+          return html`<${Selectable} key=${entry.id} width=${width} selected=${selected && listFocus} active=${selected}
+            dimColor=${Boolean(entry.reason)} hint=${entry.reason || `执行 ${entry.label}`} onClick=${() => onRow(row)}>
+            ${label}
+          </${Selectable}>`;
         }) : html`<${Text}>没有匹配项</${Text}>`}
       </${MouseTarget}>
-    </${Card}>`;
+    </${Panel}>
+    </${React.Fragment}>`;
   }
 
   if (overlay.type === 'help') {
-    return html`<${Card} title="帮助" context=${overlay.screenLabel}>
-      <${Text}>Tab / Shift+Tab 切页　, / . 切角色</${Text}>
-      <${Text}>Ctrl+T 托管　Ctrl+P 命令　? 帮助　Esc 返回</${Text}>
-      <${Text}>Ctrl+C 关闭窗口或双按退出　Ctrl+Q 双按退出</${Text}>
-      <${Text}>↑/↓ 或 j/k 移动　PgUp/PgDn 翻页　Home/End 跳转　/ 筛选</${Text}>
-      <${Text}>Shift+拖动 选择终端文字</${Text}>
-      ${overlay.actions.map(([key, label]) => html`<${Text} key=${key}>${key} ${label}</${Text}>`)}
-    </${Card}>`;
+    const lines = helpRows(overlay);
+    const size = Math.max(1, rows - (joinBottom ? 2 : 3));
+    const cursor = overlay.selected ?? 0;
+    const start = Math.max(0, Math.min(lines.length - size, cursor - size + 1));
+    return card(`帮助 · ${overlay.screenLabel}`, html`<${React.Fragment}>
+      <${MouseTarget} flexDirection="column" onWheel=${onWheel}>
+        ${lines.slice(start, start + size).map((line, index) => html`
+          <${Selectable} key=${line} width=${width} selected=${index + start === cursor}>${line}</${Selectable}>`)}
+      </${MouseTarget}>
+      ${hints('↑/↓ 滚动　Esc 关闭')}
+    </${React.Fragment}>`);
   }
 
   if (overlay.type === 'confirm') {
-    return html`<${Card} title=${overlay.title || '请确认'}>
+    const cancel = overlay.selected === 1;
+    return card(overlay.title || '请确认', html`<${React.Fragment}>
       <${Text}>${overlay.text}</${Text}>
-    </${Card}>`;
+      <${Box} gap=${1}>
+        <${Selectable} selected=${!cancel} onClick=${() => onRow(0)}>［Enter 确认］</${Selectable}>
+        <${Selectable} selected=${cancel} onClick=${() => onKey('', { escape: true })}>［Esc 取消］</${Selectable}>
+      </${Box}>
+    </${React.Fragment}>`);
   }
 
   if (overlay.type === 'input') {
-    return html`<${Card} title=${overlay.input.title || '输入'}>
+    return card(overlay.input.title || '输入', html`<${React.Fragment}>
       <${Text}>${overlay.input.label || '内容'}</${Text}>
-      <${Text} color="green">${overlay.value || ' '}</${Text}>
+      <${Selectable} selected width=${width}>${overlay.value || ' '}</${Selectable}>
       ${overlay.error ? html`<${Text} color="yellow">${overlay.error}</${Text}>` : null}
-    </${Card}>`;
+      ${hints('Enter 确认　Esc 取消')}
+    </${React.Fragment}>`);
   }
 
   if (overlay.type === 'addAccount') {
-    const { values, field, linuxdo, busy, error, address, passwordLength } = overlay;
+    const { values, field, linuxdo, busy, waitingCode, error, address, codeAddress, passwordLength } = overlay;
     const fields = [
       ['mode', '登录方式', linuxdo ? 'linux.do' : '账号密码'],
       ['site', '站点', values.site],
-      ...(linuxdo ? [] : [
+      ...(linuxdo ? [['code', '登录码', values.code ? '•'.repeat(Math.min(30, values.code.length)) : '粘贴 <站点>:<ticket>']] : [
         ['username', '账号', values.username],
         ['password', '密码', '•'.repeat(passwordLength)],
       ]),
       ['name', '显示名', values.name],
     ];
-    return html`<${Card} title="添加账号">
-      <${Text} dimColor>账号密码以明文保存在本机配置目录。</${Text}>
-      ${fields.map(([id, label, value]) => html`<${MouseTarget} key=${id} onClick=${() => onRow(id)}>
-        <${Text} inverse=${field === id} wrap="truncate-end">${field === id ? '› ' : '  '}${label}：${value || ' '}</${Text}>
-      </${MouseTarget}>`)}
-      ${field === 'site' ? html`<${Text} dimColor>1 tl　2 tl2　3 tl3</${Text}>` : null}
-      ${field === 'mode' ? html`<${Text} dimColor>1 账号密码　2 linux.do</${Text}>` : null}
-      ${address ? html`<${Text}>等待浏览器登录：${address}</${Text}>` : null}
-      ${busy ? html`<${Text} color="yellow">正在等待登录结果…</${Text}>` : null}
-      ${error ? html`<${Text} color="yellow">${error}</${Text}>` : null}
-    </${Card}>`;
+    return card('添加账号', html`<${React.Fragment}>
+      ${hints('账号密码以明文保存在本机配置目录。')}
+      ${fields.map(([id, label, value]) => html`<${Selectable} key=${id} width=${width} selected=${field === id}
+        hint=${`编辑${label}`} onClick=${!busy ? () => onRow(id) : undefined}>
+        ${`${field === id ? '› ' : '  '}${label}：${value || ' '}`}
+      </${Selectable}>`)}
+      ${field === 'site' && !busy ? hints('←/→ 或 1 tl　2 tl2　3 tl3') : null}
+      ${field === 'mode' ? hints('←/→ 或 1 账号密码　2 linux.do') : null}
+      ${linuxdo ? html`<${React.Fragment}>
+        <${Text} wrap="truncate-end">${`登录码地址：${codeAddress || linuxDoCodeAddress(values.site)}`}</${Text}>
+        ${hints(`浏览器需要新版用户脚本 ${USERSCRIPT_PAGE}`)}
+        ${address ? html`<${Text} wrap="truncate-end">${`本机浏览器地址：${address}`}</${Text}>` : null}
+      </${React.Fragment}>` : null}
+      ${busy ? html`<${Text} color="yellow" wrap="truncate-end">${waitingCode ? '正在等待登录结果… 粘贴登录码后按 Enter' : '正在等待登录结果…'}</${Text}>` : null}
+      ${error ? html`<${Text} color="yellow" wrap="truncate-end">${error}</${Text}>` : null}
+      ${hints(busy ? 'Esc 取消' : 'Tab 或 ↑/↓ 选择字段　Enter 下一项 / 提交　Esc 取消')}
+    </${React.Fragment}>`);
   }
 
   return null;

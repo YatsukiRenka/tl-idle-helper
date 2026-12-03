@@ -2,7 +2,8 @@ import React, { useState } from 'react';
 import { Box, Text } from 'ink';
 import htm from 'htm';
 import { useScreenInput } from '../ui.mjs';
-import { MouseTarget, ScreenHeader, SubTabs, useListWindow, useScreenKeys } from '../ui-layout.mjs';
+import { MouseTarget, Panel, Selectable, SubTabs, listMove, useFocusZone, useListWindow,
+  useRequestFocus, useRowMenu, useScreenActions, useScreenCursor } from '../ui-layout.mjs';
 import { formatLargeNumber, formatMoney, truncateDisplay } from '../ui-format.mjs';
 
 const html = htm.bind(React.createElement);
@@ -101,12 +102,16 @@ function genderName(value) {
   return '—';
 }
 
-export function CharacterScreen({ model = {}, status, onAction = () => {}, columns = 80, rows = 24 }) {
+export function CharacterScreen({ model = {}, status, onAction = () => {}, onToast = () => {}, columns = 80, rows = 24 }) {
   const worn = model.worn || [];
-  const [selected, setSelected] = useState(0);
+  const [selected, setSelected] = useScreenCursor('role-equipment-row', 0);
+  const [attributeCursor, setAttributeCursor] = useScreenCursor('role-attribute-row', 0);
+  const [detailCursor, setDetailCursor] = useScreenCursor('role-detail-row', 0);
   const [section, setSection] = useState(0);
   const [filter, setFilter] = useState('');
   const [filtering, setFiltering] = useState(false);
+  const requestFocus = useRequestFocus();
+  const openRowMenu = useRowMenu();
   const profile = model.profile || {};
   const attributes = model.attributes || {};
   const filteredWorn = worn.filter((row) =>
@@ -114,7 +119,7 @@ export function CharacterScreen({ model = {}, status, onAction = () => {}, colum
   const index = filteredWorn.length ? Math.min(selected, filteredWorn.length - 1) : 0;
   const selectedRow = filteredWorn[index];
   const item = selectedRow?.item || null;
-  const listCapacity = Math.max(1, rows - 7);
+  const listCapacity = Math.max(1, rows - 5);
   const listWindow = useListWindow(filteredWorn.length, index, listCapacity);
   const visibleWorn = filteredWorn.slice(listWindow.start, listWindow.end);
   const name = profile.nickname || status?.role?.name || '人物';
@@ -123,11 +128,13 @@ export function CharacterScreen({ model = {}, status, onAction = () => {}, colum
 
   function selectSection(next) {
     setSection(next);
-    setSelected(0);
+    requestFocus(next === 0 ? 'role-profile' : 'role-equipment');
   }
 
   function takeOff() {
-    if (item) onAction({ name: 'takeOff', args: { roleEquipId: item.id } });
+    if (!item) return;
+    if (item.locked) return onToast('装备已锁定，请先按住 Shift 左键点击装备解锁');
+    onAction({ name: 'takeOff', args: { roleEquipId: item.id } });
   }
 
   function toggleLock() {
@@ -136,39 +143,16 @@ export function CharacterScreen({ model = {}, status, onAction = () => {}, colum
 
   function selectRow(next) {
     if (next === index) takeOff();
-    else setSelected(next);
+    else {
+      setSelected(next);
+      setDetailCursor(0);
+    }
   }
 
   function moveSelection(delta) {
     setSelected((current) => Math.max(0, Math.min(filteredWorn.length - 1, current + delta)));
+    setDetailCursor(0);
   }
-
-  const screenKeys = section === 0
-    ? [['1-2', '切换页'], ...(model.canLevelUp ? [['U', '升级']] : [])]
-    : [['1-2', '切换页'], ['↑↓', '选择'], ['PgUp/PgDn', '翻页'], ['Enter/u', '卸下'], ['l', '切换锁定']];
-  useScreenKeys(screenKeys);
-
-  useScreenInput((input, key) => {
-    if (filtering) {
-      if (key.return || key.escape) setFiltering(false);
-      else if (key.backspace || key.delete) { setFilter((value) => value.slice(0, -1)); setSelected(0); }
-      else if (input) { setFilter((value) => value + input); setSelected(0); }
-      return true;
-    }
-    if (input === '1') { selectSection(0); return true; }
-    if (input === '2') { selectSection(1); return true; }
-    if (input === '/' && section === 1) { setFiltering(true); setFilter(''); setSelected(0); return true; }
-    if (section === 1 && (key.upArrow || input === 'k')) { moveSelection(-1); return true; }
-    if (section === 1 && (key.downArrow || input === 'j')) { moveSelection(1); return true; }
-    if (section === 1 && key.pageUp) { moveSelection(-listCapacity); return true; }
-    if (section === 1 && key.pageDown) { moveSelection(listCapacity); return true; }
-    if (section === 1 && key.home) { setSelected(0); return true; }
-    if (section === 1 && key.end) { setSelected(filteredWorn.length - 1); return true; }
-    if (section === 0 && input === 'U' && model.canLevelUp) { onAction({ name: 'levelUp', args: {} }); return true; }
-    if (section === 1 && (key.return || input === 'u')) { takeOff(); return true; }
-    if (section === 1 && input === 'l') { toggleLock(); return true; }
-    return false;
-  });
 
   const summary = [
     `性别 ${genderName(profile.gender)}  ·  气血 ${valueText(profile.currentHp)} / ${valueText(profile.maxHp)}`,
@@ -185,55 +169,161 @@ export function CharacterScreen({ model = {}, status, onAction = () => {}, colum
       !['id', 'level', 'upgradeExp'].includes(key) && ATTRIBUTE_NAMES.has(key) &&
       (typeof value === 'number' || typeof value === 'string' || typeof value === 'boolean'))
       .map(([key, value]) => [key, ATTRIBUTE_NAMES.get(key), value]);
-  const half = Math.ceil(attributeRows.length / 2);
-  const middleWidth = Math.floor((columns - 4) / 2);
   const itemStats = itemAttributeLines(item?.attributes);
   const gems = Array.isArray(item?.gems) ? item.gems : [];
   const setName = item?.set?.name || (typeof item?.setBonus === 'string' ? item.setBonus : item?.setBonus?.name);
+  const attributeWindow = useListWindow(attributeRows.length, attributeCursor, Math.max(1, rows - 5));
+  const detailRows = item ? [
+    `${item.name || '未知装备'} · ${item.qualityTag || qualityTag(item.quality)} · Lv${item.level ?? '—'}`,
+    `强化 +${item.enhance ?? 0} · ${item.appraisal ? '已鉴定' : '未鉴定'}`,
+    ...gems.map((slot, index) => gemSlotText(slot, index)),
+    ...(item.inscription ? [`铭刻 ${typeof item.inscription === 'string' ? item.inscription : '已铭刻'}`] : []),
+    ...(setName ? [`套装 ${setName}`] : []),
+    ...itemStats,
+    ...(item.locked ? ['已锁定'] : []),
+  ] : [];
+  const detailWindow = useListWindow(detailRows.length, detailCursor, Math.max(1, rows - 5));
+  const moveEquipment = (input, key) => {
+    const next = listMove(index, filteredWorn.length, key, listCapacity);
+    if (next !== undefined) {
+      setSelected(next);
+      setDetailCursor(0);
+      return true;
+    }
+    if (key.return) {
+      takeOff();
+      return true;
+    }
+    if (key.escape) {
+      setFiltering(false);
+      requestFocus('role-tabs');
+      return true;
+    }
+    if (input === '/') {
+      setFiltering(true);
+      setFilter('');
+      setSelected(0);
+      return true;
+    }
+    return false;
+  };
+  const moveAttributes = (_input, key) => {
+    if (!attributeRows.length) return false;
+    const next = listMove(attributeCursor, attributeRows.length, key, Math.max(1, rows - 5));
+    if (next === undefined) return false;
+    setAttributeCursor(next);
+    return true;
+  };
+  const moveDetails = (_input, key) => {
+    if (!detailRows.length) return false;
+    const next = listMove(detailCursor, detailRows.length, key, Math.max(1, rows - 5));
+    if (next === undefined) return false;
+    setDetailCursor(next);
+    return true;
+  };
+
+  useFocusZone('role-profile', { main: section === 0, enabled: section === 0, order: 0 });
+  useFocusZone('role-attributes', { enabled: section === 0, order: 100, onKey: moveAttributes });
+  useFocusZone('role-equipment', { main: section === 1, enabled: section === 1, order: 0,
+    onKey: filtering ? (input, key) => {
+      if (key.return || key.escape) { setFiltering(false); return true; }
+      if (key.backspace || key.delete) { setFilter((value) => value.slice(0, -1)); setSelected(0); return true; }
+      if (input && !key.ctrl && !key.meta) { setFilter((value) => value + input); setSelected(0); }
+      return true;
+    } : moveEquipment, editing: filtering });
+  useFocusZone('role-detail', { enabled: section === 1, order: 100, onKey: moveDetails });
+
+  const profileActionButtons = model.canLevelUp
+    ? [{ key: 'U', label: '升级', run: () => onAction({ name: 'levelUp', args: {} }) }] : [];
+  const equipmentActionButtons = item ? [
+    { key: 'Enter', label: '卸下', reason: item.locked ? '装备已锁定，请先按住 Shift 左键点击装备解锁' : null, run: takeOff },
+    { key: 'u', label: '卸下', reason: item.locked ? '装备已锁定，请先按住 Shift 左键点击装备解锁' : null, run: takeOff },
+    { key: 'l', label: item.locked ? '解锁' : '锁定', run: toggleLock },
+  ] : [];
+  useScreenActions(section === 0 ? profileActionButtons : equipmentActionButtons);
+
+  useScreenInput((input, key) => {
+    if (filtering) {
+      if (key.return || key.escape) setFiltering(false);
+      else if (key.backspace || key.delete) { setFilter((value) => value.slice(0, -1)); setSelected(0); }
+      else if (input) { setFilter((value) => value + input); setSelected(0); }
+      return true;
+    }
+    if (input === '1') { selectSection(0); return true; }
+    if (input === '2') { selectSection(1); return true; }
+    if (section === 0 && input === 'U' && model.canLevelUp) { onAction({ name: 'levelUp', args: {} }); return true; }
+    if (section === 1 && input === 'u') { takeOff(); return true; }
+    if (section === 1 && input === 'l') { toggleLock(); return true; }
+    return false;
+  });
+  const profilePanelWidth = Math.floor(columns * 0.5);
+  const attributePanelWidth = columns - profilePanelWidth;
+  const equipmentListWidth = Math.floor(columns * 0.5);
+  const equipmentDetailWidth = columns - equipmentListWidth;
+  const panelRows = rows;
+  const visibleAttributes = attributeRows.slice(attributeWindow.start, attributeWindow.end);
+  const visibleDetails = detailRows.slice(detailWindow.start, detailWindow.end);
+  const menuForItem = (rowItem) => [
+    { key: 'u', label: `卸下 ${rowItem?.name || '装备'}`,
+      reason: rowItem?.locked ? '装备已锁定，请先按住 Shift 左键点击装备解锁' : null,
+      run: () => rowItem && onAction({ name: 'takeOff', args: { roleEquipId: rowItem.id } }) },
+    { key: 'l', label: `${rowItem?.locked ? '解锁' : '锁定'} ${rowItem?.name || '装备'}`,
+      run: () => rowItem && onAction({ name: 'setEquipmentLock', args: { roleEquipId: rowItem.id, locked: !rowItem.locked } }) },
+  ];
 
   return html`<${Box} flexDirection="column" flexGrow=${1}>
-    <${ScreenHeader} title="人物" context=${context} />
-    <${SubTabs} labels=${['个人', '穿戴装备']} active=${section} columns=${columns}
-      onSelect=${selectSection} />
-    ${section === 0 ? html`<${Box} flexDirection="column" flexGrow=${1}>
-      ${summary.map((line, index) => html`<${Text} key=${index}>${line}</${Text}>`)}
-      <${Text} bold>属性</${Text}>
-      <${Box} flexDirection="row" gap=${2}>
-        <${Box} flexDirection="column" width="50%">
-          ${attributeRows.slice(0, half).map(([key, label, value]) => html`<${Text} key=${key}>${label}  ${valueText(value)}</${Text}>`)}
-        </${Box}>
-        <${Box} flexDirection="column" width="50%">
-          ${attributeRows.slice(half).map(([key, label, value]) => html`<${Text} key=${key}>${label}  ${valueText(value)}</${Text}>`)}
-        </${Box}>
-      </${Box}>
-      ${model.canLevelUp ? html`<${Text} color="green">可升级</${Text}>` : null}
+    ${section === 0 ? html`<${Box} flexDirection="row" flexGrow=${1}>
+      <${Panel} title=${`人物 · ${name} · 资料`} zone=${['role-profile', 'role-tabs']} columns=${profilePanelWidth} rows=${panelRows} joinTop joinRight joinBottom>
+        <${SubTabs} labels=${['个人', '穿戴装备']} active=${section} columns=${profilePanelWidth - 2} zone="role-tabs"
+          onSelect=${selectSection} />
+        <${Text} dimColor wrap="truncate-end">${truncateDisplay(context, profilePanelWidth - 2)}</${Text}>
+        ${summary.map((line, index) => html`<${Text} key=${index} wrap="truncate-end">${truncateDisplay(line, profilePanelWidth - 2)}</${Text}>`)}
+        ${model.canLevelUp ? html`<${Text} color="green">可升级</${Text}>` : null}
+      </${Panel}>
+      <${Panel} title="属性" zone="role-attributes" columns=${attributePanelWidth} rows=${panelRows} joinTop joinLeft joinBottom>
+        <${MouseTarget} flexDirection="column" flexGrow=${1} onWheel=${(delta) =>
+          setAttributeCursor((value) => Math.max(0, Math.min(attributeRows.length - 1, value + delta * 3)))}>
+          ${visibleAttributes.map(([key, label, value], offset) => {
+            const rowIndex = attributeWindow.start + offset;
+            return html`<${Selectable} key=${key} zone="role-attributes" width=${attributePanelWidth - 2}
+              selected=${rowIndex === attributeCursor} hint=${`${label} ${valueText(value)}`}
+              onClick=${() => setAttributeCursor(rowIndex)}>${`${label}  ${valueText(value)}`}</${Selectable}>`;
+          })}
+        </${MouseTarget}>
+      </${Panel}>
     </${Box}>` : html`<${Box} flexDirection="row" flexGrow=${1}>
-      <${MouseTarget} flexDirection="column" width="50%" onWheel=${moveSelection}>
+      <${Panel} title="穿戴装备" zone=${['role-equipment', 'role-tabs']} columns=${equipmentListWidth} rows=${panelRows} joinTop joinRight joinBottom>
+        <${SubTabs} labels=${['个人', '穿戴装备']} active=${section} columns=${equipmentListWidth - 2} zone="role-tabs"
+          onSelect=${selectSection} />
+        <${Text} dimColor wrap="truncate-end">${filteredWorn.length ? `${index + 1}/${filteredWorn.length}` : '0/0'}${filter ? ` · 筛选 ${filter}` : ''}${filtering ? ' · 输入筛选' : ''}</${Text}>
+        <${MouseTarget} flexDirection="column" flexGrow=${1} onWheel=${moveSelection}>
         ${visibleWorn.map((row, offset) => {
           const rowIndex = listWindow.start + offset;
-          return html`<${MouseTarget} key=${row.item?.id ?? `${row.slot ?? 'equipment'}-${rowIndex}`}
-            onClick=${() => selectRow(rowIndex)}>
-            <${Text} inverse=${rowIndex === index}>
-              ${rowIndex === index ? '› ' : '  '}${truncateDisplay(`${slotName(row)} · ${equipmentLabel(row.item)}`, middleWidth - 2)}
-            </${Text}>
-          </${MouseTarget}>`;
+          const itemText = `${rowIndex === index ? '› ' : '  '}${truncateDisplay(`${slotName(row)} · ${equipmentLabel(row.item)}`, equipmentListWidth - 4)}`;
+          return html`<${Selectable} key=${row.item?.id ?? `${row.slot ?? 'equipment'}-${rowIndex}`}
+            zone="role-equipment" width=${equipmentListWidth - 2} selected=${rowIndex === index}
+            hint=${`卸下 ${row.item?.name || '装备'}`}
+            onRightClick=${() => {
+              setSelected(rowIndex);
+              setDetailCursor(0);
+              openRowMenu(menuForItem(row.item));
+            }} onClick=${() => selectRow(rowIndex)}>${itemText}</${Selectable}>`;
         })}
         ${!filteredWorn.length ? html`<${Text} dimColor>暂无穿戴装备</${Text}>` : null}
-        ${filteredWorn.length ? html`<${Text} dimColor>${index + 1}/${filteredWorn.length}${filter ? ` · ${filter}` : ''}</${Text}>` : null}
-        ${filtering ? html`<${Text} color="yellow">筛选 /${filter}</${Text}>` : null}
-      </${MouseTarget}>
-      <${Box} flexDirection="column" width="50%" paddingLeft=${1}>
-        ${item ? html`<${Box} flexDirection="column">
-          <${Text} bold>装备详情</${Text}>
-          <${Text} wrap="wrap">${item.name || '未知装备'} · ${item.qualityTag || qualityTag(item.quality)} · Lv${item.level ?? '—'}</${Text}>
-          <${Text}>强化 +${item.enhance ?? 0} · ${item.appraisal ? '已鉴定' : '未鉴定'}</${Text}>
-          ${gems.map((slot, index) => html`<${Text} key=${index} wrap="wrap">${gemSlotText(slot, index)}</${Text}>`)}
-          ${item.inscription ? html`<${Text} wrap="wrap">铭刻 ${typeof item.inscription === 'string' ? item.inscription : '已铭刻'}</${Text}>` : null}
-          ${setName ? html`<${Text} wrap="wrap">套装 ${setName}</${Text}>` : null}
-          ${itemStats.map((line, index) => html`<${Text} key=${index} wrap="wrap">${line}</${Text}>`)}
-          ${item.locked ? html`<${Text} color="yellow">已锁定</${Text}>` : null}
-        </${Box}>` : html`<${Text} dimColor>暂无穿戴装备</${Text}>`}
-      </${Box}>
+        </${MouseTarget}>
+      </${Panel}>
+      <${Panel} title="装备详情" zone="role-detail" columns=${equipmentDetailWidth} rows=${panelRows} joinTop joinLeft joinBottom>
+        <${MouseTarget} flexDirection="column" flexGrow=${1} onWheel=${(delta) =>
+          setDetailCursor((value) => Math.max(0, Math.min(detailRows.length - 1, value + delta * 3)))}>
+          ${visibleDetails.length ? visibleDetails.map((line, offset) => {
+            const rowIndex = detailWindow.start + offset;
+            return html`<${Selectable} key=${rowIndex} zone="role-detail" width=${equipmentDetailWidth - 2}
+              selected=${rowIndex === detailCursor} hint="装备属性详情" onClick=${() => setDetailCursor(rowIndex)}>
+              ${truncateDisplay(line, equipmentDetailWidth - 4)}
+            </${Selectable}>`;
+          }) : html`<${Text} dimColor>暂无穿戴装备</${Text}>`}
+        </${MouseTarget}>
+      </${Panel}>
     </${Box}>`}
   </${Box}>`;
 }

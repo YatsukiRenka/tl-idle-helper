@@ -2,7 +2,8 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Box, Text } from 'ink';
 import htm from 'htm';
 import { useScreenInput } from '../ui.mjs';
-import { ScreenHeader, MouseTarget, SubTabs, useListWindow, useScreenKeys } from '../ui-layout.mjs';
+import { Panel, ScreenHeader, Selectable, SubTabs, useFocusZone, useListWindow,
+  useRowMenu, useScreenActions, useScreenCursor, useZoneFocus } from '../ui-layout.mjs';
 import { formatLargeNumber, formatMoney } from '../ui-format.mjs';
 
 const html = htm.bind(React.createElement);
@@ -127,14 +128,14 @@ function profileValue(name, value) {
   return field(value);
 }
 
-function PlayerDetail({ detail, requestedRoleId, rows = 24 }) {
+function PlayerDetail({ detail, requestedRoleId, columns = 80, rows = 24 }) {
   const resultRoleId = detail?.roleId ?? detail?.requestedRoleId ?? detail?.profile?.id ?? detail?.role?.id;
   const matchesRequest = requestedRoleId == null || String(resultRoleId ?? '') === String(requestedRoleId);
   const profile = matchesRequest ? (detail?.profile || detail?.role) : null;
   const attributes = matchesRequest ? (detail?.attributes || profile?.attributes) : null;
   const displayedAttributes = attributeRows(attributes);
   const worn = matchesRequest ? (detail?.worn || detail?.equipments || []) : [];
-  const [selected, setSelected] = useState(0);
+  const [selected, setSelected] = useScreenCursor('social-player-detail', 0);
   const lines = [
     ...profileRows(profile).map(([name, value]) => ({ label: PROFILE_LABELS[name] || name, value: profileValue(name, value) })),
     ...(displayedAttributes.length ? [{ label: '属性', heading: true }] : []),
@@ -143,40 +144,49 @@ function PlayerDetail({ detail, requestedRoleId, rows = 24 }) {
     ...worn.map((entry) => ({ label: entry.slotName || entry.slot || '装备', value: equipmentName(entry) })),
   ];
   const selectedIndex = Math.max(0, Math.min(selected, Math.max(0, lines.length - 1)));
-  const capacity = Math.max(1, rows - 5);
+  const capacity = Math.max(1, rows - 3);
   const window = useListWindow(lines.length, selectedIndex, capacity);
 
-  useScreenInput((input, key) => {
-    const delta = key.downArrow || input === 'j' ? 1 : key.upArrow || input === 'k' ? -1
-      : key.pageDown ? capacity : key.pageUp ? -capacity : 0;
-    if (key.home) setSelected(0);
-    else if (key.end) setSelected(Math.max(0, lines.length - 1));
-    else if (delta) setSelected((value) => Math.max(0, Math.min(lines.length - 1, value + delta)));
-    else return false;
+  useFocusZone('social-detail', { main: true, order: 0, onKey: (_input, key) => {
+    const next = key.home ? 0 : key.end ? lines.length - 1
+      : key.pageDown ? selectedIndex + capacity : key.pageUp ? selectedIndex - capacity
+        : key.downArrow ? selectedIndex + 1 : key.upArrow ? selectedIndex - 1 : undefined;
+    if (next === undefined) return false;
+    setSelected(Math.max(0, Math.min(lines.length - 1, next)));
     return true;
-  });
+  } });
 
-  return html`<${Box} flexDirection="column" flexGrow=${1}>
-    ${profile ? html`<${Text} bold wrap="truncate-end">${profile.nickname || profile.name || '玩家'} Lv${profile.level ?? '—'} · ${profile.sect || '—'} · 战力 ${field(profile.combatPower)}</${Text}>`
-      : html`<${Text} dimColor>正在读取玩家资料</${Text}>`}
-    ${profile ? html`<${MouseTarget} flexDirection="column" flexGrow=${1} onWheel=${(delta) => setSelected((value) => Math.max(0, Math.min(lines.length - 1, value + delta)))}>
+  return html`<${Panel} title=${profile ? `${profile.nickname || profile.name || '玩家'} Lv${profile.level ?? '—'} · ${profile.sect || '—'} · 战力 ${field(profile.combatPower)}` : '玩家资料'}
+    zone="social-detail" columns=${columns} rows=${rows} joinTop joinBottom>
+    ${profile ? html`<${Box} flexDirection="column" height="100%" overflow="hidden">
       ${lines.slice(window.start, window.end).map((line, offset) => {
         const index = window.start + offset;
-        return html`<${MouseTarget} key=${`${line.label}-${index}`} onClick=${() => index === selectedIndex ? null : setSelected(index)}>
-          <${Text} bold=${Boolean(line.heading)} inverse=${index === selectedIndex} wrap="truncate-end">${index === selectedIndex ? '› ' : '  '}${line.label}${line.value == null ? '' : `　${line.value}`}</${Text}>
-        </${MouseTarget}>`;
+        return html`<${Selectable} key=${`${line.label}-${index}`} zone="social-detail" selected=${index === selectedIndex}
+          width=${columns - 2} hint=${line.heading ? line.label : `${line.label}${line.value == null ? '' : ` ${line.value}`}`}
+          onWheel=${(delta) => setSelected((value) => Math.max(0, Math.min(lines.length - 1, value + delta)))}
+          onClick=${() => setSelected(index)} bold=${Boolean(line.heading)}>
+          ${`${line.label}${line.value == null ? '' : `　${line.value}`}`}
+        </${Selectable}>`;
       })}
-    </${MouseTarget}>` : null}
-    <${Text} dimColor>${profile ? `${selectedIndex + 1}/${lines.length}` : '正在匹配请求的角色资料'} · 只读</${Text}>
-  </${Box}>`;
+      <${Text} dimColor>${selectedIndex + 1}/${lines.length} · 只读</${Text}>
+    </${Box}>` : html`<${Text} dimColor>正在读取玩家资料</${Text}>`}
+  </${Panel}>`;
 }
 
 export function SocialScreen({ model = {}, params = {}, rows = 24, columns = 80, onAction = () => {}, onNavigate = () => {}, onToast = () => {} }) {
   const section = params.section || 'chat';
-  const [selected, setSelected] = useState(0);
+  const [selectionBySection, setSelectionBySection] = useScreenCursor('social-selections', {});
+  const selected = selectionBySection[section] ?? 0;
+  const setSelected = (nextValue) => setSelectionBySection((selections) => {
+    const current = selections[section] ?? 0;
+    const next = typeof nextValue === 'function' ? nextValue(current) : nextValue;
+    return { ...selections, [section]: next };
+  });
   const [filter, setFilter] = useState('');
   const [filtering, setFiltering] = useState(false);
   const previousLengths = useRef({ chat: 0, system: 0 });
+  const openRowMenu = useRowMenu();
+  const rowsFocused = useZoneFocus('social-list');
 
   const lists = {
     chat: Array.isArray(model.chat) ? model.chat : [],
@@ -193,21 +203,49 @@ export function SocialScreen({ model = {}, params = {}, rows = 24, columns = 80,
   const rowsFiltered = sourceRows.filter((row) => String(searchText(row)).toLocaleLowerCase().includes(filter.toLocaleLowerCase()));
   const index = rowsFiltered.length ? Math.max(0, Math.min(selected, rowsFiltered.length - 1)) : 0;
   const chosen = rowsFiltered[index];
-  const capacity = Math.max(1, rows - 4);
+  const listPanelRows = Math.max(3, rows - 3);
+  const capacity = Math.max(1, listPanelRows - 2);
   const window = useListWindow(rowsFiltered.length, index, capacity);
   const visibleRows = rowsFiltered.slice(window.start, window.end);
-  const panelHints = section === 'chat'
-    ? [['↑↓', '选择'], ['s', '发言'], ['i', '分享物品'], ['/', '筛选']]
-    : section === 'system'
-      ? [['↑↓', '选择'], ['/', '筛选']]
-      : section === 'online' || section === 'leaderboard'
-        ? [['↑↓', '选择'], ['Enter', '查看详情'], ['r', '刷新'], ['/', '筛选']]
-        : section === 'share'
-          ? [['↑↓', '选择'], ['Enter', '分享'], ['Esc', '返回'], ['/', '筛选']]
-          : [['b', '返回']];
-  const hints = [...panelHints, ['1-4', '切换面板']];
+  const sectionName = SECTION_NAMES[section] || SECTION_NAMES.chat;
+  const activeSection = section === 'share' ? 'chat' : section === 'playerDetail' ? 'online' : section;
+  useEffect(() => {
+    if (!rowsFocused && filtering) setFiltering(false);
+  }, [rowsFocused, filtering]);
+  const rowStep = (key) => {
+    const next = key.home ? 0 : key.end ? rowsFiltered.length - 1
+      : key.pageDown ? index + capacity : key.pageUp ? index - capacity
+        : key.downArrow ? index + 1 : key.upArrow ? index - 1 : undefined;
+    if (next === undefined) return false;
+    setSelected(Math.max(0, Math.min(rowsFiltered.length - 1, next)));
+    return true;
+  };
+  useFocusZone('social-list', { order: 0, main: section !== 'playerDetail', enabled: section !== 'playerDetail',
+    editing: filtering, onKey: (input, key) => {
+      if (filtering) {
+        if (key.escape) { setFiltering(false); setFilter(''); return true; }
+        if (key.return) { setFiltering(false); return true; }
+        if (key.backspace || key.delete) { setFilter((value) => value.slice(0, -1)); setSelected(0); return true; }
+        if (input && !key.ctrl && !key.meta) { setFilter((value) => value + input); setSelected(0); }
+        return true;
+      }
+      if (rowStep(key)) return true;
+      if (key.return) { activate(); return true; }
+      return false;
+    } });
 
-  useScreenKeys(hints);
+  const playerReason = !chosen ? '没有选中玩家' : !chosen.roleId ? '无法查看该玩家资料'
+    : !isOnline(chosen) ? '玩家当前离线，无法查看资料' : undefined;
+  const screenActions = section === 'chat' ? [
+    { key: 's', label: '发送聊天', run: () => onAction({ name: 'sendChat', args: {}, input: inputForChat() }) },
+    { key: 'i', label: '分享物品', run: () => onNavigate('social', { section: 'share', parent: 'social' }) },
+  ] : section === 'online' || section === 'leaderboard' ? [
+    { key: 'r', label: '刷新', run: () => onAction({ name: section === 'online' ? 'onlineList' : 'leaderboard', args: {} }) },
+    { key: 'Enter', label: '查看玩家资料', reason: playerReason, run: () => chosen && openPlayer(chosen) },
+  ] : section === 'share' ? [
+    ...(chosen ? [{ key: 'Enter', label: '分享所选物品', run: () => onAction({ name: 'sendChat', args: {}, input: inputForChat(chosen) }) }] : []),
+  ] : section === 'playerDetail' ? [{ key: 'b', label: '返回', run: () => onNavigate('social', { section: 'online' }) }] : [];
+  useScreenActions(screenActions);
 
   useEffect(() => {
     const previous = previousLengths.current;
@@ -224,7 +262,6 @@ export function SocialScreen({ model = {}, params = {}, rows = 24, columns = 80,
     if (next === 'online') onAction({ name: 'onlineList', args: {} });
     if (next === 'leaderboard') onAction({ name: 'leaderboard', args: {} });
     onNavigate('social', { section: next });
-    setSelected(next === 'chat' || next === 'system' ? Math.max(0, lists[next].length - 1) : 0);
     setFilter('');
     setFiltering(false);
   }
@@ -261,13 +298,7 @@ export function SocialScreen({ model = {}, params = {}, rows = 24, columns = 80,
     setSelected((value) => Math.max(0, Math.min(rowsFiltered.length - 1, value + delta)));
   }
 
-  useScreenInput((input, key) => {
-    if (filtering) {
-      if (key.return || key.escape) setFiltering(false);
-      else if (key.backspace || key.delete) { setFilter((value) => value.slice(0, -1)); setSelected(0); }
-      else if (input && !key.ctrl && !key.meta) { setFilter((value) => value + input); setSelected(0); }
-      return true;
-    }
+  useScreenInput((input) => {
     if (/^[1-4]$/.test(input)) {
       changeSection(SECTIONS[Number(input) - 1]);
       return true;
@@ -282,46 +313,44 @@ export function SocialScreen({ model = {}, params = {}, rows = 24, columns = 80,
       setSelected(0);
       return true;
     }
-    if (key.upArrow || input === 'k' || key.pageUp || key.home) {
-      const delta = key.home ? -rowsFiltered.length : key.pageUp ? -capacity : -1;
-      moveSelection(delta);
-      return true;
-    }
-    if (key.downArrow || input === 'j' || key.pageDown || key.end) {
-      const delta = key.end ? rowsFiltered.length : key.pageDown ? capacity : 1;
-      moveSelection(delta);
-      return true;
-    }
-    if (key.return) { activate(); return true; }
     if (section === 'online' || section === 'leaderboard') {
-      if (input === 'r') onAction({ name: section === 'online' ? 'onlineList' : 'leaderboard', args: {} });
-      return true;
+      return false;
     }
-    if (section === 'share' && key.escape) { goBack(); return true; }
-    if (section === 'playerDetail' && (input === 'b' || key.escape)) { goBack(); return true; }
+    if (section === 'playerDetail' && input === 'b') { goBack(); return true; }
     return false;
   });
 
   const detail = model.playerDetail || {};
+  const menuFor = (row) => section === 'share'
+    ? [{ key: 'Enter', label: `分享 ${row.name || '物品'}`, run: () => onAction({ name: 'sendChat', args: {}, input: inputForChat(row) }) }]
+    : section === 'online' || section === 'leaderboard'
+      ? [{ key: 'Enter', label: `查看 ${row.nickname || row.name || '玩家'} 资料`,
+        reason: !row.roleId ? '无法查看该玩家资料' : !isOnline(row) ? '玩家当前离线，无法查看资料' : undefined,
+        run: () => openPlayer(row) }]
+      : [];
   return html`<${Box} flexDirection="column" width="100%" flexGrow=${1}>
-    <${ScreenHeader} title="社交" context=${SECTION_NAMES[section] || SECTION_NAMES.chat} />
-    <${SubTabs} labels=${['聊天', '系统', '在线', '战力榜']} active=${SECTIONS.indexOf(section)}
-      onSelect=${(index) => changeSection(SECTIONS[index])} columns=${columns} />
-    ${section === 'playerDetail' ? html`<${PlayerDetail} detail=${detail} requestedRoleId=${params.roleId} rows=${rows} />`
-      : html`<${Box} flexDirection="column" flexGrow=${1}>
-        <${MouseTarget} flexDirection="column" flexGrow=${1} onWheel=${(delta) => moveSelection(delta)}>
+    <${ScreenHeader} title="社交" context=${sectionName} />
+    <${Panel} title="分区" zone="social-tabs" columns=${columns} rows=${2} joinTop joinBottom>
+    <${SubTabs} labels=${['聊天', '系统', '在线', '战力榜']} active=${SECTIONS.indexOf(activeSection)}
+      onSelect=${(index) => changeSection(SECTIONS[index])} columns=${columns - 2} zone="social-tabs" order=${-800} />
+    </${Panel}>
+    ${section === 'playerDetail' ? html`<${PlayerDetail} detail=${detail} requestedRoleId=${params.roleId} rows=${Math.max(2, rows - 3)} columns=${columns} />`
+      : html`<${Panel} title=${sectionName} zone="social-list" columns=${columns} rows=${listPanelRows} joinTop joinBottom>
+        <${Box} flexDirection="column" height="100%" overflow="hidden">
+        ${filtering ? html`<${Text}>筛选 /${filter}█</${Text}>` : filter ? html`<${Text} dimColor>筛选 ${filter}</${Text}>` : null}
         ${visibleRows.length ? visibleRows.map((row, offset) => {
           const rowIndex = window.start + offset;
-          return html`<${MouseTarget} key=${rowKey(row, rowIndex)} onClick=${() => selectOrActivate(rowIndex)}>
-            <${Text} inverse=${rowIndex === index} wrap="truncate-end">${rowIndex === index ? '› ' : '  '}${listText(section, row)}</${Text}>
-          </${MouseTarget}>`;
+          return html`<${Selectable} key=${rowKey(row, rowIndex)} zone="social-list" selected=${rowIndex === index}
+            width=${columns - 2} hint=${section === 'online' || section === 'leaderboard' ? `查看 ${row.nickname || row.name || '玩家'} 资料` : listText(section, row)}
+            onWheel=${(delta) => moveSelection(delta)} onClick=${() => selectOrActivate(rowIndex)}
+            onRightClick=${() => { setSelected(rowIndex); openRowMenu(menuFor(row)); }}>
+            ${`${rowIndex === index ? '› ' : '  '}${listText(section, row)}`}
+          </${Selectable}>`;
         }) : html`<${Text} dimColor>${section === 'chat' ? '暂无聊天记录' : section === 'system' ? '暂无系统消息'
           : section === 'online' ? '暂无在线玩家' : section === 'leaderboard' ? '暂无排行榜数据' : '请从背包选择物品分享'}</${Text}>`}
-        </${MouseTarget}>
-        <${Box} marginTop=${1}>
-          <${Text} dimColor>${rowsFiltered.length ? `${index + 1}/${rowsFiltered.length}` : '0/0'}${filter ? ` · 筛选 ${filter}` : ''}${filtering ? ` · 输入筛选 /${filter}█` : ''}</${Text}>
+        <${Text} dimColor>${rowsFiltered.length ? `${index + 1}/${rowsFiltered.length}` : '0/0'}</${Text}>
         </${Box}>
-      </${Box}>`}
+      </${Panel}>`}
   </${Box}>`;
 }
 

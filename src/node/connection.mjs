@@ -74,6 +74,12 @@ function ownCombat(data, roleId) {
   return { ...data, player: own.player, pet: own.pet };
 }
 
+function withoutCombatLogs(data) {
+  if (!data || !Object.hasOwn(data, 'logs')) return data;
+  const { logs, ...frame } = data;
+  return frame;
+}
+
 function applyBattleDelta(frame, delta) {
   if (!frame || !delta || frame.sessionId !== delta.sessionId || frame.sequence !== delta.base) return null;
   const copied = new WeakSet();
@@ -89,8 +95,10 @@ function applyBattleDelta(frame, delta) {
   };
 
   try {
-    for (const [path, value] of delta.changes) frame = replace(frame, path, 0, value);
-    return frame.sequence === delta.sequence ? frame : null;
+    for (const [path, value] of delta.changes) {
+      if (path[0] !== 'logs') frame = replace(frame, path, 0, value);
+    }
+    return frame.sequence === delta.sequence ? withoutCombatLogs(frame) : null;
   } catch {
     return null;
   }
@@ -489,6 +497,10 @@ export class GameConnection extends EventTarget {
     if (typeof packet.message === 'string') packet = { ...packet, message: this._safeMessage(packet.message) };
     if (packet.data && typeof packet.data === 'object' && typeof packet.data.message === 'string')
       packet = { ...packet, data: { ...packet.data, message: this._safeMessage(packet.data.message) } };
+    if (packet.type === 'COMBAT_STATE') {
+      const data = withoutCombatLogs(packet.data);
+      if (data !== packet.data) packet = { ...packet, data };
+    }
 
     if (packet.type === 'ACCOUNT_REVOKED') {
       this._observeRoleVersion(packet);
@@ -948,7 +960,7 @@ export class GameConnection extends EventTarget {
         socket.close();
         return;
       }
-      frame = packet.data;
+      frame = withoutCombatLogs(packet.data);
       channel.frame = frame;
     } else if (packet.type === 'BATTLE_DELTA') {
       frame = applyBattleDelta(channel.frame, packet.data);

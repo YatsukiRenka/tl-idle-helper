@@ -947,6 +947,10 @@ export class GameState {
       if (data.sessionId !== this.battleSessionId) this.battleSequence = null;
       this.battleSessionId = data.sessionId;
       this.battleSequence = data.sequence;
+      if (Object.hasOwn(ownFrame, 'logs')) {
+        const { logs, ...frame } = ownFrame;
+        ownFrame = frame;
+      }
       this.latestBattleFrame = ownFrame;
       this.battleReceivedAt = Date.now();
       this.serverTimeOffset = Number.isFinite(data.serverTime) ? this.battleReceivedAt - data.serverTime : 0;

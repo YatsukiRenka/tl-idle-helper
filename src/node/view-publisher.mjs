@@ -14,10 +14,8 @@ export function createViewPublisher(build, send, { now = Date.now, onError = () 
     function publish(model) {
       view.building = false;
       if (selected !== view || !model) return;
-      const { logs, logHistory, ...display } = model;
-      const fingerprint = JSON.stringify(view.screen === 'battle' ? display : model);
-      const hasBattleLog = view.screen === 'battle' && (logs?.length || logHistory !== undefined);
-      if (!immediate && fingerprint === view.fingerprint && !hasBattleLog) return;
+      const fingerprint = JSON.stringify(model);
+      if (!immediate && fingerprint === view.fingerprint) return;
       view.fingerprint = fingerprint;
       view.error = null;
       view.last = now();

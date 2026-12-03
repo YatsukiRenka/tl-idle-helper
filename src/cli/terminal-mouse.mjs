@@ -1,11 +1,12 @@
 import { PassThrough } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
 
-export const MOUSE_REPORTING_ON = '\u001b[?1000h\u001b[?1002h\u001b[?1006h';
-export const MOUSE_REPORTING_OFF = '\u001b[?1000l\u001b[?1002l\u001b[?1006l';
+export const MOUSE_REPORTING_ON = '\u001b[?1000h\u001b[?1002h\u001b[?1003h\u001b[?1006h';
+export const MOUSE_REPORTING_OFF = '\u001b[?1000l\u001b[?1002l\u001b[?1003l\u001b[?1006l';
 
 const MAX_PENDING_REPORT = 64;
 const ESCAPE_PREFIX_DELAY = 40;
+const MOUSE_FRAME_INTERVAL = Math.ceil(1000 / 30);
 
 function isPartialMouseReport(value) {
   return /^\u001b\[<(?:\d*(?:;\d*(?:;\d*(?:[Mm])?)?)?)?$/u.test(value);
@@ -30,6 +31,8 @@ function terminalInput(input, output) {
   let disposed = false;
   let escapeTimer = null;
   let drainHandle = null;
+  let motionTimer = null;
+  let pendingMotion = null;
   const previousRawMode = Boolean(input.isRaw);
   const wasFlowing = input.readableFlowing === true;
 
@@ -64,8 +67,36 @@ function terminalInput(input, output) {
     });
   }
 
+  function flushMotion() {
+    if (motionTimer) clearTimeout(motionTimer);
+    motionTimer = null;
+    if (!pendingMotion) return;
+    inputQueue.push({ type: 'mouse', event: pendingMotion });
+    pendingMotion = null;
+    scheduleInputDrain();
+  }
+
+  function queueMouse(event) {
+    if (event.motion) {
+      pendingMotion = event;
+      if (!motionTimer) {
+        motionTimer = setTimeout(() => {
+          motionTimer = null;
+          flushMotion();
+        }, MOUSE_FRAME_INTERVAL);
+        motionTimer.unref?.();
+      }
+      return;
+    }
+
+    flushMotion();
+    inputQueue.push({ type: 'mouse', event });
+    scheduleInputDrain();
+  }
+
   function queueText(value) {
     if (!value) return;
+    flushMotion();
     inputQueue.push({ type: 'text', value });
     scheduleInputDrain();
   }
@@ -97,11 +128,20 @@ function terminalInput(input, output) {
       const match = /^\u001b\[<(\d+);(\d+);(\d+)([Mm])/u.exec(candidate);
       if (match) {
         queueVisibleInput();
+        const button = Number(match[1]);
+        const wheel = (button & 64) !== 0;
+        const wheelButton = button & 3;
         inputEvents.push({ type: 'mouse', event: {
-          button: Number(match[1]),
+          button,
           x: Number(match[2]),
           y: Number(match[3]),
           release: match[4] === 'm',
+          motion: (button & 32) !== 0,
+          wheel,
+          direction: wheel ? ['up', 'down', 'left', 'right'][wheelButton] : null,
+          shift: (button & 4) !== 0,
+          alt: (button & 8) !== 0,
+          ctrl: (button & 16) !== 0,
         } });
         readFrom = start + match[0].length;
         continue;
@@ -119,8 +159,10 @@ function terminalInput(input, output) {
     if (readFrom >= pending.length) remaining = '';
     queueVisibleInput();
     pending = remaining;
-    inputQueue.push(...inputEvents);
-    scheduleInputDrain();
+    for (const event of inputEvents) {
+      if (event.type === 'text') queueText(event.value);
+      else queueMouse(event.event);
+    }
 
     if (escapeTimer) clearTimeout(escapeTimer);
     escapeTimer = null;
@@ -162,6 +204,7 @@ function terminalInput(input, output) {
     disable();
     disposed = true;
     if (escapeTimer) clearTimeout(escapeTimer);
+    if (motionTimer) clearTimeout(motionTimer);
     if (drainHandle) clearImmediate(drainHandle);
     for (const queued of inputQueue) {
       if (queued.type === 'text') forwarded.write(queued.value);
@@ -170,6 +213,7 @@ function terminalInput(input, output) {
     const unfinishedCharacter = decoder.end();
     if (unfinishedCharacter) forwarded.write(unfinishedCharacter);
     pending = '';
+    pendingMotion = null;
     input.off('data', onData);
     try {
       input.setRawMode(previousRawMode);

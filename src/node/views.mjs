@@ -397,7 +397,7 @@ function modelBattle(context) {
     };
   }).filter((buff, index, rows) => rows.findIndex((candidate) => candidate.id === buff.id) === index);
 
-  const trackerBattle = viewTracker?.battleModel?.(frame, now, { includeHistory: Boolean(context.immediate) }) || {};
+  const trackerBattle = viewTracker?.battleModel?.(frame, now) || {};
   let battleSeconds = number(frame?.combatProgress?.battleTimeMs, NaN) / 1000;
   if (!Number.isFinite(battleSeconds)) battleSeconds = number(frame?.combatProgress?.elapsedMs, NaN) / 1000;
   if (!Number.isFinite(battleSeconds)) battleSeconds = trackerBattle.battleSeconds ?? 0;
@@ -424,9 +424,7 @@ function modelBattle(context) {
     monsters,
     skills,
     buffs,
-    logs: trackerBattle.logs || [],
-    ...(trackerBattle.logHistory === undefined ? {} : { logHistory: trackerBattle.logHistory }),
-    drops: trackerBattle.drops || [],
+    lastDrop: trackerBattle.lastDrop ?? null,
     death: {
       isDead: Boolean(player?.isDead || number(player?.currentHp) <= 0),
       reviveAt: reviveAt || null,
@@ -908,30 +906,15 @@ export function buildGameView(screen, context) {
 
 export function createViewTracker() {
   let sessionId = null;
-  let combatLogs = [];
-  let pendingLogs = [];
-  let rewardDrops = [];
+  let lastDrop = null;
   let battleStartedAt = null;
-  let historyNeedsSnapshot = false;
-  let lastSequence = null;
   let serverOffset = 0;
 
   function reset() {
     sessionId = null;
-    combatLogs = [];
-    pendingLogs = [];
-    rewardDrops = [];
+    lastDrop = null;
     battleStartedAt = null;
-    historyNeedsSnapshot = false;
-    lastSequence = null;
     serverOffset = 0;
-  }
-
-  function addLog(entry) {
-    combatLogs.push(entry);
-    pendingLogs.push(entry);
-    combatLogs = combatLogs.slice(-100);
-    pendingLogs = pendingLogs.slice(-100);
   }
 
   function recordPacket(packet, state, now = Date.now()) {
@@ -941,14 +924,8 @@ export function createViewTracker() {
       if (!frame) return;
       if (frame.sessionId !== sessionId) {
         sessionId = frame.sessionId;
-        combatLogs = [];
-        pendingLogs = [];
         battleStartedAt = null;
-        historyNeedsSnapshot = true;
-        lastSequence = null;
       }
-      if (lastSequence != null && frame.sequence <= lastSequence) return;
-      lastSequence = frame.sequence;
       const receivedAt = Number.isFinite(state.battleReceivedAt) ? state.battleReceivedAt : now;
       serverOffset = receivedAt - number(frame.serverTime, receivedAt);
       if (frame.stage !== 'idle' && battleStartedAt == null) {
@@ -956,48 +933,10 @@ export function createViewTracker() {
         battleStartedAt = Number.isFinite(startedAt) ? startedAt + serverOffset : receivedAt;
       }
       if (frame.stage === 'idle') battleStartedAt = null;
-      const ownId = String(state.character.role?.id ?? '');
-      const ownMember = array(frame.partyMembers).find((member) => String(member.roleId) === ownId) || null;
-      const ownPet = ownMember?.pet || frame.pet || null;
-      const ownActorIds = new Set([ownId, `role-${ownId}`, frame.player?.id, ownMember?.player?.id]
-        .filter((value) => value != null).map(String));
-      const entries = array(frame.logs);
-      for (const entry of entries) {
-        const actorId = entry.actorId == null ? '' : String(entry.actorId);
-        const ownerId = entry.ownerId == null ? '' : String(entry.ownerId);
-        const targetId = entry.targetId == null ? '' : String(entry.targetId);
-        const own = ownActorIds.has(actorId) || entry.isSelf === true;
-        const ownerIsOwn = ownActorIds.has(ownerId);
-        const targetIsOwn = ownActorIds.has(targetId) ||
-          ownPet?.id != null && targetId === String(ownPet.id);
-        const dimmed = Boolean(ownMember && actorId && !own && !ownerIsOwn && !targetIsOwn);
-        const text = own && entry.action
-          ? `${entry.prefix || ''}你${entry.action}` : String(entry.text || '');
-        addLog({
-          at: Number.isFinite(entry.at ?? entry.timestamp) ? (entry.at ?? entry.timestamp) : now,
-          text,
-          own,
-          dimmed,
-          actorId: entry.actorId ?? null,
-          ownerId: entry.ownerId ?? null,
-          targetId: entry.targetId ?? null,
-          actorName: own ? '你' : entry.actorName || entry.name || '',
-          prefix: entry.prefix || '',
-          action: entry.action || '',
-          kind: 'combat',
-        });
-      }
-      return;
-    }
-    if (packet.type === 'COMBAT_ERROR') {
-      addLog({ at: now, text: String(packet.message || '战斗操作失败'), own: false, actorId: null, actorName: '', kind: 'error' });
       return;
     }
     if (packet.type === 'COMBAT_REWARD') {
-      if (!packet.success) {
-        addLog({ at: now, text: String(packet.message || '掉落结算失败'), own: false, actorId: null, actorName: '', kind: 'error' });
-        return;
-      }
+      if (!packet.success) return;
       const data = packet.data || {};
       const drops = array(data.drops).map((drop) => ({
         itemId: drop.itemId ?? drop.id ?? null,
@@ -1005,36 +944,15 @@ export function createViewTracker() {
         count: number(drop.count, 1),
         quality: drop.quality ?? null,
       }));
-      if (drops.length) {
-        rewardDrops = [...rewardDrops, { at: now, items: drops }].slice(-20);
-        for (const drop of drops) {
-          const name = drop.name || (drop.itemId == null ? '未知物品' : String(drop.itemId));
-          addLog({
-            at: now,
-            text: `获得 ${name}${drop.count > 1 ? ` ×${drop.count}` : ''}`,
-            own: true,
-            actorId: null,
-            actorName: '你',
-            itemId: drop.itemId,
-            count: drop.count,
-            kind: 'drop',
-          });
-        }
-      }
+      if (drops.length) lastDrop = { at: now, items: drops };
     }
   }
 
-  function battleModel(frame, now, { includeHistory = false } = {}) {
-    const snapshotHistory = includeHistory || historyNeedsSnapshot;
-    historyNeedsSnapshot = false;
-    const logs = snapshotHistory ? [] : pendingLogs.splice(0);
-    if (snapshotHistory) pendingLogs = [];
+  function battleModel(frame, now) {
     const battleSeconds = !frame || frame.stage === 'idle' || battleStartedAt == null
       ? 0 : Math.max(0, (now - battleStartedAt) / 1000);
     return {
-      logs,
-      ...(snapshotHistory ? { logHistory: combatLogs.slice(-100) } : {}),
-      drops: rewardDrops.slice(-20),
+      lastDrop,
       battleSeconds,
     };
   }

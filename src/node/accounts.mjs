@@ -165,7 +165,8 @@ export function assertUniqueAccounts(accounts) {
   }
 }
 
-export async function addAccount(home, input) {
+export async function addAccount(home, input, { reportPasswordChange = false, signal } = {}) {
+  signal?.throwIfAborted();
   validateAccount(input);
   const account = {
     site: input.site,
@@ -177,15 +178,17 @@ export async function addAccount(home, input) {
   if (input.linuxdo === true) account.linuxdo = true;
 
   return updateAccounts(home, (accounts) => {
+    signal?.throwIfAborted();
     assertUniqueAccounts(accounts);
     const existing = accounts.find((entry) => accountKey(entry) === accountKey(account));
     if (existing) {
       if (!account.linuxdo) throw new Error(`账号已存在：${account.site} ${account.username}`);
       const updated = { ...existing, password: account.password, linuxdo: true };
-      return { accounts: accounts.map((entry) => entry === existing ? updated : entry), value: updated };
+      const value = reportPasswordChange ? { account: updated, passwordChanged: existing.password !== updated.password } : updated;
+      return { accounts: accounts.map((entry) => entry === existing ? updated : entry), value };
     }
     account.id = newId(new Set(accounts.map((entry) => String(entry.id))));
-    return { accounts: [...accounts, account], value: account };
+    return { accounts: [...accounts, account], value: reportPasswordChange ? { account, passwordChanged: null } : account };
   });
 }
 

@@ -1,16 +1,18 @@
 import React from 'react';
 import { Box, Text, useInput, usePaste, useStdout } from 'ink';
 import htm from 'htm';
-import { BattleScreen, MapScreen, PartyScreen, actions as battleActions } from './screens/battle.mjs';
-import { CharacterScreen, actions as roleActions } from './screens/role.mjs';
-import { SocialScreen, actions as socialActions } from './screens/social.mjs';
-import { BagScreen, actions as bagActions } from './bag-screen.mjs';
-import { SkillsScreen, actions as skillsActions } from './skills-screen.mjs';
-import { ShopScreen, actions as shopActions } from './shop-screen.mjs';
-import { AutopilotScreen, actions as autopilotActions } from './screens/autopilot.mjs';
-import { UiOverlay } from './ui-overlays.mjs';
+import { BattleScreen, MapScreen, PartyScreen } from './screens/battle.mjs';
+import { CharacterScreen } from './screens/role.mjs';
+import { SocialScreen } from './screens/social.mjs';
+import { BagScreen } from './bag-screen.mjs';
+import { SkillsScreen } from './skills-screen.mjs';
+import { ShopScreen } from './shop-screen.mjs';
+import { AutopilotScreen } from './screens/autopilot.mjs';
+import { UiOverlay, helpRows } from './ui-overlays.mjs';
 import { displayWidth, formatLargeNumber, formatMoney, truncateDisplay } from './ui-format.mjs';
-import { findMouseTarget, MouseContext, MouseLayer, MouseTarget, ScreenHeader, ScreenKeysContext, SubTabs, useListWindow } from './ui-layout.mjs';
+import { findMouseTarget, FocusContext, HoverContext, MouseContext, MouseLayer, MouseTarget, Panel,
+  ScreenActionsContext, Selectable, SubTabs, listMove, useFocusZone, useListWindow, useScreenCursor } from './ui-layout.mjs';
+import { actionMatches, ActionBar, RowMenu, runButton, useClientFocus } from './ui-navigation.mjs';
 import { sectName } from '../node/names.mjs';
 
 const html = htm.bind(React.createElement);
@@ -44,18 +46,6 @@ const SCREEN_COMPONENTS = Object.freeze({
   shop: ShopScreen,
   social: SocialScreen,
   autopilot: AutopilotScreen,
-});
-
-const SCREEN_ACTIONS = Object.freeze({
-  battle: battleActions,
-  maps: battleActions,
-  party: battleActions,
-  role: roleActions,
-  bag: bagActions,
-  skills: skillsActions,
-  shop: shopActions,
-  social: socialActions,
-  autopilot: autopilotActions,
 });
 
 const CONNECTION_LABELS = Object.freeze({
@@ -150,22 +140,6 @@ function formatClock(at) {
     .map((part) => String(part).padStart(2, '0')).join(':');
 }
 
-function screenEntries(model, screen, status) {
-  const getActions = SCREEN_ACTIONS[screen];
-  if (!getActions) return [];
-  try {
-    return (getActions(model, status) || []).map((action, index) => ({
-      id: `action-${index}-${action.name || action.label || ''}`,
-      kind: action.kind === 'navigate' ? 'navigate' : 'action',
-      label: action.label || action.name || '操作',
-      key: action.key || '',
-      action,
-    }));
-  } catch {
-    return [];
-  }
-}
-
 function fuzzyScore(query, candidate) {
   const needle = query.toLocaleLowerCase();
   const haystack = String(candidate).toLocaleLowerCase();
@@ -216,134 +190,106 @@ function actionConfirmation(action) {
 
 function ScreenContent({ screen, model, status, params, roleId, overlayOpen, columns, rows, onAction, onPreview, onCommand, onNavigate, onToast }) {
   const Component = SCREEN_COMPONENTS[screen];
+  useFocusZone('content', { main: true, enabled: !Component });
   if (!Component) {
     const tab = SCREEN_TABS.find((entry) => entry.id === screen);
-    return html`<${ScreenHeader} title=${tab?.label || '页面'} context="下一版本提供" />`;
+    return html`<${Panel} title=${tab?.label || '页面'} zone="content" columns=${columns} rows=${rows} joinTop joinBottom>
+      <${Selectable} zone="content" selected width=${columns - 2}>下一版本提供</${Selectable}>
+    </${Panel}>`;
   }
   return html`<${Component} model=${model ?? {}} status=${status} params=${params} roleId=${roleId} overlayOpen=${overlayOpen} columns=${columns} rows=${rows}
     onAction=${onAction} onPreview=${onPreview} onCommand=${onCommand} onNavigate=${onNavigate} onToast=${onToast} />`;
 }
 
-function Roster({ roles, selectedRoleId, onSelectRole, onAdd, rows }) {
-  const index = roles.findIndex((role) => String(role.account?.id) === String(selectedRoleId));
-  const { start, end } = useListWindow(roles.length, index, rows - 4);
-  const scroll = (delta) => {
-    const role = roles[Math.min(roles.length - 1, Math.max(0, index + delta))];
-    if (role) onSelectRole(role.account.id);
+function Roster({ roles, selectedRoleId, onSelectRole, onAdd, rows, columns, wide }) {
+  const active = roles.findIndex((role) => String(role.account?.id) === String(selectedRoleId));
+  const [pending, setPending] = React.useState(null);
+  const cursor = pending?.roleId === selectedRoleId ? Math.min(pending.index, roles.length) : Math.max(0, active);
+  const select = (index) => setPending({ roleId: selectedRoleId, index });
+  const activate = (index) => {
+    select(index);
+    if (index === roles.length) onAdd();
+    else onSelectRole(roles[index].account.id);
   };
-  return html`<${Box} flexDirection="column" borderStyle="single" width=${ROSTER_WIDTH} flexShrink=${0} paddingX=${1} overflow="hidden">
-    <${Text} bold>角色${roles.length ? ` ${index + 1}/${roles.length}` : ''}</${Text}>
+  const focused = useFocusZone('roster', { order: -1000, onKey: (_input, key) => {
+    const next = listMove(cursor, roles.length + 1, {
+      ...key, upArrow: key.upArrow || (!wide && key.leftArrow), downArrow: key.downArrow || (!wide && key.rightArrow),
+    }, Math.max(1, rows - 4));
+    if (next !== undefined) select(next);
+    else if (key.return) activate(cursor);
+    else return false;
+    return true;
+  } });
+  const visible = useListWindow(roles.length, focused ? cursor : active, rows - 3);
+  const scroll = (delta) => select(Math.min(roles.length, Math.max(0, cursor + delta)));
+  const items = roles.map((role, index) => ({
+    id: role.account.id, index, hint: `选择角色 ${roleLabel(role)}`,
+    text: `${isAttentionRole(role) ? '!' : role.status?.connection?.state === 'online' ? '●' : '○'} ${roleLabel(role)}  ${shortState(role)}`,
+    color: stateColor(role),
+  }));
+  const add = { id: 'add-account', index: roles.length, text: '+ 添加账号', color: 'green', hint: '添加账号' };
+  const row = ({ id, index, hint, text, color }, width) => html`<${Selectable} key=${id} zone="roster" width=${width}
+    selected=${index === cursor} active=${index === active} color=${color} hint=${hint}
+    onClick=${() => activate(index)} flexShrink=${0}>${text}</${Selectable}>`;
+  const title = `角色${roles.length ? ` ${active + 1}/${roles.length}` : ''}`;
+  if (wide) return html`<${Panel} title=${title} zone="roster" columns=${columns} rows=${rows} omitRight>
     <${MouseTarget} flexDirection="column" flexGrow=${1} onWheel=${scroll}>
-      ${roles.slice(start, end).map((role) => {
-        const selected = String(role.account?.id) === String(selectedRoleId);
-        const prefix = isAttentionRole(role) ? '! ' : role.status?.connection?.state === 'online' ? '● ' : '○ ';
-        const label = truncateDisplay(`${prefix}${roleLabel(role)}  ${shortState(role)}`, ROSTER_WIDTH - 5);
-        return html`<${MouseTarget} key=${role.account?.id || roleLabel(role)} onClick=${() => onSelectRole(role.account?.id)}>
-          <${Text} color=${stateColor(role)} inverse=${selected}>${selected ? '›' : ' '}${label}</${Text}>
-        </${MouseTarget}>`;
-      })}
+      ${items.slice(visible.start, visible.end).map((item) => row(item, columns - 1))}
     </${MouseTarget}>
-    <${MouseTarget} onClick=${onAdd}><${Text} color="green">+ 添加账号</${Text}></${MouseTarget}>
-  </${Box}>`;
-}
+    ${row(add, columns - 1)}
+  </${Panel}>`;
 
-function RoleStrip({ roles, selectedRoleId, columns, onSelectRole, onAdd }) {
-  const segments = roles.map((role) => {
-    const selected = String(role.account?.id) === String(selectedRoleId);
-    const marker = isAttentionRole(role) ? '!' : role.status?.connection?.state === 'online' ? '●' : '○';
-    const text = `${selected ? '›' : ' '}${marker} ${roleLabel(role)} ${shortState(role)}`;
-    const color = isAttentionRole(role) ? 'yellow'
-      : role.status?.connection?.state === 'online' && role.status?.enabled ? 'green' : undefined;
-    return { text, color, selected, onClick: () => onSelectRole(role.account.id) };
-  });
-  if (!segments.length) segments.push({ text: '没有已添加账号' });
-  segments.push({ text: '+ 添加账号', color: 'green', onClick: onAdd });
-  let used = 0;
-  const visible = segments.map((segment, index) => {
-    const separator = index > 0 ? '  ' : '';
-    const available = Math.max(0, columns - 2 - used - displayWidth(separator));
-    const text = truncateDisplay(segment.text, available);
-    used += displayWidth(separator + text);
-    return { ...segment, text: separator + text };
-  }).filter((segment) => segment.text.trim());
-  return html`<${Box} flexShrink=${0}>${visible.map((segment, index) => html`
-    <${MouseTarget} key=${index} onClick=${segment.onClick} flexShrink=${0}>
-      <${Text} inverse=${segment.selected} color=${segment.color}>${segment.text}</${Text}>
-    </${MouseTarget}>`)}</${Box}>`;
-}
-
-function ScreenTabs({ active, columns, onNavigate }) {
-  return html`<${SubTabs} labels=${SCREEN_TABS.map(({ label }) => ({ label }))}
-    active=${SCREEN_TABS.findIndex(({ id }) => id === active)} columns=${columns}
-    onSelect=${(index) => onNavigate(SCREEN_TABS[index].id)} />`;
-}
-
-const GLOBAL_KEYS = [['Tab', '切页'], [',/.', '角色'], ['Ctrl+T', '托管'], ['Ctrl+P', '命令'],
-  ['?', '帮助'], ['Esc', '返回'], ['Ctrl+C/Q', '退出']];
-const KEY_NAMES = { '↑': 'upArrow', '↓': 'downArrow', '←': 'leftArrow', '→': 'rightArrow',
-  PgUp: 'pageUp', PgDn: 'pageDown', Home: 'home', End: 'end', Enter: 'return', Esc: 'escape',
-  Tab: 'tab', Space: 'space', '空格': 'space' };
-
-function sendHintKey(hint, column, onKey) {
-  let name = hint;
-  if (/^\d-\d$/u.test(name)) name = column >= 2 && column < 3 ? name[2] : name[0];
-  else if (name === 'Ctrl+C/Q') name = column === 7 ? 'Ctrl+Q' : 'Ctrl+C';
-  else if (name !== '/' && name.includes('/')) {
-    const slash = name.indexOf('/');
-    name = column > slash && column < name.length ? name.slice(slash + 1) : name.slice(0, slash);
-  } else if (/^[↑↓←→]+$/u.test(name)) name = name[Math.min(name.length - 1, column < name.length ? column : 0)];
-  if (name.startsWith('Ctrl+')) onKey(name.slice(5).toLowerCase(), { ctrl: true });
-  else if (KEY_NAMES[name]) onKey(name === 'Space' || name === '空格' ? ' ' : '', { [KEY_NAMES[name]]: true });
-  else onKey(name, {});
-}
-
-function hintWidth(hints, spacing = 2) {
-  return hints.reduce((width, [key, label], index) => width + (index ? spacing : 0) + displayWidth(`${key} ${label}`), 0);
-}
-
-function FooterHints({ hints, columns, onKey, spacing = 2 }) {
-  let used = 0;
-  return hints.map(([key, label], index) => {
-    const prefix = index ? spacing : 0;
-    const text = truncateDisplay(`${key} ${label}`, columns - used - prefix);
-    if (displayWidth(text) <= displayWidth(key)) return null;
-    used += prefix + displayWidth(text);
-    return html`<${MouseTarget} key=${key} width=${prefix + displayWidth(text)} flexShrink=${0}
-      onClick=${({ column }) => { if (column >= prefix) sendHintKey(key, column - prefix, onKey); }}>
-      <${Text} dimColor>${' '.repeat(prefix) + text}</${Text}>
-    </${MouseTarget}>`;
-  });
-}
-
-function footerLayout(hints, columns, overlay) {
-  const unique = [...new Map(hints.map((hint) => [hint[0], hint])).values()];
-  const gap = unique.length ? 5 : 0;
-  const availableGlobals = GLOBAL_KEYS.filter(([key]) => !unique.some((hint) => hint[0] === key));
-  const globals = overlay ? [] : hintWidth(unique) + gap + hintWidth(availableGlobals) <= columns
-    ? availableGlobals : [['?', '帮助']];
-  const screenWidth = columns - hintWidth(globals) - (globals.length ? gap : 0);
-  const spacing = hintWidth(unique) <= screenWidth ? 2 : 1;
-  const lines = [[]];
-  for (const hint of unique) {
-    const line = lines.at(-1);
-    if (line.length && hintWidth([...line, hint], spacing) > screenWidth) lines.push([hint]);
-    else line.push(hint);
-  }
-  return { lines, globals, spacing, screenWidth };
-}
-
-function GlobalFooter({ layout, columns, onKey }) {
-  return html`<${Box} flexDirection="column" flexShrink=${0}>
-    ${layout.lines.map((hints, index) => {
-      const last = index === layout.lines.length - 1;
-      return html`<${Box} key=${index}>
-        <${FooterHints} hints=${hints} columns=${last ? layout.screenWidth : columns} spacing=${layout.spacing} onKey=${onKey} />
-        <${Box} flexGrow=${1} />
-        ${last && layout.globals.length && hints.length ? html`<${Text} dimColor>  │  </${Text}>` : null}
-        ${last ? html`<${FooterHints} hints=${layout.globals} columns=${hintWidth(layout.globals)} onKey=${onKey} />` : null}
-      </${Box}>`;
+  const segments = [...items, add];
+  const anchor = focused ? cursor : Math.max(0, active);
+  let first = 0;
+  while (first < anchor && displayWidth(segments.slice(first, anchor + 1).map(({ text }) => text).join('  ')) > columns - 2) first++;
+  let remaining = columns - 2;
+  return html`<${Panel} title=${title} zone="roster" columns=${columns} rows=${2} joinBottom>
+    <${MouseTarget} onWheel=${scroll} flexShrink=${0} height=${1} overflow="hidden">
+    ${segments.slice(first).map((item, offset) => {
+      const width = Math.min(displayWidth(item.text), remaining);
+      if (width < 2) return null;
+      remaining -= width + 2;
+      return html`<${React.Fragment} key=${item.id}>${offset ? html`<${Text}>  </${Text}>` : null}${row(item, width)}</${React.Fragment}>`;
     })}
-  </${Box}>`;
+    </${MouseTarget}>
+  </${Panel}>`;
+}
+
+function ScreenTabs({ active, columns, onNavigate, joinTop }) {
+  return html`<${Panel} title="页签" zone="tabs" columns=${columns} rows=${2} joinTop=${joinTop}
+    topLeftGlyph=${joinTop ? undefined : '┬'} joinBottom>
+    <${SubTabs} labels=${SCREEN_TABS.map(({ label }) => ({ label }))}
+      active=${SCREEN_TABS.findIndex(({ id }) => id === active)} columns=${columns - 2} zone="tabs" order=${-900}
+      onSelect=${(index) => onNavigate(SCREEN_TABS[index].id)} />
+  </${Panel}>`;
+}
+
+const GLOBAL_KEYS = 'Tab/Shift+Tab 焦点  [/] 切页  ,/. 角色  Ctrl+T 托管  Ctrl+P 命令  Ctrl+L 日志  ? 帮助  Esc 返回  Ctrl+C/Q 退出';
+const COMPACT_KEYS = 'Tab 焦点 [/] 切页 ,/. 角色 ^T 托管 ^P 命令 Ctrl+L 日志 ? 帮助 Esc 返回 ^C/Q 退出';
+
+function RecentLog({ entries, columns, limit, show, wide }) {
+  const lines = entries.slice(-limit);
+  const [position, setPosition] = useScreenCursor('recent-log', null);
+  const cursor = Math.max(0, Math.min(position ?? lines.length - 1, lines.length - 1));
+  useFocusZone('recent-log', { enabled: show, order: 1100, onKey: (_input, key) => {
+    const next = listMove(cursor, lines.length, key, limit);
+    if (next === undefined) return false;
+    setPosition(next);
+    return true;
+  } });
+  if (!show) return null;
+  return html`<${Panel} title="日志" zone="recent-log" columns=${columns} rows=${limit + 2} joinTop
+    bottomLeftGlyph=${wide ? '┴' : undefined}>
+    ${lines.length ? lines.map((entry, index) => {
+      const time = entry.time || (entry.at != null ? formatClock(entry.at) : '');
+      return html`<${Selectable} key=${index} zone="recent-log" width=${columns - 2} selected=${index === cursor}
+        color=${['warn', 'warning', 'error'].includes(entry.level) ? 'yellow' : entry.level === 'success' ? 'green' : undefined}
+        hint="定位日志" onClick=${() => setPosition(index)} onWheel=${(delta) => setPosition(Math.max(0, Math.min(lines.length - 1, cursor + delta)))}>
+        ${[time, entry.text].filter(Boolean).join(' ')}
+      </${Selectable}>`;
+    }) : html`<${Selectable} zone="recent-log" width=${columns - 2} selected dimColor>暂无日志</${Selectable}>`}
+  </${Panel}>`;
 }
 
 function ToastLine({ toast, columns }) {
@@ -368,6 +314,8 @@ export function ClientApp({
   screenParams: suppliedParams = EMPTY_PARAMS,
   columns: suppliedColumns,
   rows: suppliedRows,
+  showLog = true,
+  onToggleLog,
   onSelectRole = () => {},
   onNavigate = () => {},
   onInput = () => {},
@@ -381,17 +329,21 @@ export function ClientApp({
   const columns = Math.max(20, Number(suppliedColumns || stdout?.columns || 80));
   const rows = Math.max(10, Number(suppliedRows || stdout?.rows || 24));
   const roles = React.useMemo(() => orderedRoles(suppliedRoles), [suppliedRoles]);
+  const [localLog, setLocalLog] = React.useState(showLog);
+  const logVisible = onToggleLog ? showLog : localLog;
   const [screen, setScreen] = React.useState(suppliedScreen);
   const [screenParams, setScreenParams] = React.useState(suppliedParams || {});
   const [overlay, setOverlayState] = React.useState(null);
   const overlayRef = React.useRef(null);
   const passwordInput = React.useRef('');
+  const pendingCodeInput = React.useRef(null);
   const setOverlay = React.useCallback((nextValue) => {
     const next = typeof nextValue === 'function' ? nextValue(overlayRef.current) : nextValue;
     overlayRef.current = next;
     setOverlayState(next);
   }, []);
   const [toasts, setToasts] = React.useState([]);
+  const [hover, setHover] = React.useState(null);
   const [now, setNow] = React.useState(Date.now());
   const selectedRole = roles.find((role) => String(role.account?.id) === String(selectedRoleId)) || roles[0] || null;
   const roleId = selectedRole?.account?.id ?? null;
@@ -399,11 +351,23 @@ export function ClientApp({
   const screenModel = selectedRole?.models?.[screen] ?? selectedRole?.models?.[activeTab] ?? null;
   const screenHandlers = React.useRef(new Set());
   const mouseTargets = React.useRef(new Set());
-  const [screenKeys, setScreenKeys] = React.useState({});
-  const screenHints = screenKeys[screen] || [];
-  const registerKeys = React.useCallback((hints) => {
-    setScreenKeys((previous) => ({ ...previous, [screen]: hints }));
-  }, [screen]);
+  const openRowMenu = React.useCallback((buttons) => {
+    if (buttons.length) setOverlay({ type: 'rowMenu', buttons, selected: 0 });
+  }, [setOverlay]);
+  const focus = useClientFocus(screen, roleId, overlay, openRowMenu);
+  const { resetFocus } = focus;
+  const scope = focus.context.cursorScope;
+  const [actions, setActions] = React.useState(null);
+  const [actionPositions, setActionPositions] = React.useState({});
+  const buttonIndex = actionPositions[scope] || 0;
+  const selectButton = (index) => setActionPositions((positions) => ({ ...positions, [scope]: index }));
+  const registerActions = React.useCallback((buttons, current) => {
+    setActions({ scope, buttons, current });
+  }, [scope]);
+  const screenButtons = React.useMemo(() => {
+    if (actions?.scope !== scope) return [];
+    return actions.buttons.map((button, index) => ({ ...button, run: (key) => actions.current.current[index]?.run?.(key) }));
+  }, [actions, scope]);
   const screenRef = React.useRef(screen);
   const paramsRef = React.useRef(screenParams);
   const roleIdRef = React.useRef(roleId);
@@ -421,6 +385,7 @@ export function ClientApp({
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
   }, []);
+  React.useEffect(() => () => overlayRef.current?.controller?.abort(), []);
   React.useEffect(() => {
     const active = toasts.at(-1);
     if (!active) return undefined;
@@ -442,14 +407,32 @@ export function ClientApp({
     setOverlay(null);
   }, [setOverlay]);
 
+  const toggleLog = React.useCallback(() => {
+    const visible = !logVisible;
+    try {
+      if (onToggleLog) onToggleLog(visible);
+      else setLocalLog(visible);
+      const active = overlayRef.current;
+      if (active?.type === 'palette') {
+        const allEntries = active.allEntries.map((entry) => entry.id === 'toggle-log'
+          ? { ...entry, label: visible ? '隐藏日志' : '显示日志' } : entry);
+        const entries = matchingEntries(allEntries, active.query);
+        setOverlay({ ...active, allEntries, entries, selected: Math.min(active.selected, Math.max(0, entries.length - 1)) });
+      }
+    } catch (error) {
+      toast(sanitizeError(error), 'warning');
+    }
+  }, [logVisible, onToggleLog, setOverlay, toast]);
+
   const navigate = React.useCallback((nextScreen, params = {}) => {
     const next = String(nextScreen || 'battle');
     const nextParams = params || {};
     closeOverlay();
+    resetFocus();
     setScreen(next);
     setScreenParams(nextParams);
     onNavigate(roleIdRef.current, next, nextParams);
-  }, [closeOverlay, onNavigate]);
+  }, [closeOverlay, onNavigate, resetFocus]);
 
   const selectAdjacentRole = React.useCallback((direction) => {
     if (roles.length < 2) return;
@@ -463,7 +446,7 @@ export function ClientApp({
     const controller = new AbortController();
     closeOverlay();
     setOverlay({ type: 'addAccount', field: 'mode', linuxdo: false,
-      values: { site: 'tl', username: '', name: '' }, passwordLength: 0,
+      values: { site: 'tl', username: '', code: '', name: '' }, passwordLength: 0,
       busy: false, error: '', address: '', controller });
   }, [closeOverlay, setOverlay]);
 
@@ -511,23 +494,31 @@ export function ClientApp({
     else void sendAction(descriptor);
   }, [confirmOrSend, sendAction]);
 
+  const connection = selectedRole?.status?.connection?.state;
+  const buttons = React.useMemo(() => ['revoked', 'failed'].includes(connection)
+    ? [{ key: 'r', label: '重新登录', run: () => requestCommand('relogin') }, ...screenButtons]
+    : screenButtons, [connection, requestCommand, screenButtons]);
+  const screenHints = React.useMemo(() => buttons.map(({ key, label }) => [key, label]), [buttons]);
+
   const allPaletteEntries = React.useCallback(() => {
     const pageEntries = SCREEN_TABS.map((tab) => ({
       id: `screen-${tab.id}`, kind: 'screen', label: tab.label, key: '', screen: tab.id,
     }));
-    const actions = screenEntries(screenModel, screen, selectedRole?.status);
-    const connection = selectedRole?.status?.connection?.state;
-    if (['revoked', 'failed'].includes(connection)) actions.unshift({
-      id: 'action-relogin', kind: 'action', label: '重新登录', key: 'r',
-      action: { kind: 'command', name: 'relogin', args: {} },
-    });
-    return [...pageEntries, ...actions];
-  }, [screen, screenModel, selectedRole]);
+    const entries = buttons.map((button, index) => ({
+      id: `button-${index}`, kind: 'button', label: button.label, key: button.key || '', reason: button.reason,
+      run: () => runButton(button, toast),
+    }));
+    return [
+      { id: 'toggle-log', kind: 'button', label: logVisible ? '隐藏日志' : '显示日志', key: 'Ctrl+L' },
+      ...pageEntries, ...entries,
+    ];
+  }, [buttons, toast, logVisible]);
 
   const openPalette = React.useCallback(() => {
     const allEntries = allPaletteEntries();
     closeOverlay();
-    setOverlay({ type: 'palette', entries: matchingEntries(allEntries, ''), allEntries, query: '', selected: 0 });
+    setOverlay({ type: 'palette', entries: matchingEntries(allEntries, ''), allEntries,
+      query: '', selected: 0, focus: 'query' });
   }, [allPaletteEntries, closeOverlay]);
 
   const openHelp = React.useCallback(() => {
@@ -567,27 +558,53 @@ export function ClientApp({
     }
     setOverlay({ ...active, busy: true, error: '' });
     const currentForm = () => overlayRef.current?.controller === active.controller;
+    const code = values.code.trim();
+    const readCode = (signal) => new Promise((resolve, reject) => {
+      const cancelled = () => {
+        if (pendingCodeInput.current === finish) pendingCodeInput.current = null;
+        reject(signal.reason);
+      };
+      const finish = (value) => {
+        if (pendingCodeInput.current !== finish) return;
+        pendingCodeInput.current = null;
+        signal.removeEventListener('abort', cancelled);
+        if (currentForm()) setOverlay({ ...overlayRef.current, waitingCode: false });
+        resolve(value);
+      };
+      if (signal.aborted) return cancelled();
+      pendingCodeInput.current = finish;
+      signal.addEventListener('abort', cancelled, { once: true });
+      if (currentForm()) setOverlay({ ...overlayRef.current, waitingCode: true, field: 'code' });
+    });
     try {
       const account = await onAddAccount({ site: values.site, username: values.username.trim(),
-        password, name: values.name.trim(), linuxdo }, {
+        password, code, name: values.name.trim(), linuxdo }, {
         signal: active.controller.signal,
+        readCode,
         onAddress: (address) => {
           if (currentForm()) setOverlay({ ...overlayRef.current, address: sanitizeError(address, password) });
+        },
+        onCodeAddress: (address) => {
+          if (currentForm()) setOverlay({ ...overlayRef.current, codeAddress: sanitizeError(address, password) });
         },
       });
       if (!currentForm()) return;
       passwordInput.current = '';
       setOverlay(null);
-      toast(`已添加 ${account?.name || account?.username || '账号'}`);
+      toast(account?.message || `已添加 ${account?.name || account?.username || '账号'}`);
     } catch (error) {
-      if (currentForm()) setOverlay({ ...overlayRef.current, busy: false, error: sanitizeError(error, password) });
+      if (currentForm()) {
+        const latest = overlayRef.current;
+        setOverlay({ ...latest, busy: false, waitingCode: false, address: '',
+          error: sanitizeError(sanitizeError(error, password), latest.values.code.trim()) });
+      }
     }
   }, [onAddAccount, setOverlay, toast]);
 
   const editAccountField = React.useCallback((active, edit) => {
     const isPassword = active.field === 'password';
     const value = edit(isPassword ? passwordInput.current : active.values[active.field] || '');
-    if (value.length > (isPassword ? 256 : 100)) return;
+    if (value.length > (isPassword ? 256 : active.field === 'code' ? 2048 : 100)) return;
     if (isPassword) {
       passwordInput.current = value;
       setOverlay({ ...active, passwordLength: [...value].length, error: '' });
@@ -601,35 +618,36 @@ export function ClientApp({
       closeOverlay();
       return true;
     }
+    if (key.tab) {
+      setOverlay({ ...active, focus: active.focus === 'list' ? 'query' : 'list' });
+      return true;
+    }
     if (key.return) {
       const selected = active.entries[active.selected];
       if (!selected) return true;
       if (selected.kind === 'screen') navigate(selected.screen);
-      else if (selected.kind === 'navigate') navigate(selected.action.screen, selected.action.params || {});
       else {
         closeOverlay();
-        requestAction(selected.action);
+        if (selected.id === 'toggle-log') toggleLog();
+        else selected.run();
       }
       return true;
     }
-    if (key.upArrow || (!active.query && input === 'k')) {
-      setOverlay({ ...active, selected: Math.max(0, active.selected - 1) });
-      return true;
-    }
-    if (key.downArrow || (!active.query && input === 'j')) {
-      setOverlay({ ...active, selected: Math.min(Math.max(0, active.entries.length - 1), active.selected + 1) });
+    const next = listMove(active.selected, active.entries.length, key, 5);
+    if (next !== undefined && (active.focus === 'list' || key.upArrow || key.downArrow)) {
+      setOverlay({ ...active, selected: next, focus: 'list' });
       return true;
     }
     if (key.backspace || key.delete) {
       const query = active.query.slice(0, -1);
       const entries = matchingEntries(active.allEntries, query);
-      setOverlay({ ...active, query, entries, selected: 0 });
+      setOverlay({ ...active, query, entries, selected: 0, focus: 'query' });
       return true;
     }
     if (isPrintable(input)) {
       const query = active.query + input;
       const entries = matchingEntries(active.allEntries, query);
-      setOverlay({ ...active, query, entries, selected: 0 });
+      setOverlay({ ...active, query, entries, selected: 0, focus: 'query' });
       return true;
     }
     return true;
@@ -637,9 +655,21 @@ export function ClientApp({
 
   const handleAccountKey = (input, key) => {
     const active = overlayRef.current;
-    if (active?.type !== 'addAccount' || active.busy) return false;
-    const fields = ['mode', 'site', ...(active.linuxdo ? [] : ['username', 'password']), 'name'];
+    if (active?.type !== 'addAccount' || (active.busy && !active.waitingCode)) return false;
+    if (active.waitingCode) {
+      if (key.return && active.values.code.trim()) pendingCodeInput.current?.(active.values.code.trim());
+      else if (key.backspace || key.delete) editAccountField(active, (value) => value.slice(0, -1));
+      else if (isPrintable(input)) editAccountField(active, (value) => value + input);
+      return true;
+    }
+    const fields = ['mode', 'site', ...(active.linuxdo ? ['code'] : ['username', 'password']), 'name'];
     const index = Math.max(0, fields.indexOf(active.field));
+    if (key.tab) {
+      const direction = key.shift ? -1 : 1;
+      const next = (index + direction + fields.length) % fields.length;
+      setOverlay({ ...active, field: fields[next], error: '' });
+      return true;
+    }
     if (key.upArrow || key.downArrow) {
       const next = (index + (key.downArrow ? 1 : -1) + fields.length) % fields.length;
       setOverlay({ ...active, field: fields[next], error: '' });
@@ -658,6 +688,16 @@ export function ClientApp({
     if (active.field === 'mode' && (input === '1' || input === '2')) {
       const linuxdo = input === '2';
       setOverlay({ ...active, linuxdo, field: 'site', error: '' });
+      return true;
+    }
+    if (active.field === 'mode' && (key.leftArrow || key.rightArrow)) {
+      setOverlay({ ...active, linuxdo: key.rightArrow, error: '' });
+      return true;
+    }
+    if (active.field === 'site' && (key.leftArrow || key.rightArrow)) {
+      const sites = ['tl', 'tl2', 'tl3'];
+      const next = (sites.indexOf(active.values.site) + (key.rightArrow ? 1 : 2)) % sites.length;
+      setOverlay({ ...active, values: { ...active.values, site: sites[next] }, error: '' });
       return true;
     }
     if (active.field === 'site' && ['1', '2', '3'].includes(input)) {
@@ -686,7 +726,15 @@ export function ClientApp({
     if (active.type === 'palette') return handlePaletteKey(input, key);
     if (active.type === 'addAccount') return handleAccountKey(input, key);
     if (active.type === 'confirm') {
+      if (key.tab || key.leftArrow || key.rightArrow) {
+        setOverlay({ ...active, selected: active.selected === 1 ? 0 : 1 });
+        return true;
+      }
       if (key.return) {
+        if (active.selected === 1) {
+          closeOverlay();
+          return true;
+        }
         setOverlay(null);
         void sendAction(active.action);
       }
@@ -709,7 +757,11 @@ export function ClientApp({
       }
       return true;
     }
-    if (active.type === 'help') return true;
+    if (active.type === 'help') {
+      const next = listMove(active.selected ?? 0, helpRows(active).length, key, 5);
+      if (next !== undefined) setOverlay({ ...active, selected: next });
+      return true;
+    }
     return true;
   };
 
@@ -720,24 +772,74 @@ export function ClientApp({
     if (currentRoleId != null && gameScreen) onInput(currentRoleId);
   };
 
+  const chooseRowAction = (index) => {
+    const menu = overlayRef.current;
+    if (menu?.type !== 'rowMenu') return;
+    const button = menu.buttons[index];
+    if (!button) return;
+    if (!button.reason) closeOverlay();
+    else setOverlay({ ...menu, selected: index });
+    runButton(button, toast);
+  };
+
+  const handleRowMenuKey = (menu, input, key) => {
+    const next = key.tab ? (menu.selected + (key.shift ? -1 : 1) + menu.buttons.length) % menu.buttons.length
+      : listMove(menu.selected, menu.buttons.length, key, 5);
+    if (next !== undefined) setOverlay({ ...menu, selected: next });
+    else if (key.return) chooseRowAction(menu.selected);
+    else if (!key.ctrl && !key.meta) {
+      const index = menu.buttons.findIndex((button) => actionMatches(button, input, key));
+      if (index >= 0) chooseRowAction(index);
+    }
+  };
+
   const handleKey = (input, key, notify = true) => {
     if (notify) notifyInput();
     const control = key.ctrl ? input.toLowerCase() : '';
-    if (overlayRef.current) {
-      if (key.escape || control === 'c') closeOverlay();
-      else if (!key.ctrl && !key.tab) handleOverlayKey(input, key);
+    if (control === 'l') {
+      toggleLog();
+      return;
+    }
+    if (control === 'c' && overlayRef.current) {
+      closeOverlay();
+      quitAtRef.current = 0;
       return;
     }
     if (control === 'c' || control === 'q') {
       const nowAt = Date.now();
       if (nowAt - quitAtRef.current <= QUIT_INTERVAL) {
         quitAtRef.current = 0;
+        closeOverlay();
         onQuit();
       } else {
         quitAtRef.current = nowAt;
         const running = roles.some((role) => role.status?.enabled);
         toast(running ? '角色仍在托管，再按一次退出' : '再按一次退出');
       }
+      return;
+    }
+    const activeOverlay = overlayRef.current;
+    const editingText = activeOverlay
+      ? activeOverlay.type === 'input' || activeOverlay.type === 'addAccount' ||
+        (activeOverlay.type === 'palette' && activeOverlay.focus === 'query')
+      : focus.focused?.editing;
+    if (!editingText && !key.meta && !key.ctrl) {
+      if (input === '[' || input === ']') {
+        const current = SCREEN_TABS.findIndex((tab) => tab.id === activeTab);
+        const direction = input === '[' ? -1 : 1;
+        const next = SCREEN_TABS[(current + direction + SCREEN_TABS.length) % SCREEN_TABS.length];
+        navigate(next.id);
+        return;
+      }
+      if (input === ',' || input === '.') {
+        selectAdjacentRole(input === ',' ? -1 : 1);
+        return;
+      }
+    }
+    if (activeOverlay) {
+      if (key.escape) closeOverlay();
+      else if (activeOverlay.type === 'rowMenu') handleRowMenuKey(activeOverlay, input, key);
+      else if (!key.ctrl && !key.meta) handleOverlayKey(input, key);
       return;
     }
     if (control === 'p') {
@@ -751,50 +853,51 @@ export function ClientApp({
       return;
     }
     if (key.tab) {
-      const current = SCREEN_TABS.findIndex((tab) => tab.id === activeTab);
-      const direction = key.shift ? -1 : 1;
-      const next = SCREEN_TABS[(current + direction + SCREEN_TABS.length) % SCREEN_TABS.length];
-      navigate(next.id);
+      focus.changeZone(key.shift ? -1 : 1);
       return;
     }
-    if (!key.meta && !key.ctrl && input === ',') {
-      selectAdjacentRole(-1);
-      return;
-    }
-    if (!key.meta && !key.ctrl && input === '.') {
-      selectAdjacentRole(1);
-      return;
-    }
-    if (input === 'r' && !key.meta && !key.ctrl && selectedRole &&
-        ['revoked', 'failed'].includes(selectedRole.status?.connection?.state)) {
-      requestCommand('relogin');
-      return;
+    const zoneHandler = focus.focused?.handler.current;
+    if (focus.focused?.editing && !key.ctrl && !key.meta) {
+      if (zoneHandler?.(input, key) || !key.escape) return;
     }
     if (!key.meta && !key.ctrl && input === '?') {
       openHelp();
       return;
     }
-    if (input === '+' && !key.ctrl) {
-      showAddAccount();
-      return;
-    }
     if (key.escape) {
-      const claimed = dispatchScreenInput(input, key);
-      if (!claimed && paramsRef.current?.parent) navigate(paramsRef.current.parent, {});
+      const claimed = zoneHandler?.(input, key) || dispatchScreenInput(input, key);
+      if (claimed) return;
+      const parent = paramsRef.current?.parent || (['maps', 'party'].includes(screen) ? 'battle' : null);
+      if (parent) navigate(parent, {});
+      else resetFocus();
       return;
     }
     if (key.ctrl || key.meta) return;
-    dispatchScreenInput(input, key);
+    if (key.return || key.upArrow || key.downArrow || key.leftArrow || key.rightArrow ||
+        key.home || key.end || key.pageUp || key.pageDown) {
+      zoneHandler?.(input, key);
+      return;
+    }
+    const button = buttons.find((entry) => actionMatches(entry, input, key));
+    if (button) {
+      runButton(button, toast, input);
+      return;
+    }
+    if (!zoneHandler?.(input, key) && !dispatchScreenInput(input, key) && input === '+') showAddAccount();
   };
 
   const handlePaste = React.useCallback((text) => {
     const active = overlayRef.current;
     const pasted = normalizePaste(text);
-    if (!active || !pasted) return;
+    if (!pasted) return;
+    if (!active) {
+      if (focus.focused?.editing) handleKey(pasted, {});
+      return;
+    }
 
     if (active.type === 'palette') {
       const query = active.query + pasted;
-      setOverlay({ ...active, query, entries: matchingEntries(active.allEntries, query), selected: 0 });
+      setOverlay({ ...active, query, entries: matchingEntries(active.allEntries, query), selected: 0, focus: 'query' });
       return;
     }
 
@@ -806,7 +909,7 @@ export function ClientApp({
       return;
     }
 
-    if (active.type !== 'addAccount' || active.busy) return;
+    if (active.type !== 'addAccount' || (active.busy && !active.waitingCode)) return;
     if (active.field === 'mode') {
       const mode = pasted.trim();
       if (mode === '1' || mode === '2') {
@@ -823,7 +926,7 @@ export function ClientApp({
     }
 
     editAccountField(active, (value) => value + pasted);
-  }, [editAccountField, setOverlay]);
+  }, [editAccountField, setOverlay, focus.focused, handleKey]);
 
   const registerScreenHandler = React.useCallback((handler) => {
     screenHandlers.current.add(handler);
@@ -847,75 +950,105 @@ export function ClientApp({
   }, []);
   const receiveMouse = React.useRef(null);
   receiveMouse.current = (event) => {
+    if (event.release) return;
     const hit = findMouseTarget(mouseTargets.current, event, overlayRef.current ? 'overlay' : 'screen');
-    if (!hit) return;
-    notifyInput();
-    hit();
+    if (event.motion || (event.button & 32)) {
+      setHover((current) => current?.id === hit?.id && current?.hint === hit?.hint
+        ? current : hit ? { id: hit.id, hint: hit.hint } : null);
+    }
+    if (hit?.run) {
+      notifyInput();
+      hit.run();
+    }
   };
   React.useLayoutEffect(() => mouse?.subscribe((event) => receiveMouse.current(event)), [mouse]);
+  const overlayOpen = Boolean(overlay);
+  React.useLayoutEffect(() => { setHover(null); }, [screen, roleId, overlayOpen]);
 
-  let hints = screenHints;
-  if (selectedRole && ['revoked', 'failed'].includes(selectedRole.status?.connection?.state)) {
-    hints = [['r', '重新登录'], ...hints];
-  }
+  const wide = columns >= 100;
+  const screenColumns = columns - (wide ? ROSTER_WIDTH : 0);
+  const logLimit = rows < 30 ? 3 : 5;
+  const logRows = logVisible ? logLimit + 2 : 0;
+  const bodyRows = rows - 3 - (toasts.length ? 1 : 0);
+  const actionRows = logVisible ? 2 : 3;
+  const contentRows = Math.max(1, bodyRows - (wide ? 0 : 2) - 2 - logRows - actionRows);
+  const overlayRows = contentRows + actionRows;
+  const rowMenu = overlay?.type === 'rowMenu';
+  const menuColumns = Math.min(34, screenColumns - 2);
   const palette = overlay?.type === 'palette' ? overlay : null;
-  const paletteSize = Math.min(16, Math.max(1, rows - 11));
+  const paletteSize = Math.max(1, overlayRows - (logVisible ? 4 : 5));
   const paletteStart = palette ? Math.max(0, Math.min(palette.entries.length - paletteSize, palette.selected - paletteSize + 1)) : 0;
-  const visibleOverlay = palette ? { ...palette, offset: paletteStart,
+  const visibleOverlay = palette ? { ...palette, offset: paletteStart, matchCount: palette.entries.length,
     entries: palette.entries.slice(paletteStart, paletteStart + paletteSize) } : overlay;
-  const overlayHints = overlay?.type === 'palette' ? [['↑↓', '选择'], ['Enter', '执行'], ['Esc', '关闭']]
-    : overlay?.type === 'addAccount' && !overlay.busy ? [['↑↓', '选择字段'], ['Enter', '下一项/提交'], ['Esc', '关闭']]
-    : ['confirm', 'input'].includes(overlay?.type) ? [['Enter', '确认'], ['Esc', '取消']] : [['Esc', '关闭']];
   const activateOverlayRow = (index) => {
     const active = overlayRef.current;
     if (active?.type === 'palette') {
-      if (active.selected === index) handleOverlayKey('', { return: true });
-      else setOverlay({ ...active, selected: index });
-    } else if (active?.type === 'addAccount' && !active.busy) setOverlay({ ...active, field: index, error: '' });
+      if (index === 'query') {
+        setOverlay({ ...active, focus: 'query' });
+      } else {
+        setOverlay({ ...active, selected: index, focus: 'list' });
+        handlePaletteKey('', { return: true });
+      }
+    } else if (active?.type === 'addAccount' && !active.busy) {
+      setOverlay({ ...active, field: index, error: '' });
+    } else if (active?.type === 'confirm') {
+      setOverlay({ ...active, selected: index });
+      handleOverlayKey('', { return: true });
+    }
   };
-  const wide = columns >= 100;
-  const screenColumns = columns - (wide ? ROSTER_WIDTH : 0);
-  const footer = footerLayout(overlay ? overlayHints : hints, columns, Boolean(overlay));
-  const contentRows = rows - 4 - footer.lines.length - (wide ? 0 : 1) - (toasts.length ? 1 : 0);
   const clock = formatClock(now);
   const topWidth = Math.max(1, columns - displayWidth(clock) - 2);
   const topLeft = truncateDisplay(topBarText(selectedRole, now, topWidth), topWidth);
   const topPadding = Math.max(1, columns - displayWidth(topLeft) - displayWidth(clock));
+  const refusal = rowMenu ? overlay.buttons[overlay.selected]?.reason
+    : !overlay && focus.context.focused === 'actions' && buttons[Math.min(buttonIndex, buttons.length - 1)]?.reason;
+  const status = hover?.hint || refusal || ' ';
+  const footer = truncateDisplay(displayWidth(GLOBAL_KEYS) <= columns ? GLOBAL_KEYS : COMPACT_KEYS, columns);
 
   return html`<${ScreenInputContext.Provider} value=${registerScreenHandler}>
     <${MouseContext.Provider} value=${registerMouseTarget}>
-    <${ScreenKeysContext.Provider} value=${registerKeys}>
+    <${HoverContext.Provider} value=${hover?.id}>
+    <${FocusContext.Provider} value=${focus.context}>
+    <${ScreenActionsContext.Provider} value=${registerActions}>
     <${Box} flexDirection="column" width=${columns} height=${rows}>
       <${Box}>
         <${Text}>${topLeft}${' '.repeat(topPadding)}${clock}</${Text}>
       </${Box}>
       <${ToastLine} toast=${toasts.at(-1)} columns=${columns} />
-      <${Box} flexDirection=${wide ? 'row' : 'column'} flexGrow=${1} flexBasis=${0}>
-        ${wide ? html`<${Roster} roles=${roles} selectedRoleId=${roleId} rows=${contentRows + 3}
-          onSelectRole=${onSelectRole} onAdd=${showAddAccount} />` : html`<${RoleStrip} roles=${roles} selectedRoleId=${roleId}
-            columns=${columns} onSelectRole=${onSelectRole} onAdd=${showAddAccount} />`}
-        <${Box} flexDirection="column" width=${screenColumns} flexGrow=${1}>
-          <${ScreenTabs} active=${activeTab} columns=${screenColumns} onNavigate=${navigate} />
-          <${Box} flexDirection="column" borderStyle="single" flexGrow=${1} flexBasis=${0} paddingX=${1} overflow="hidden">
-            <${Box} display=${overlay ? 'none' : 'flex'} flexDirection="column" flexGrow=${1}>
-              <${ScreenContent} key=${`${roleId}:${screen}`} screen=${screen} model=${screenModel ?? {}}
+      <${Box} flexDirection=${wide ? 'row' : 'column'} height=${bodyRows} flexShrink=${0}>
+        <${Roster} roles=${roles} selectedRoleId=${roleId} rows=${wide ? bodyRows : 2} wide=${wide}
+          columns=${wide ? ROSTER_WIDTH : columns} onSelectRole=${onSelectRole} onAdd=${showAddAccount} />
+        <${Box} flexDirection="column" width=${screenColumns}>
+          <${ScreenTabs} key=${`tabs:${scope}`} active=${activeTab} columns=${screenColumns} onNavigate=${navigate} joinTop=${!wide} />
+          <${Box} flexDirection="column" height=${overlayRows} flexShrink=${0} overflow="hidden">
+            <${Box} display=${overlay && !rowMenu ? 'none' : 'flex'} flexDirection="column" height=${contentRows} flexShrink=${0} overflow="hidden">
+              <${ScreenContent} key=${scope} screen=${screen} model=${screenModel ?? {}}
                 status=${selectedRole?.status} params=${screenParams} roleId=${roleId}
-                overlayOpen=${Boolean(overlay)} columns=${screenColumns - 4} rows=${contentRows}
+                overlayOpen=${overlayOpen} columns=${screenColumns} rows=${contentRows}
                 onAction=${requestAction} onPreview=${(name, args) => onAction(roleId, { name, args })}
                 onCommand=${requestCommand} onNavigate=${navigate} onToast=${toast} />
             </${Box}>
+            ${!overlay || rowMenu ? html`<${ActionBar} buttons=${buttons} buttonIndex=${buttonIndex}
+              onSelect=${selectButton} columns=${screenColumns} toast=${toast} joinBottom=${logVisible} wide=${wide} />` : null}
             ${overlay ? html`<${MouseLayer.Provider} value="overlay">
-              <${UiOverlay} overlay=${visibleOverlay} columns=${screenColumns - 4} rows=${contentRows}
-                onRow=${activateOverlayRow} onWheel=${(delta) => handleKey('', { [delta < 0 ? 'upArrow' : 'downArrow']: true }, false)} />
+              ${rowMenu ? html`<${Box} position="absolute" marginLeft=${screenColumns - menuColumns - 1} marginTop=${1}>
+                <${RowMenu} overlay=${overlay} columns=${menuColumns} rows=${overlayRows} onChoose=${chooseRowAction} />
+              </${Box}>` : html`<${UiOverlay} overlay=${visibleOverlay}
+                  columns=${screenColumns} rows=${overlayRows} joinBottom=${logVisible} wide=${wide}
+                  onRow=${activateOverlayRow} onKey=${(input, key) => handleKey(input, key, false)}
+                  onWheel=${(delta) => handleKey('', { [delta < 0 ? 'upArrow' : 'downArrow']: true }, false)} />`}
             </${MouseLayer.Provider}>` : null}
           </${Box}>
+          <${RecentLog} key=${`log:${scope}`} entries=${selectedRole?.logs || []} columns=${screenColumns}
+            limit=${logLimit} show=${logVisible} wide=${wide} />
         </${Box}>
       </${Box}>
-      <${MouseLayer.Provider} value=${overlay ? 'overlay' : 'screen'}>
-        <${GlobalFooter} layout=${footer} columns=${columns} onKey=${(input, key) => handleKey(input, key, false)} />
-      </${MouseLayer.Provider}>
+      <${Text} dimColor wrap="truncate-end">${truncateDisplay(status, columns)}</${Text}>
+      <${Text} dimColor wrap="truncate-end">${footer}</${Text}>
     </${Box}>
-    </${ScreenKeysContext.Provider}>
+    </${ScreenActionsContext.Provider}>
+    </${FocusContext.Provider}>
+    </${HoverContext.Provider}>
     </${MouseContext.Provider}>
   </${ScreenInputContext.Provider}>`;
 }

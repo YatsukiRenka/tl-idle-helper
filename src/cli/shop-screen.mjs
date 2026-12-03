@@ -3,7 +3,8 @@ import { Box, Text } from 'ink';
 import htm from 'htm';
 import { TLPolicy } from '../core/policy.mjs';
 import { useScreenInput } from './ui.mjs';
-import { MouseTarget, ScreenHeader, SubTabs, useListWindow, useScreenKeys } from './ui-layout.mjs';
+import { Panel, Selectable, ScreenHeader, SubTabs, useFocusZone, useListWindow,
+  useRowMenu, useScreenActions, useScreenCursor, useZoneFocus } from './ui-layout.mjs';
 import { displayWidth, truncateDisplay } from './ui-format.mjs';
 
 const html = htm.bind(React.createElement);
@@ -73,24 +74,35 @@ function itemLabel(row, maxWidth) {
 export function ShopScreen({ model = {}, columns = 76, rows: terminalRows = 18, onAction = () => {}, onToast = () => {} }) {
   columns = Math.max(20, Number(columns) || 76);
   terminalRows = Math.max(5, Number(terminalRows) || 18);
-  const [categoryIndex, setCategoryIndex] = useState(0);
-  const [selectedIndex, setSelectedIndex] = useState(0);
+  const [categoryIndex, setCategoryIndex] = useScreenCursor('shop-category', 0);
+  const [rowPositions, setRowPositions] = useScreenCursor('shop-rows', {});
+  const selectedIndex = rowPositions[categoryIndex] ?? 0;
+  const setSelectedIndex = (nextValue) => setRowPositions((positions) => {
+    const current = positions[categoryIndex] ?? 0;
+    const next = typeof nextValue === 'function' ? nextValue(current) : nextValue;
+    return { ...positions, [categoryIndex]: next };
+  });
   const [query, setQuery] = useState('');
   const [filtering, setFiltering] = useState(false);
+  const openRowMenu = useRowMenu();
+  const rowsFocused = useZoneFocus('shop-rows');
   const categories = model.categories || [];
   const selectedCategory = categories[Math.min(categoryIndex, Math.max(0, categories.length - 1))] || null;
   const allRows = selectedCategory?.rows || [];
   const rows = visibleRows(allRows, query);
   const activeIndex = Math.min(selectedIndex, Math.max(0, rows.length - 1));
   const selected = rows[activeIndex] || null;
-  const pageSize = Math.max(1, terminalRows - 3);
+  const pageSize = Math.max(1, terminalRows - 6);
   const { start, end } = useListWindow(rows.length, activeIndex, pageSize);
   const pageRows = rows.slice(start, end);
   const totalItems = categories.reduce((total, category) => total + (category.rows?.length || 0), 0);
 
+  React.useEffect(() => {
+    if (!rowsFocused && filtering) setFiltering(false);
+  }, [rowsFocused, filtering]);
+
   function changeCategory(index) {
     setCategoryIndex(Math.max(0, Math.min(categories.length - 1, index)));
-    setSelectedIndex(0);
     setQuery('');
     setFiltering(false);
   }
@@ -109,12 +121,32 @@ export function ShopScreen({ model = {}, columns = 76, rows: terminalRows = 18, 
     onAction(buyAction(selected));
   }
 
-  const keyHints = [
-    ['↑↓', '选择'],
-    ...(selected && canPurchase(selected) ? [['Enter', '购买']] : []),
-    ['1-9', '分类'], ['h/l', '切换'], ['/', '搜索'],
-  ];
-  useScreenKeys(keyHints);
+  function moveRows(key) {
+    const next = key.home ? 0 : key.end ? rows.length - 1
+      : key.pageUp ? activeIndex - pageSize : key.pageDown ? activeIndex + pageSize
+        : key.upArrow ? activeIndex - 1 : key.downArrow ? activeIndex + 1 : undefined;
+    if (next === undefined) return false;
+    setSelectedIndex(Math.max(0, Math.min(rows.length - 1, next)));
+    return true;
+  }
+  useFocusZone('shop-rows', { order: 1, main: true, editing: filtering, onKey: (input, key) => {
+    if (filtering) {
+      if (key.escape) { setFiltering(false); setQuery(''); return true; }
+      if (key.return) { setFiltering(false); return true; }
+      if (key.backspace || key.delete) { setQuery((value) => value.slice(0, -1)); return true; }
+      if (input && !key.ctrl && !key.meta) setQuery((value) => value + input);
+      return true;
+    }
+    if (moveRows(key)) return true;
+    if (key.return) { handleBuy(); return true; }
+    return false;
+  } });
+  useFocusZone('shop-detail', { order: 2, onKey: () => false });
+
+  useScreenActions(selected ? [{ key: 'Enter', label: '购买',
+    reason: canPurchase(selected) ? undefined : selected.unavailableReason || '下一版本提供',
+    run: handleBuy,
+  }] : []);
 
   useScreenInput((input, key) => {
     if (filtering) {
@@ -124,16 +156,7 @@ export function ShopScreen({ model = {}, columns = 76, rows: terminalRows = 18, 
       return true;
     }
     if (input === '/') { setFiltering(true); setQuery(''); return true; }
-    if (input === 'h' || input === '[') { changeCategory(categoryIndex - 1); return true; }
-    if (input === 'l' || input === ']') { changeCategory(categoryIndex + 1); return true; }
     if (/^[1-9]$/u.test(input)) { changeCategory(Number(input) - 1); return true; }
-    if (key.upArrow || input === 'k') { moveSelection(-1); return true; }
-    if (key.downArrow || input === 'j') { moveSelection(1); return true; }
-    if (key.pageUp) { moveSelection(-10); return true; }
-    if (key.pageDown) { moveSelection(10); return true; }
-    if (key.home) { setSelectedIndex(0); return true; }
-    if (key.end) { setSelectedIndex(Math.max(0, rows.length - 1)); return true; }
-    if (key.return) { handleBuy(); return true; }
     return false;
   });
 
@@ -146,34 +169,49 @@ export function ShopScreen({ model = {}, columns = 76, rows: terminalRows = 18, 
     selected.description || '',
     canPurchase(selected) ? '' : (selected.unavailableReason || '下一版本提供'),
   ].filter(Boolean) : [];
+  const categoryPanelRows = 2;
+  const contentRows = Math.max(2, terminalRows - categoryPanelRows - 1);
+  const listColumns = Math.max(22, Math.floor(columns * 0.58));
+  const detailColumns = Math.max(22, columns - listColumns);
+  const itemMenu = (row) => {
+    if (!canPurchase(row)) return [{ key: 'Enter', label: `购买 ${row.name}`,
+      reason: row.unavailableReason || '下一版本提供' }];
+    return [{ key: 'Enter', label: `购买 ${row.name}`, run: () => onAction(buyAction(row)) }];
+  };
 
   return html`<${Box} flexDirection="column" flexGrow=${1}>
     <${ScreenHeader} title="商店" context=${context} />
-    <${SubTabs} labels=${categories.map((category, index) => ({ label: category.name, key: index + 1 }))}
-      active=${categoryIndex} onSelect=${changeCategory} columns=${columns} />
-    <${Text} dimColor>${categoryName}  ${rows.length ? `${activeIndex + 1}/${rows.length}` : `0/${rows.length}`}
-      ${filtering ? `  搜索 /${query}` : query ? `  搜索 ${query}` : ''}</${Text}>
-    <${Box} flexDirection="row" flexGrow=${1}>
-      <${MouseTarget} flexDirection="column" width="55%" onWheel=${(delta) => moveSelection(delta * 3)}>
-        ${pageRows.length ? pageRows.map((row, offset) => {
+    <${Panel} title=${`分类 · ${categoryName} · ${rows.length ? `${activeIndex + 1}/${rows.length}` : `0/${rows.length}`}${filtering ? ` · 搜索 /${query}` : query ? ` · 搜索 ${query}` : ''}`}
+      zone="shop-categories" columns=${columns} rows=${categoryPanelRows} joinTop joinBottom>
+      <${SubTabs} labels=${categories.map((category, index) => ({ label: category.name, key: index + 1 }))}
+        active=${categoryIndex} onSelect=${changeCategory} columns=${columns - 2} zone="shop-categories" order=${0} />
+    </${Panel}>
+    <${Box} flexDirection="row" flexGrow=${1} height=${contentRows}>
+      <${Panel} title="商品" zone="shop-rows" columns=${listColumns} rows=${contentRows} joinTop joinBottom joinRight>
+        <${Box} flexDirection="column" height="100%" overflow="hidden">
+          ${filtering ? html`<${Text}>筛选 /${query}█</${Text}>` : null}
+          ${pageRows.length ? pageRows.map((row, offset) => {
           const index = start + offset;
-          const prefix = index === activeIndex ? '› ' : '  ';
-          return html`<${MouseTarget} key=${String(row.id)} onClick=${() => {
-            if (index === activeIndex) handleBuy();
-            else setSelectedIndex(index);
-          }}>
-            <${Text} inverse=${index === activeIndex}>
-              ${prefix}${itemLabel(row, Math.floor(columns * 0.55) - 4 - displayWidth(prefix))}
-            </${Text}>
-          </${MouseTarget}>`;
+          return html`<${Selectable} key=${String(row.id)} zone="shop-rows" selected=${index === activeIndex}
+            width=${listColumns - 2} hint=${canPurchase(row) ? `购买 ${row.name}` : row.unavailableReason || '下一版本提供'}
+            onWheel=${(delta) => moveSelection(delta * 3)} onClick=${() => {
+              if (index === activeIndex) handleBuy();
+              else setSelectedIndex(index);
+            }} onRightClick=${() => {
+              setSelectedIndex(index);
+              openRowMenu(itemMenu(row));
+            }}>
+            ${`${index === activeIndex ? '› ' : '  '}${itemLabel(row, listColumns - 6)}`}
+          </${Selectable}>`;
         }) : html`<${Text} dimColor>当前分类暂无商品</${Text}>`}
-      </${MouseTarget}>
-      <${Box} flexDirection="column" width="45%" paddingLeft=${1}>
-        ${selected ? html`<${Box} flexDirection="column">
-          <${Text} bold>${selected.name}</${Text}>
+        </${Box}>
+      </${Panel}>
+      <${Panel} title="详情" zone="shop-detail" columns=${detailColumns} rows=${contentRows} joinTop joinBottom joinLeft>
+        ${selected ? html`<${Box} flexDirection="column" overflow="hidden">
+          <${Text} bold wrap="truncate-end">${selected.name}</${Text}>
           ${detail.map((line, index) => html`<${Text} key=${index} wrap="wrap">${line}</${Text}>`)}
         </${Box}>` : html`<${Text} dimColor>当前分类暂无商品</${Text}>`}
-      </${Box}>
+      </${Panel}>
     </${Box}>
   </${Box}>`;
 }
