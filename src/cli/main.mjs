@@ -1,0 +1,518 @@
+#!/usr/bin/env node
+
+import { readFileSync, realpathSync } from 'node:fs';
+import { createInterface } from 'node:readline/promises';
+import { StringDecoder } from 'node:string_decoder';
+import { parseArgs } from 'node:util';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { addAccount, assertUniqueAccounts, findAccount, readAccounts, removeAccount, selectAccount, setAccount } from '../node/accounts.mjs';
+import { resolveHome } from '../node/home.mjs';
+import { LINUXDO_USERSCRIPT_URL, receiveLinuxDoLogin } from './linuxdo.mjs';
+import { createSupervisor, workerError } from './supervisor.mjs';
+import { normalizeConfigImportPath } from './config-import.mjs';
+import { spawnAccountWorker } from './worker-entry.mjs';
+import { runClient } from './client.mjs';
+
+const cliVersion = typeof __TL_CLI_VERSION__ === 'undefined'
+  ? JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')).version || '0.0.0'
+  : __TL_CLI_VERSION__;
+const sites = new Set(['tl', 'tl2', 'tl3']);
+const optionNames = ['help', 'version', 'site', 'username', 'name', 'yes', 'purge', 'autostart', 'relogin-after', 'linuxdo', 'no-browser'];
+
+export function helpText() {
+  return `TL挂机助手 CLI ${cliVersion}
+
+用法：
+  tl
+  tl accounts list
+  tl accounts add [--site tl|tl2|tl3] [--username 账号] [--name 显示名] [--relogin-after 分钟]
+  tl accounts add --linuxdo [--site tl|tl2|tl3] [--name 显示名] [--no-browser]
+  tl accounts import <名称|id> <file>
+  tl accounts set <名称|id> [--name 显示名] [--autostart on|off] [--relogin-after 分钟]
+  tl accounts remove <名称|id> [--yes] [--purge]
+  tl run [名称|id ...]
+  tl --version
+  tl --help
+
+密码登录通过隐藏输入或标准输入读取密码，linux.do 登录通过油猴脚本获取登录码。没有浏览器时可粘贴登录码。账号密码以明文保存在本机配置目录。`;
+}
+
+function parseCommandLine(args) {
+  try {
+    return parseArgs({
+      args,
+      strict: true,
+      allowPositionals: true,
+      options: {
+        help: { type: 'boolean', short: 'h' },
+        version: { type: 'boolean' },
+        site: { type: 'string' },
+        username: { type: 'string' },
+        name: { type: 'string' },
+        yes: { type: 'boolean' },
+        purge: { type: 'boolean' },
+        autostart: { type: 'string' },
+        'relogin-after': { type: 'string' },
+        linuxdo: { type: 'boolean' },
+        'no-browser': { type: 'boolean' },
+      },
+    });
+  } catch (error) {
+    const unknown = /Unknown option ['"](.+?)['"]/.exec(error.message);
+    if (unknown) throw new Error(`未知选项：${unknown[1]}`);
+    throw new Error('命令行参数无效，请检查 tl --help');
+  }
+}
+
+function rejectUnexpectedOptions(values, allowed) {
+  for (const name of optionNames) {
+    if (values[name] !== undefined && !allowed.has(name)) throw new Error(`此命令不支持 --${name}`);
+  }
+}
+
+async function scriptVersion() {
+  const { TLRuntime } = await import('../core/runtime.mjs');
+  const controller = new TLRuntime.Controller();
+  try {
+    return controller.status().version;
+  } finally {
+    controller.timer.stop();
+    clearInterval(controller.logPruneTimer);
+    clearTimeout(controller.logTimer);
+  }
+}
+
+async function printVersion(stdout) {
+  const version = await scriptVersion();
+  stdout.write(`TL挂机助手 CLI ${cliVersion} · 脚本 ${version}\n`);
+}
+
+async function readInputLines(input) {
+  const lines = [];
+  const reader = createInterface({ input, crlfDelay: Infinity, terminal: false });
+  for await (const line of reader) lines.push(line);
+  return lines;
+}
+
+async function askVisible(query, input, output) {
+  const reader = createInterface({ input, output, terminal: true });
+  try {
+    return await reader.question(query);
+  } finally {
+    reader.close();
+  }
+}
+
+async function askAbortable(query, input, output, signal) {
+  if (signal?.aborted) throw new Error('已取消');
+  const reader = createInterface({ input, output, terminal: Boolean(input.isTTY) });
+  output.write(input.isTTY ? query : `${query}\n`);
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener('abort', onAbort);
+      reader.off('line', onLine);
+      reader.off('close', onClose);
+      reader.close();
+      if (error) reject(error);
+      else resolve(value);
+    };
+    const onLine = (line) => finish(null, line);
+    const onClose = () => finish(new Error('标准输入已结束'));
+    const onAbort = () => finish(new Error('已取消'));
+    reader.once('line', onLine);
+    reader.once('close', onClose);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function readLoginCode(io, signal) {
+  const query = '请在游戏页面打开上方地址获取登录码，或直接粘贴登录码：';
+  return askAbortable(query, io.stdin, io.stdin.isTTY ? io.stdout : io.stderr, signal);
+}
+
+async function askHidden(query, input, output) {
+  if (typeof input.setRawMode !== 'function') throw new Error('当前终端不支持隐藏密码输入');
+  const previousRaw = Boolean(input.isRaw);
+  const wasFlowing = input.readableFlowing === true;
+  output.write(query);
+  input.setRawMode(true);
+
+  return new Promise((resolve, reject) => {
+    let password = '';
+    let finished = false;
+    const decoder = new StringDecoder('utf8');
+    const finish = (error) => {
+      if (finished) return;
+      finished = true;
+      input.off('data', onData);
+      input.off('end', onEnd);
+      input.setRawMode(previousRaw);
+      if (!wasFlowing) input.pause();
+      output.write('\n');
+      if (error) reject(error);
+      else resolve(password);
+    };
+    const onEnd = () => finish(new Error('标准输入已结束'));
+    const onData = (chunk) => {
+      for (const character of decoder.write(chunk)) {
+        if (character === '\r' || character === '\n') return finish();
+        if (character === '\u0003') return finish(new Error('已取消'));
+        if (character === '\u0004' && !password) return finish(new Error('标准输入已结束'));
+        if (character === '\u007f' || character === '\b') {
+          password = Array.from(password).slice(0, -1).join('');
+        } else if (character >= ' ' && character !== '\u007f') {
+          password += character;
+        }
+      }
+    };
+    input.on('data', onData);
+    input.once('end', onEnd);
+    input.resume();
+  });
+}
+
+async function collectAccountInput(values, io) {
+  const { stdin, stderr } = io;
+  if (!stdin.isTTY) {
+    const lines = await readInputLines(stdin);
+    let index = 0;
+    const read = (label, supplied, required) => {
+      if (supplied !== undefined) return supplied;
+      stderr.write(`${label}\n`);
+      if (index < lines.length) return lines[index++];
+      if (!required) return '';
+      throw new Error(`缺少${label.replace(/[：:]\s*$/, '')}输入`);
+    };
+    const site = read('站点（tl/tl2/tl3）：', values.site, true).trim().toLowerCase();
+    const username = read('账号：', values.username, true).trim();
+    const password = read('密码：', undefined, true);
+    const name = read('显示名（可留空）：', values.name, false).trim();
+    stderr.write('\n');
+    return { site, username, password, name };
+  }
+
+  const site = (values.site ?? await askVisible('站点（tl/tl2/tl3）：', stdin, io.stdout)).trim().toLowerCase();
+  const username = (values.username ?? await askVisible('账号：', stdin, io.stdout)).trim();
+  const password = await askHidden('密码：', stdin, io.stdout);
+  const name = (values.name ?? await askVisible('显示名（可留空）：', stdin, io.stdout)).trim();
+  return { site, username, password, name };
+}
+
+function singleLine(value) {
+  return String(value ?? '').replace(/[\r\n\t]+/g, ' ').trim();
+}
+
+function accountLabel(account) {
+  return singleLine(account.name || account.username);
+}
+
+function writeImportHint(io) {
+  io.stdout.write('可用 tl accounts import <名称> <文件> 导入网页版配置。\n');
+}
+
+function accountLine(account) {
+  return `${accountLabel(account)}  ${singleLine(account.site)}  ${singleLine(account.username)}  ${singleLine(account.id)}`;
+}
+
+async function listAccounts(home, stdout) {
+  const accounts = await readAccounts(home);
+  if (!accounts.length) {
+    stdout.write('尚无账号\n');
+    return;
+  }
+  for (const account of accounts) stdout.write(`${accountLine(account)}\n`);
+}
+
+function reloginAfter(values) {
+  const raw = values['relogin-after'];
+  if (raw === undefined) return undefined;
+  if (!/^\d+$/.test(raw) || Number(raw) > 1440) throw new Error('--relogin-after 必须是 0 到 1440 的整数');
+  return Number(raw);
+}
+
+async function addAccountCommand(home, values, io, linuxDoLogin) {
+  rejectUnexpectedOptions(values, new Set(['site', 'username', 'name', 'relogin-after', 'linuxdo', 'no-browser']));
+  const reloginAfterRevokeMinutes = reloginAfter(values);
+  if (values.linuxdo && values.username !== undefined) throw new Error('--linuxdo 不能与 --username 同时使用');
+  io.stdout.write('账号密码以明文保存在本机配置目录。\n');
+  let account;
+  if (values.linuxdo) {
+    const site = (values.site ?? 'tl').trim().toLowerCase();
+    if (!sites.has(site)) throw new Error('站点必须是 tl、tl2 或 tl3');
+    if (/[\r\n]/.test(values.name ?? '')) throw new Error('显示名不能包含换行');
+    const login = await linuxDoLogin({
+      site,
+      env: io.env,
+      noBrowser: Boolean(values['no-browser']),
+      readCode: (signal) => readLoginCode(io, signal),
+      onCodeAddress: (url) => io.stdout.write(`请在游戏站点打开 ${url}，获取并粘贴登录码。\n油猴脚本安装或更新地址：${LINUXDO_USERSCRIPT_URL}\n`),
+      onAddress: (url) => io.stdout.write(`本机浏览器自动交接地址 ${url}\n`),
+      saveCredentials: async (credentials) => {
+        const loginSite = credentials.site || site;
+        const saved = await addAccount(home, {
+          ...credentials, site: loginSite, name: values.name, linuxdo: true, reloginAfterRevokeMinutes,
+        }, { reportPasswordChange: true });
+        const message = saved.passwordChanged === null ? '已保存账号'
+          : saved.passwordChanged ? '已更新账号（密码与上次不同）' : '已更新账号（密码未变）';
+        return { account: saved.account, message };
+      },
+    });
+    account = login?.account || login;
+    if (login?.message) {
+      io.stdout.write(`${login.message} ${accountLabel(account)}：${account.site} ${account.username}\n`);
+      writeImportHint(io);
+      return;
+    }
+  } else {
+    if (values['no-browser'] !== undefined) throw new Error('--no-browser 只能与 --linuxdo 一起使用');
+    const input = await collectAccountInput(values, io);
+    account = await addAccount(home, { ...input, reloginAfterRevokeMinutes });
+  }
+  const result = values.linuxdo ? '已保存账号' : '已添加账号';
+  io.stdout.write(`${result} ${accountLabel(account)}（${account.site}，${account.username}）\n`);
+  writeImportHint(io);
+}
+
+async function setAccountCommand(home, positionals, values, io) {
+  rejectUnexpectedOptions(values, new Set(['name', 'autostart', 'relogin-after']));
+  const [selector] = positionals;
+  if (positionals.length !== 1) {
+    throw new Error('用法：tl accounts set <名称|id> [--name 显示名] [--autostart on|off] [--relogin-after 分钟]');
+  }
+  const { name, autostart } = values;
+  if (autostart !== undefined && autostart !== 'on' && autostart !== 'off') throw new Error('--autostart 必须是 on 或 off');
+  const account = await setAccount(home, selector, { name, autostart: autostart === undefined ? undefined : autostart === 'on',
+    reloginAfterRevokeMinutes: reloginAfter(values) });
+  if (!account) throw new Error(`找不到账号：${selector}`);
+  io.stdout.write(`已更新账号 ${accountLabel(account)}（${account.id}）\n`);
+}
+
+async function confirmRemoval(account, io) {
+  const query = `确认移除账号 ${accountLabel(account)}（${account.id}）？[y/N] `;
+  if (io.stdin.isTTY) {
+    const answer = await askVisible(query, io.stdin, io.stdout);
+    return /^(y|yes|是)$/i.test(answer.trim());
+  }
+  io.stderr.write(query);
+  const lines = await readInputLines(io.stdin);
+  io.stderr.write('\n');
+  return /^(y|yes|是)$/i.test((lines[0] || '').trim());
+}
+
+async function removeAccountCommand(home, positionals, values, io) {
+  rejectUnexpectedOptions(values, new Set(['yes', 'purge']));
+  if (positionals.length !== 1) throw new Error('用法：tl accounts remove <名称|id> [--yes] [--purge]');
+  const account = await findAccount(home, positionals[0]);
+  if (!account) throw new Error(`找不到账号：${positionals[0]}`);
+  if (!values.yes && !(await confirmRemoval(account, io))) {
+    io.stdout.write('已取消\n');
+    return;
+  }
+  if (!(await removeAccount(home, account.id, { purge: Boolean(values.purge) }))) {
+    throw new Error(`找不到账号：${positionals[0]}`);
+  }
+  io.stdout.write(`已移除账号 ${accountLabel(account)}${values.purge ? '及其本地数据' : ''}\n`);
+}
+
+async function importAccountCommand(home, positionals, values, io, spawnImportWorker) {
+  rejectUnexpectedOptions(values, new Set());
+  if (positionals.length !== 2) throw new Error('用法：tl accounts import <名称|id> <file>');
+  const [selector, rawFilePath] = positionals;
+  const filePath = normalizeConfigImportPath(rawFilePath);
+  const account = await findAccount(home, selector);
+  if (!account) throw new Error(`找不到账号：${selector}`);
+
+  let file;
+  try {
+    file = readFileSync(filePath, 'utf8');
+  } catch (error) {
+    throw new Error(`读取配置文件失败：${error.message}`, { cause: error });
+  }
+
+  const worker = spawnImportWorker({ workerData: {
+    account, home, requireRegisteredAccount: true,
+    importOnly: { file, overwriteSettings: true, sourceFileName: path.basename(filePath) },
+  } });
+  const result = await new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      if (error) reject(error);
+      else resolve(value);
+    };
+    worker.on('message', (message) => {
+      if (message?.type === 'configImportResult') {
+        if (message.ok) finish(null, message.value);
+        else finish(new Error(message.error || '配置导入失败'));
+      } else if (message?.type === 'terminal' || message?.type === 'fatal') {
+        if (message.error?.includes('此账号已由另一个工作线程接管'))
+          finish(new Error('该账号工作线程正在运行，请先停止后再导入配置'));
+        else finish(new Error(message.error || '配置导入失败'));
+      }
+    });
+    worker.once('error', (error) => finish(new Error(workerError(account, error.message))));
+    worker.once('exit', (code) => {
+      if (!settled) finish(new Error(`配置导入工作线程退出（代码 ${code}）`));
+    });
+  });
+
+  io.stdout.write(`${result?.reloading ? '已导入全量配置' : '已导入配置'}：${accountLabel(account)}\n`);
+}
+
+async function accountsCommand(home, positionals, values, io, linuxDoLogin, spawnImportWorker) {
+  const [action, ...args] = positionals;
+  if (action === 'list') {
+    rejectUnexpectedOptions(values, new Set());
+    if (args.length) throw new Error('用法：tl accounts list');
+    await listAccounts(home, io.stdout);
+    return;
+  }
+  if (action === 'add') {
+    if (args.length) throw new Error('用法：tl accounts add，请检查 tl --help');
+    await addAccountCommand(home, values, io, linuxDoLogin);
+    return;
+  }
+  if (action === 'set') {
+    await setAccountCommand(home, args, values, io);
+    return;
+  }
+  if (action === 'remove') {
+    await removeAccountCommand(home, args, values, io);
+    return;
+  }
+  if (action === 'import') {
+    await importAccountCommand(home, args, values, io, spawnImportWorker);
+    return;
+  }
+  throw new Error('用法：tl accounts list|add|set|remove|import');
+}
+
+function resolveRunAccounts(accounts, selectors) {
+  if (!selectors.length) return accounts;
+  return selectors.map((selector) => {
+    const account = selectAccount(accounts, selector);
+    if (!account) throw new Error(`找不到账号：${selector}`);
+    return account;
+  }).filter((account, index, list) => list.findIndex((entry) => entry.id === account.id) === index);
+}
+
+function timestamp(at = Date.now()) {
+  const date = new Date(at);
+  return [date.getHours(), date.getMinutes(), date.getSeconds()].map((part) => String(part).padStart(2, '0')).join(':');
+}
+
+function logMarker(level) {
+  if (level === 'success') return '✓';
+  if (level === 'warning' || level === 'error') return '!';
+  return '·';
+}
+
+function printLog(stdout, name, entry) {
+  const at = Number.isFinite(entry?.at) ? entry.at : Date.now();
+  const text = String(entry?.text || '').replace(/[\r\n]+/g, ' ');
+  stdout.write(`${timestamp(at)} ${name} ${logMarker(entry?.level)} ${text}\n`);
+}
+
+function printWorkerError(stdout, name, text) {
+  stdout.write(`${timestamp()} ${name} ! ${String(text).replace(/[\r\n]+/g, ' ')}\n`);
+}
+
+async function runWorkers(accounts, home, io, spawnWorker) {
+  const supervisor = createSupervisor(home, {
+    spawnWorker,
+    onMessage(account, message) {
+      if (message?.type === 'log') printLog(io.stdout, accountLabel(account), message.entry);
+    },
+    onError(account, message) { printWorkerError(io.stdout, accountLabel(account), message); },
+  });
+  let signalCount = 0;
+  function handleSignal(signal) {
+    const code = 128 + (signal === 'SIGTERM' ? 15 : 2);
+    if (++signalCount > 1) io.process.exit(code);
+    void supervisor.stop(code);
+  }
+  io.process.on('SIGINT', handleSignal);
+  io.process.on('SIGTERM', handleSignal);
+  try {
+    for (const account of accounts) supervisor.add(account);
+    return await supervisor.done;
+  } finally {
+    io.process.off('SIGINT', handleSignal);
+    io.process.off('SIGTERM', handleSignal);
+  }
+}
+
+async function runCommand(home, selectors, values, io, spawnWorker) {
+  rejectUnexpectedOptions(values, new Set());
+  const accounts = await readAccounts(home);
+  assertUniqueAccounts(accounts);
+  const selected = resolveRunAccounts(accounts, selectors);
+  if (!selected.length) throw new Error('没有可运行的账号，请先使用 tl accounts add 添加账号');
+  return runWorkers(selected, home, io, spawnWorker);
+}
+
+export async function main(args = process.argv.slice(2), io = {
+  stdin: process.stdin,
+  stdout: process.stdout,
+  stderr: process.stderr,
+  process,
+  env: process.env,
+}, { linuxDoLogin = receiveLinuxDoLogin, spawnWorker,
+  spawnImportWorker = spawnAccountWorker, renderClient } = {}) {
+  try {
+    const { values, positionals } = parseCommandLine(args);
+    if (values.help) {
+      io.stdout.write(`${helpText()}\n`);
+      return 0;
+    }
+    if (values.version) {
+      await printVersion(io.stdout);
+      return 0;
+    }
+    if (!positionals.length) {
+      rejectUnexpectedOptions(values, new Set());
+      if (!io.stdin.isTTY || !io.stdout.isTTY) {
+        io.stdout.write(`${helpText()}\n`);
+        return 2;
+      }
+      const home = resolveHome(io.env);
+      const accounts = await readAccounts(home);
+      assertUniqueAccounts(accounts);
+      return await runClient(accounts, home, io, { linuxDoLogin, spawnWorker, renderClient });
+    }
+
+    const [command, ...argsAfterCommand] = positionals;
+    const home = resolveHome(io.env);
+    if (command === 'accounts') {
+      await accountsCommand(home, argsAfterCommand, values, io, linuxDoLogin, spawnImportWorker);
+      return 0;
+    }
+    if (command === 'run') {
+      return await runCommand(home, argsAfterCommand, values, io, spawnWorker);
+    }
+    throw new Error(`未知命令：${command}`);
+  } catch (error) {
+    io.stderr.write(`错误：${error.message}\n`);
+    return 1;
+  }
+}
+
+function invokedAsMain(entry) {
+  if (!entry) return false;
+  try {
+    return import.meta.url === pathToFileURL(realpathSync(entry)).href;
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    return false;
+  }
+}
+
+if (import.meta.main ?? invokedAsMain(process.argv[1])) {
+  const code = await main();
+  process.exitCode = code;
+}

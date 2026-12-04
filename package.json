@@ -1,0 +1,51 @@
+{
+  "name": "tl-idle-helper",
+  "version": "0.1.0",
+  "description": "TL挂机助手：油猴脚本与命令行版",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "tl": "dist/tl.mjs"
+  },
+  "files": [
+    "dist/tl.mjs",
+    "README.md",
+    "LICENSE"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/YatsukiRenka/tl-idle-helper.git"
+  },
+  "homepage": "https://github.com/YatsukiRenka/tl-idle-helper#readme",
+  "bugs": {
+    "url": "https://github.com/YatsukiRenka/tl-idle-helper/issues"
+  },
+  "keywords": [
+    "tl-idle-helper",
+    "terminal",
+    "cli",
+    "game",
+    "automation"
+  ],
+  "publishConfig": {
+    "provenance": true
+  },
+  "scripts": {
+    "build": "node build.js",
+    "bundle:cli": "node scripts/bundle-cli.mjs",
+    "sea:cli": "node scripts/sea-cli.mjs",
+    "smoke:cli": "node scripts/smoke-cli.mjs",
+    "prepack": "npm run bundle:cli"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "htm": "^3.1.1",
+    "ink": "^8.0.0",
+    "react": "^19.3.1",
+    "ws": "^8.23.1",
+    "ink-testing-library": "^4.0.0",
+    "postject": "^1.0.0-alpha.6"
+  }
+}

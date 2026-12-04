@@ -3,3 +3,5 @@ _codex/
 upstream/
 original/
 test/
+node_modules/
+dist/

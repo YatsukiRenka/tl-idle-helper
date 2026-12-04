@@ -70,6 +70,10 @@
       16: 'fireDef',
       17: 'poisonDef',
       18: 'holyDef',
+      19: 'iceIgnoreDef',
+      20: 'fireIgnoreDef',
+      21: 'poisonIgnoreDef',
+      22: 'holyIgnoreDef',
     };
     const STAT_KEYS = Object.keys(WEIGHTS);
     const ENHANCE = [0, 10, 20, 30, 45, 65, 90, 120, 155, 195],
@@ -661,16 +665,16 @@
       if (e?.crafterName || num(e?.creatorId) > 0 || array(ledger?.keptEquipIds).includes(num(e?.id))) return '打造武器';
       return '';
     }
-    function warehouseEligible(e, p, setIds) {
+    function warehouseEligible(e, p, setIds, allowLocked = false) {
       return (
-        !e.isEquipped && !e.hiddenWeapon && num(e.equipTmpl?.slotType) !== 12 && e.equipTmpl &&
+        (allowLocked || !e.isLocked) && !e.isEquipped && !e.hiddenWeapon && num(e.equipTmpl?.slotType) !== 12 && e.equipTmpl &&
         ((p.warehouse.sets && setIds.has(num(e.tmplId || e.equipTmpl.id))) ||
           equipQuality(e) >= p.warehouse.minQuality ||
           (p.warehouse.perfect && e.isAppraisal && doublePerfect(e)))
       );
     }
-    function sellPlan(s, prefs, ledger, now = Date.now()) {
-      return withScoringPass(s, () => sellPlanFrom(s, prefs, ledger, now));
+    function sellPlan(s, prefs, ledger, now = Date.now(), onLocked) {
+      return withScoringPass(s, () => sellPlanFrom(s, prefs, ledger, now, onLocked));
     }
     function loadoutProtection(s) {
       const reasons = new Map(), profile = s.gearProfile;
@@ -679,7 +683,7 @@
       for (const id of array(profile?.pending)) reasons.set(num(id), longLabel(profile.worn) + '的装备');
       return reasons;
     }
-    function sellPlanFrom(s, prefs, ledger, now) {
+    function sellPlanFrom(s, prefs, ledger, now, onLocked) {
       const p = config(prefs), sell = [], keep = [],
         scores = new Map(),
         provisional = p.gear.scoring === 'combat' && combatWeights(s, p) === null,
@@ -727,10 +731,10 @@
         if (eq.isEquipped) continue;
         const t = eq.equipTmpl, id = num(eq.id), tid = num(eq.tmplId || t?.id);
         // The first matching protection explains why this bag item cannot be sold.
-        const reason = protection.get(id) || reserve.get(id) || (provisional ? '实战评分还没有数据，暂不出售'
+        const reasonWithoutLock = protection.get(id) || reserve.get(id) || (provisional ? '实战评分还没有数据，暂不出售'
           : protectedGear.has(id) ? '换装核对中或在换回名单'
           : eq.hiddenWeapon || num(t?.slotType) === 12 ? '暗器'
-          : p.warehouse.enabled && warehouseEligible(eq, p, setIds) ? '符合存仓条件'
+          : p.warehouse.enabled && warehouseEligible(eq, p, setIds, true) ? '符合存仓条件'
           : num(eq.quality, 1) > p.sell.maxQuality ? '品质高于上限'
           : num(eq.enhanceLevel) !== 0 ? '已强化'
           : num(eq.starLevel) !== 0 ? '有星级'
@@ -744,6 +748,8 @@
           : backups.has(id) ? '该部位最佳备用'
           : p.sell.keepCrafted && array(ledger?.keptEquipIds).includes(id) ? '托管新打造'
           : '');
+        if (eq.isLocked && !reasonWithoutLock) reportLockedEquipment(onLocked, eq, '不出售');
+        const reason = eq.isLocked ? '已上锁，不出售' : reasonWithoutLock;
         if (reason) keep.push({ eq, reason });
         else sell.push(eq);
       }
@@ -753,10 +759,20 @@
     }
     function slots(eq) {
       const s = parse(eq?.gemSlots, [-1, -1, -1]);
-      return Array.isArray(s) && s.length ? s.map((v) => integer(v, -1)) : [-1, -1, -1];
+      if (!Array.isArray(s)) return [-1, -1, -1];
+      const length = Math.max(3, Math.min(4, s.length));
+      return Array.from({ length }, (_, index) => integer(s[index], -1));
     }
     function template(eq) {
       return eq?.equipTmpl || eq?.tmpl || eq || {};
+    }
+    function lockedEquipmentMessage(eq, reason) {
+      const name = template(eq).name || String(eq?.id ?? '装备');
+      return '「' + name + '」已上锁，' + reason;
+    }
+    function reportLockedEquipment(onLocked, eq, reason) {
+      if (!eq?.isLocked || !onLocked) return;
+      onLocked({ key: num(eq.id) + ':' + reason, text: lockedEquipmentMessage(eq, reason) });
     }
     // Fashion (时装, slot 13): the game refuses to enhance it, and the gem rules here fit no gem type to it.
     function isFashion(eq) {
@@ -809,9 +825,19 @@
       }
       for (const id of slots(eq)) {
         if (id <= 0) continue;
-        const gem = gemOf(eq, gemInfos, id),
-          attr = GEM_ATTR[num(gem?.subType)];
-        if (attr) out[attr] = (out[attr] || 0) + num(gem.value);
+        const gem = gemOf(eq, gemInfos, id);
+        addStats(out, gemAttributeStats(gem));
+      }
+      return out;
+    }
+    function gemAttributeStats(gem) {
+      if (!gem || typeof gem !== 'object') return {};
+      const source = gem.gemAttributes ?? { [gem.subType]: gem.value };
+      if (!source || typeof source !== 'object' || Array.isArray(source)) return {};
+      const out = {};
+      for (const [id, value] of Object.entries(source)) {
+        const attr = GEM_ATTR[Number(id)];
+        if (attr && Number.isFinite(value)) out[attr] = (out[attr] || 0) + value;
       }
       return out;
     }
@@ -848,7 +874,7 @@
         eq?.enhanceLevel, eq?.gemSlots, eq?.isAppraisal, eq?.appraisalStats, eq?.extraStats,
         eq?.quality, t.qualityBase, !!eq?.inscribed, eq?.bloodJade, slots(eq).filter((id) => id > 0).map((id) => {
           const gem = gemOf(eq, state.gemInfos, id);
-          return [id, gem?.id, gem?.subType, gem?.value];
+          return [id, gem?.id, gem?.subType, gem?.value, copyScoringInput(gem?.gemAttributes)];
         })];
     }
     function wornSignature(state) {
@@ -927,25 +953,26 @@
       const slot = num(template(candidate).slotType), id = num(candidate?.id);
       const others = worn.filter((e) => !(id && num(e.id) === id));
       const same = others.filter((e) => num(template(e).slotType) === slot);
-      if (same.length < slotCapacity(slot)) return [{ replaced: null, rest: others }];
+      const capacity = slotCapacity(slot);
+      if (same.length < capacity) return [{ replaced: null, rest: others }];
+      const replaceable = same.filter((e) => !e.isLocked);
+      if (!replaceable.length) return [];
       // A one-slot type replaces everything worn of its type, as before.
-      if (slotCapacity(slot) === 1) return [{ replaced: same[0], rest: others.filter((v) => !same.includes(v)) }];
-      return same.map((e) => ({ replaced: e, rest: others.filter((v) => v !== e) }));
+      if (capacity === 1) return [{ replaced: replaceable[0], rest: others.filter((v) => !replaceable.includes(v)) }];
+      return replaceable.map((e) => ({ replaced: e, rest: others.filter((v) => v !== e) }));
     }
     // EQUIP_ITEM leaves the slot to the server, so a full two-slot type has the outgoing item taken off first.
     function takeOffFirst(s, candidate, outgoingId) {
       const slot = num(template(candidate).slotType);
       if (slotCapacity(slot) < 2 || wornOfSlot(s.equipments, slot).length < slotCapacity(slot)) return {};
-      const out = wornOfSlot(s.equipments, slot).find((e) => num(e.id) === num(outgoingId));
+      const out = wornOfSlot(s.equipments, slot).find((e) => num(e.id) === num(outgoingId) && !e.isLocked);
       return out ? { unequipFirst: num(out.id), unequipName: template(out).name || String(out.id) } : {};
     }
     const positiveValue = (value) => Number.isFinite(value) && value > 0;
     function gemScoreOrder(state, prefs, tie = () => 0, gems = array(state.bagItems).filter((b) => b.itemTmpl)) {
       const scores = new Map();
       for (const gem of gems)
-        scores.set(gem, statScore({
-          [GEM_ATTR[gem.itemTmpl.subType]]: num(gem.itemTmpl.value),
-        }, state, prefs));
+        scores.set(gem, statScore(gemAttributeStats(gem.itemTmpl), state, prefs));
       return (a, b) => scores.get(b) - scores.get(a) || tie(a, b);
     }
     function statScore(values, state, prefs) {
@@ -1188,7 +1215,7 @@
       if (d?.stage !== 'running' || !p || p.isDead || p.queuedSkillId != null || !Array.isArray(book?.skills)) return null;
       const defs = new Map(book.skills.map((e) => [num(e?.definition?.id), e.definition]));
       const now = num(d.serverTime), skills = array(p.skills).filter((s) => defs.has(num(s?.id)));
-      const ready = (s) => num(s.nextAvailableAt) <= now && num(p.currentMp) >= num(s.mpCost);
+      const ready = (s) => !s.stanceBlocked && num(s.nextAvailableAt) <= now && num(p.currentMp) >= num(s.mpCost);
       const rageSkill = skills.find((s) => num(defs.get(num(s.id)).rage) > 0);
       if (rageSkill && num(p.rage ?? p.characterState?.rage) >= num(defs.get(num(rageSkill.id)).rage) && ready(rageSkill)) return null;
       const alive = array(d.monsterSlots).filter((m) => m && !m.isDead && m.base);
@@ -1635,6 +1662,72 @@
         ...(options.length > 1 ? { replaceId: best.replaceId } : {}),
       };
     }
+    const displayScorePrefs = new WeakMap();
+    function scorePrefs(prefs, type) {
+      prefs ||= DEFAULTS;
+      let cached = displayScorePrefs.get(prefs);
+      if (!cached) displayScorePrefs.set(prefs, cached = {});
+      const scoring = type === 'power' ? 'linear' : 'combat';
+      const weights = type === 'power' ? WEIGHTS : prefs.gear.weights;
+      if (!cached[type] || cached[type].gear.scoring !== scoring || cached[type].gear.weights !== weights ||
+          cached[type].gear.defenseWeight !== prefs.gear.defenseWeight || cached[type].gear.autoDefense !== prefs.gear.autoDefense) {
+        cached[type] = prefs.gear.scoring === scoring && prefs.gear.weights === weights
+          ? prefs : { ...prefs, gear: { ...prefs.gear, scoring, weights } };
+      }
+      return cached[type];
+    }
+    function bagScoreLabel(eq, state, prefs, scored = {}) {
+      const type = prefs.market.bagScoreType;
+      const scoringPrefs = scorePrefs(prefs, type);
+      const score = Math.round(scored.score ?? equipmentScore(eq, state, scoringPrefs));
+      const gain = scored.gain ?? projectedGain(eq, state, scoringPrefs);
+      const pct = gain.percent;
+      const sign = pct > 0 ? '+' : '';
+      const up = pct >= num(prefs.gear?.minGainPercent, 1);
+      const short = score >= 10000 ? (score / 10000).toFixed(score >= 100000 ? 0 : 1) + '万' : String(score);
+      if (gain.pending || scoringPrefs.gear.scoring === 'combat') {
+        const signed = (value) => (value >= 0 ? '+' : '') + value.toFixed(1);
+        return {
+          text: (!gain.pending && pct > 0 ? '▲' : '') + short,
+          color: gain.pending ? '#e0e0e0' : up ? '#69f0ae' : pct > 0 ? '#c5e1a5' : '#e0e0e0',
+          title: '战力 ' + score + '\n' + (gain.pending ? '实战评分等待战斗数据' :
+            '换上后实战评分 ' + signed(pct) + '%（输出 ' + signed(gain.outputPercent) +
+            '%，生存 ' + signed(gain.survivalPercent) + '%）'),
+        };
+      }
+      return {
+        text: (pct > 0 ? '▲' : '') + short,
+        color: up ? '#69f0ae' : pct > 0 ? '#c5e1a5' : '#e0e0e0',
+        title: '战力 ' + score + '\n替换同部位后整套 ' + Math.round(gain.current) + ' → ' +
+          Math.round(gain.after) + '（' + sign + pct.toFixed(1) + '%）',
+      };
+    }
+    function equipmentTooltipInfo(item, state, prefs, context) {
+      if (!item?.equipTmpl) return null;
+      const combatPrefs = scorePrefs(prefs, 'combat');
+      const pending = combatWeights(state, combatPrefs) === null;
+      const compare = context?.compare !== false && !item.isEquipped;
+      const gain = compare && !pending ? projectedGain(item, state, combatPrefs) : null;
+      const signed = (value) => (value >= 0 ? '+' : '') + value.toFixed(1);
+      return {
+        power: Math.round(equipmentScore(item, state, scorePrefs(prefs, 'power'))),
+        score: Math.round(equipmentScore(item, state, combatPrefs)),
+        pending,
+        compare,
+        powerUp: compare && projectedGain(item, state, scorePrefs(prefs, 'power')).gain > 0,
+        combatUp: !!gain && gain.gain > 0,
+        title: context?.title ?? (pending ? '实战评分等待战斗数据' : gain ?
+          '换上后实战评分 ' + signed(gain.percent) + '%（输出 ' +
+          signed(gain.outputPercent) + '%，生存 ' + signed(gain.survivalPercent) + '%）' : ''),
+      };
+    }
+    function equipmentTooltipScoreText(info) {
+      return '实战评分: ' + (info.pending ? '待战斗数据' : info.score.toLocaleString());
+    }
+    function profileScoreInfo(stats, state, prefs) {
+      const value = characterScore(stats, state, scorePrefs(prefs, 'combat'));
+      return { score: Math.round(value), pending: value === null };
+    }
     const countItem = (s, id) =>
       array(s.bagItems)
         .filter((i) => num(i.itemId) === num(id))
@@ -1696,6 +1789,25 @@
       );
     }
     const gemTemplate = (s, id) => lookup(s.gemInfos, id) || bagItem(s, id)?.itemTmpl || null;
+    function canInlayGemType(s, holes, candidate) {
+      const gem = candidate?.itemTmpl || candidate || {},
+        gemType = gem.gemType,
+        firstOpen = holes.findIndex((id) => id === 0);
+      if (firstOpen === 3 && /^(红宝石|血精石)\(\d+级\)$/.test(String(gem.name || ''))) return false;
+      const current = holes.filter((id) => id > 0).map((id) => gemTemplate(s, id));
+      const sameTypeCount = current.filter((gem) => gem?.gemType === gemType).length;
+      if (sameTypeCount === 0) return true;
+      if (current.some((gem) => !gem)) return false;
+      return (
+        sameTypeCount === 1 &&
+        firstOpen === 3 &&
+        holes.slice(0, 3).every((id) => id > 0)
+      );
+    }
+    function requiresAdvancedGemRemoval(gem) {
+      const template = gem?.itemTmpl || gem;
+      return !!template && (num(template.gemLevel) <= 1 || !!template.gemAttributes);
+    }
     function materialSupports(bag, kind, level) {
       const range = itemRange(bag?.itemTmpl, kind);
       if (range) return level >= range.min && level <= range.max;
@@ -1718,12 +1830,14 @@
       const embedded =
         kind === 'remove' &&
         gem?.itemTmpl &&
-        num(gem.itemTmpl.gemLevel) >= 1 &&
-        num(gem.itemTmpl.gemLevel) <= 6 &&
-        !!GEM_ATTR[num(gem.itemTmpl.subType)];
+        (!!gem.itemTmpl.gemAttributes ||
+          (num(gem.itemTmpl.gemLevel) >= 1 &&
+            num(gem.itemTmpl.gemLevel) <= 6 &&
+            !!GEM_ATTR[num(gem.itemTmpl.subType)]));
       if (
         gemCharmKind(s, bag) !== kind ||
         !(embedded || gemUsable(s, gem)) ||
+        (kind === 'remove' && materialId(bag) === 5055 && requiresAdvancedGemRemoval(gem)) ||
         !materialSupports(bag, '宝石', num(gem.itemTmpl.gemLevel))
       )
         return false;
@@ -1746,7 +1860,7 @@
       const raw = parse(eq?.gemSlots, eq?.gemSlots == null || eq.gemSlots === '' ? [] : null);
       if (
         !Array.isArray(raw) ||
-        (raw.length && raw.length !== 3) ||
+        (raw.length && ![3, 4].includes(raw.length)) ||
         raw.some(
           (v) =>
             !['number', 'string'].includes(typeof v) ||
@@ -1782,12 +1896,39 @@
           )[0]?.bag || null
       );
     }
+    function equipmentLockRefusal(a, s) {
+      const payload = a.payload || {}, bagEquipment = (id) => array(s.equipments).find((e) => String(e.id) === String(id)),
+        storedEquipment = (id) => array(s.warehouseEquips).find((e) => String(e.id) === String(id)),
+        reasons = [];
+      const add = (eq, reason) => { if (eq?.isLocked) reasons.push(lockedEquipmentMessage(eq, reason)); };
+      if (a.unequipFirst != null) add(bagEquipment(a.unequipFirst), '不换下');
+      if (a.type === 'EQUIP_ITEM') add(bagEquipment(payload.roleEquipId), '不换装');
+      if (a.type === 'WAREHOUSE_WITHDRAW') add(storedEquipment(payload.roleEquipId), '不取出穿戴');
+      if (a.type === 'WAREHOUSE_DEPOSIT') add(bagEquipment(payload.roleEquipId), '不存入仓库');
+      if (a.type === 'SHOP_SELL') add(bagEquipment(payload.roleEquipId), '不出售');
+      if (a.type === 'SHOP_SELL_BATCH')
+        for (const id of array(payload.roleEquipIds)) add(bagEquipment(id), '不出售');
+      if (a.type === 'SMITHY_SMELT_START') add(bagEquipment(payload.roleEquipId), '不用于冶炼');
+      if (a.type === 'GEM_TRANSFER') {
+        add(bagEquipment(payload.sourceEquipId), '不转移宝石');
+        add(bagEquipment(payload.targetEquipId), '不接收宝石');
+      }
+      if (['SMITHY_INSCRIBE', 'YANHOU_REROLL', 'YANHOU_BLOOD_JADE'].includes(a.type))
+        add(bagEquipment(payload.roleEquipId), '不修改装备');
+      if (a.type === 'ARTIFACT_ADVANCE') add(bagEquipment(payload.equipId), '不进阶');
+      if (a.type === 'MARKET_COMMAND' && payload.action === 'create')
+        for (const asset of array(payload.assets))
+          if (asset?.kind === 'EQUIP') add(bagEquipment(asset.id), '不上架');
+      return reasons.length ? { ok: false, reason: reasons[0] } : null;
+    }
     function materialCheck(a, s, prefs = DEFAULTS) {
       const fail = (reason) => ({ ok: false, reason }),
         ok = { ok: true, reason: '' },
         payload = a.payload || {},
         byId = (id) => array(s.bagItems).find((b) => num(b.id) === num(id));
       const equipment = (id) => array(s.equipments).find((e) => num(e.id) === num(id));
+      const lockRefusal = equipmentLockRefusal(a, s);
+      if (lockRefusal) return lockRefusal;
       if (a.type.startsWith('GEM_')) {
         if (a.type === 'GEM_SYNTH') {
           const ids = payload.gemBagItemIds;
@@ -1866,7 +2007,8 @@
         if (a.type === 'GEM_DRILL') {
           const bag = byId(payload.materialBagItemId),
             range = drillRange(bag?.itemTmpl);
-          if (!holes.includes(-1)) return fail('装备已经没有可打孔的位置');
+          if (payload.fourth === true) return fail('自动托管不会消耗秦皇珠开启第四孔');
+          if (!holes.slice(0, 3).includes(-1)) return fail('装备已经没有可打孔的位置');
           return bagUsable(s, bag) &&
             num(bag.itemTmpl.functionType) === 2 &&
             MATERIAL_TYPES.includes(num(bag.itemTmpl.type, 3)) &&
@@ -1891,7 +2033,7 @@
           )
             return fail('镶嵌需要开放孔位、足够宝石及适用部位/等级');
           const current = holes.filter((id) => id > 0).map((id) => gemTemplate(s, id));
-          if (current.some((g) => !g) || current.some((g) => g.gemType === gem.itemTmpl.gemType))
+          if (current.some((g) => !g) || !canInlayGemType(s, holes, gem.itemTmpl))
             return fail('已镶宝石数据不完整或与新宝石类型重复');
           const charm = byId(payload.charmBagItemId);
           return charmCompatible(s, charm, 'inlay', gem) && materialSupports(charm, '装备', level)
@@ -1901,12 +2043,14 @@
         if (a.type === 'GEM_REMOVE') {
           const index = num(payload.gemSlotIndex, -1),
             old =
-              Number.isInteger(index) && index >= 0 && index < 3
+              Number.isInteger(index) && index >= 0 && index < holes.length
                 ? gemTemplate(s, holes[index])
                 : null;
           if (!old || holes[index] <= 0) return fail('摘除孔位中没有可确认的宝石');
           const oldBag = { id: 1, itemId: old.id, count: 1, itemTmpl: old },
             remove = byId(payload.charmBagItemId);
+          if (materialId(remove) === 5055 && requiresAdvancedGemRemoval(oldBag))
+            return fail('1级宝石和冥晶石请使用高级摘除符');
           if (
             !charmCompatible(s, remove, 'remove', oldBag) ||
             !materialSupports(remove, '装备', level)
@@ -1916,9 +2060,8 @@
             if (!prefs.gems.inlay) return fail('自动镶嵌已关闭，保留原宝石');
             const gem = byId(a.replacement.bagId),
               inlay = gemCharm(s, 'inlay', gem),
-              remaining = holes
-                .filter((_, i) => i !== index && holes[i] > 0)
-                .map((id) => gemTemplate(s, id));
+              remainingHoles = holes.map((id, i) => (i === index ? 0 : id));
+            const remaining = remainingHoles.filter((id) => id > 0).map((id) => gemTemplate(s, id));
             if (
               !gemUsable(s, gem) ||
               !types.includes(gem.itemTmpl.gemType) ||
@@ -1928,7 +2071,8 @@
               !inlay ||
               !materialSupports(inlay, '装备', level) ||
               !materialSupports(gem, '装备', level) ||
-              remaining.some((g) => !g || g.gemType === gem.itemTmpl.gemType)
+              remaining.some((existing) => !existing) ||
+              !canInlayGemType(s, remainingHoles, gem.itemTmpl)
             )
               return fail('替换宝石、镶嵌符或后续镶嵌条件不足，保留原宝石');
           }
@@ -3715,10 +3859,10 @@
       if (w.currency === 'YUANBAO' && num(s.role?.yuanbao) < cost) return blocked('元宝不足');
       return { ...result, ready: true };
     }
-    function plans(s, prefs, ledger, now = Date.now()) {
+    function plans(s, prefs, ledger, now = Date.now(), onLocked) {
       const p = config(prefs), name = s?.gearProfile?.worn;
       const view = profileView(s, p, ASSAULT_IDS.includes(name) && assaultAvailable(s, p, name) ? name : 'farm');
-      return withScoringPass(view.state, () => plansFrom(view.state, view.prefs, ledger, now, s, p));
+      return withScoringPass(view.state, () => plansFrom(view.state, view.prefs, ledger, now, s, p, onLocked));
     }
     // Right after a start the bag and the potions come first (the user's rule of 2026-12-01): selling, storing and
     // restocking, and the reads they wait for (the potion list, the monster data the sale scores need).
@@ -3727,10 +3871,10 @@
     const upkeepRead = (a) => ['GET_POTION_LIST', 'GET_MONSTER_TMPL'].includes(a?.type);
     // Selling equipment and restocking potions: both work in battle and away from town, so they also run during a
     // rings run (live 2026-12-01: a long run filled the bag and emptied the potions).
-    function upkeepPlans(s, p, ledger, now, farmState, farmPrefs, add) {
+    function upkeepPlans(s, p, ledger, now, farmState, farmPrefs, add, onLocked) {
       const role = s.role;
       if (p.sell.enabled) {
-        const sellable = sellPlan(farmState, farmPrefs, ledger, now).sell;
+        const sellable = sellPlan(farmState, farmPrefs, ledger, now, onLocked).sell;
         const batch = s.batchSell !== false, items = sellable.slice(0, 20);
         if (sellable.length >= (batch ? p.sell.batchMin : 1))
           add(
@@ -3805,7 +3949,7 @@
         }
       }
     }
-    function plansFrom(s, p, ledger, now, farmState, farmPrefs) {
+    function plansFrom(s, p, ledger, now, farmState, farmPrefs, onLocked) {
       if (!s?.role || !num(s.role.id)) return [];
       const out = warehouseItemPlans(s, p, now), materials = !ASSAULT_IDS.includes(s?.gearProfile?.worn);
       const add = (a) => {
@@ -3820,7 +3964,7 @@
       const ringsDaily = ledger.rings?.day === s.rings?.day ? ledger.rings : null;
       const ring = ringsPlan(s, p, ringsDaily, now);
       if (p.rings?.enabled && num(role.level) >= 56 && s.rings?.run) {
-        upkeepPlans(s, p, ledger, now, farmState, farmPrefs, add);
+        upkeepPlans(s, p, ledger, now, farmState, farmPrefs, add, onLocked);
         return ring ? [ring, ...out] : out;
       }
       const protection = loadoutProtection(s), pending = array(s.gearProfile?.pending);
@@ -4107,8 +4251,11 @@
             action('TRIAL_COMMAND', { action: name,
               ...(trial ? { revision: trial.revision } : {}), ...payload },
             '暗器：' + name, 'trial', { responseType: 'TRIAL_RESPONSE', ...options });
+          const hiddenCandidates = array(s.equipments).filter((e) => !e.isEquipped && num(template(e).slotType) === 12);
+          if (townSafe && !equipped.some((e) => num(template(e).slotType) === 12))
+            hiddenCandidates.filter((e) => e.isLocked).forEach((e) => reportLockedEquipment(onLocked, e, '不穿戴'));
           const hiddenEquip = townSafe && !equipped.some((e) => num(template(e).slotType) === 12) &&
-            array(s.equipments).find((e) => !e.isEquipped && num(template(e).slotType) === 12);
+            hiddenCandidates.find((e) => !e.isLocked);
           if (hiddenEquip && !profileLocked(s) && !pending.length)
             add(action('EQUIP_ITEM', { roleEquipId: num(hiddenEquip.id) },
               '穿戴暗器「' + template(hiddenEquip).name + '」', 'trial', { inBattle: true }));
@@ -4158,7 +4305,9 @@
       if (pending.length && !profileLocked(s)) {
         const id = num(pending[0]), bag = array(s.equipments).find((e) => num(e.id) === id),
           warehouse = p.gear.fromWarehouse && array(s.warehouseEquips).find((e) => num(e.id) === id), eq = bag || warehouse;
-        if (profileWearable(eq, s, p) && !eq.isEquipped) {
+        if (eq?.isLocked) {
+          reportLockedEquipment(onLocked, eq, bag ? '不换装' : '不取出穿戴');
+        } else if (profileWearable(eq, s, p) && !eq.isEquipped) {
           gearChosenId = id;
           // A full ring or amulet pair gives up an item the profile does not list.
           const loadout = array(s.gearProfile.loadouts?.[s.gearProfile.worn]).map(num),
@@ -4171,19 +4320,21 @@
         }
       // A manual profile switch (profileRun) picks by the profile's score even during a field check, which it ends.
       } else if (p.gear.enabled && (!s.gearCheck || s.profileRun) && !profileLocked(s)) {
-        const candidatesFrom = (items) => array(items)
-          .filter(
-            (e) =>
-              !e.isEquipped &&
-              !rejected.has(num(e.id)) &&
-              e.equipTmpl &&
-              num(e.equipTmpl.reqLevel) <= num(role.level) &&
-              num(e.equipTmpl.slotType) > 0 &&
-              (!(!e.isBound && num(e.equipTmpl.bindOnEquip) === 1) || p.gear.allowBinding),
-          )
+        const wearableCandidate = (e) => !e.isEquipped && !rejected.has(num(e.id)) && e.equipTmpl &&
+          num(e.equipTmpl.reqLevel) <= num(role.level) && num(e.equipTmpl.slotType) > 0 &&
+          (!(!e.isBound && num(e.equipTmpl.bindOnEquip) === 1) || p.gear.allowBinding);
+        const candidatesFrom = (items) => {
+          const eligible = array(items).filter(wearableCandidate);
+          for (const eq of eligible.filter((e) => e.isLocked)) {
+            const gain = projectedGain(eq, s, p);
+            if (gain.gain > 0 && gain.percent >= p.gear.minGainPercent)
+              reportLockedEquipment(onLocked, eq, '不换装');
+          }
+          return eligible.filter((e) => !e.isLocked)
           .map((e) => ({ eq: e, gain: projectedGain(e, s, p) }))
           .filter((v) => v.gain.gain > 0 && v.gain.percent >= p.gear.minGainPercent)
           .sort((a, b) => b.gain.gain - a.gain.gain);
+        };
         const candidates = candidatesFrom(array(s.equipments)
           .filter((e) => num(template(e).slotType) !== 12));
         const runFlag = s.profileRun ? { profileSwitch: s.gearProfile?.worn || 'farm' } : {},
@@ -4216,9 +4367,11 @@
         }
       }
       if (p.warehouse.enabled && num(s.warehouseEquipCount) < WAREHOUSE_CAPACITY) {
-        const e = array(s.equipments).find(
-          (e) => num(e.id) !== gearChosenId && !protectedGear.has(num(e.id)) && warehouseEligible(e, p, warehouseSetIds),
-        );
+        const candidates = array(s.equipments).filter((e) =>
+          num(e.id) !== gearChosenId && !protectedGear.has(num(e.id)));
+        candidates.filter((e) => e.isLocked && warehouseEligible(e, p, warehouseSetIds, true))
+          .forEach((e) => reportLockedEquipment(onLocked, e, '不存入仓库'));
+        const e = candidates.find((e) => warehouseEligible(e, p, warehouseSetIds));
         if (e)
           add(
             action(
@@ -4230,7 +4383,7 @@
             ),
           );
       }
-      upkeepPlans(s, p, ledger, now, farmState, farmPrefs, add);
+      upkeepPlans(s, p, ledger, now, farmState, farmPrefs, add, onLocked);
       for (const trade of tradePlans(s, p, now)) add(trade);
       if (materials && p.gems.enabled) {
         if (p.gems.synth) {
@@ -4300,12 +4453,18 @@
         }
         for (const eq of equipped) {
           const all = slots(eq),
+            firstThree = all.slice(0, 3),
             types = ATTACK_SLOTS.includes(num(eq.equipTmpl?.slotType))
               ? GEM_TYPES.attack
               : DEFENSE_SLOTS.includes(num(eq.equipTmpl?.slotType))
                 ? GEM_TYPES.defense
                 : [];
-          if (p.gems.drill && !isFashion(eq) && all.filter((v) => v >= 0).length < p.gems.maxHoles) {
+          if (
+            p.gems.drill &&
+            !isFashion(eq) &&
+            firstThree.includes(-1) &&
+            firstThree.filter((v) => v >= 0).length < p.gems.maxHoles
+          ) {
             const material = drillMaterial(s, eq);
             if (material)
               add(
@@ -4318,21 +4477,17 @@
                 ),
               );
           }
-          const occupied = all
-            .filter((v) => v > 0)
-            .map((id) => gemTemplate(s, id))
-            .filter(Boolean);
           const candidates = array(s.bagItems)
             .filter(
               (b) =>
                 gemUsable(s, b) &&
                 num(b.itemTmpl.gemLevel) <= p.gems.maxLevel &&
-                types.includes(b.itemTmpl.gemType),
+                types.includes(b.itemTmpl.gemType) &&
+                canInlayGemType(s, all, b.itemTmpl),
             );
           candidates.sort(gemScoreOrder(s, p, undefined, candidates));
           if (p.gems.inlay && all.includes(0))
             for (const gem of candidates) {
-              if (occupied.some((g) => g.gemType === gem.itemTmpl.gemType)) continue;
               const inlay = gemCharm(s, 'inlay', gem);
               if (
                 inlay &&
@@ -4724,16 +4879,24 @@
         return { items, message: items.length ? '已放入 ' + items.map((b) => b.itemTmpl?.name || template(b).name || String(b.id)).join('、') : message };
       };
       if (mode === 'GEM_DRILL') {
-        const eq = current.selectedEquip || equipped.filter((e) => !isFashion(e) && slots(e).filter((n) => n >= 0).length < 3)
-          .sort((a, b) => slots(a).filter((n) => n >= 0).length - slots(b).filter((n) => n >= 0).length)[0];
+        const firstThreeNeedDrilling = (e) =>
+          !isFashion(e) && slots(e).slice(0, 3).filter((n) => n >= 0).length < 3;
+        const eq = current.selectedEquip || equipped.filter(firstThreeNeedDrilling)
+          .sort((a, b) => slots(a).slice(0, 3).filter((n) => n >= 0).length - slots(b).slice(0, 3).filter((n) => n >= 0).length)[0];
+        if (!eq || !firstThreeNeedDrilling(eq)) return result([], '没有可用的打孔材料或装备');
         const chosen = eq && drillMaterial({ ...s, bagItems: bags }, eq);
         const material = chosen && bags.find((b) => drillMaterial({ ...s, bagItems: [b] }, eq) && drillRange(b.itemTmpl).max === drillRange(chosen.itemTmpl).max && num(b.itemTmpl.price) === num(chosen.itemTmpl.price));
         return material ? result([eq, material]) : result([], '没有可用的打孔材料或装备');
       }
       if (mode === 'GEM_INLAY') {
         const fitting = (e) => {
-          const list = gems.filter((b) => (ATTACK_SLOTS.concat(12).includes(num(template(e).slotType)) ? GEM_TYPES.attack : DEFENSE_SLOTS.includes(num(template(e).slotType)) ? GEM_TYPES.defense : []).includes(b.itemTmpl.gemType))
-            .filter((b) => !slots(e).some((n) => gemTemplate(s, n)?.gemType === b.itemTmpl.gemType));
+          const holes = slots(e),
+            types = ATTACK_SLOTS.concat(12).includes(num(template(e).slotType))
+              ? GEM_TYPES.attack
+              : DEFENSE_SLOTS.includes(num(template(e).slotType))
+                ? GEM_TYPES.defense
+                : [];
+          const list = gems.filter((b) => types.includes(b.itemTmpl.gemType) && canInlayGemType(s, holes, b.itemTmpl));
           return list.sort(gemScoreOrder(s, p, bound, list));
         };
         const eq = current.selectedEquip && slots(current.selectedEquip).includes(0) ? current.selectedEquip : equipped.find((e) => slots(e).includes(0) && fitting(e).length);
@@ -4758,9 +4921,12 @@
       }
       if (mode === 'GEM_REMOVE') {
         if (!current.selectedEquip) return result([], '请先放入装备并点选要摘除的宝石');
-        const low = gemTemplate(s, slots(current.selectedEquip)[current.selectedRemoveGemIndex])?.gemLevel === 1;
+        const old = gemTemplate(s, slots(current.selectedEquip)[current.selectedRemoveGemIndex]);
         const remove = charms.filter((b) => b.itemTmpl.functionType === 4 || id(b) === 5069 || id(b) === 5055);
-        return result([low ? remove.find((b) => id(b) !== 5055) : remove.find((b) => id(b) === 5055) || remove[0]]);
+        const preferred = requiresAdvancedGemRemoval(old)
+          ? remove.find((b) => id(b) !== 5055)
+          : remove.find((b) => id(b) === 5055) || remove[0];
+        return result([preferred]);
       }
       if (mode === 'GEM_POLISH') {
         const gem = gems.filter((b) => ['智慧宝石', '魅力宝石'].includes(b.itemTmpl.gemType) && !String(b.itemTmpl.name).startsWith('纯净')).sort((a, b) => level(b) - level(a))[0];
@@ -4798,13 +4964,19 @@
         }
       }
       if (kind === 'equip') {
-        if (mode === 'GEM_DRILL') return eqs.filter((e) => slots(e).filter((n) => n >= 0).length < 3);
+        if (mode === 'GEM_DRILL') return eqs.filter((e) => slots(e).slice(0, 3).filter((n) => n >= 0).length < 3);
         if (mode === 'GEM_INLAY') return eqs.filter((e) => slots(e).includes(0));
         if (mode === 'GEM_REMOVE') return eqs.filter((e) => slots(e).some((n) => n > 0));
       }
       if (kind === 'material' && mode === 'GEM_DRILL') return bags.filter((b) => num(b.itemTmpl.functionType) === 2 && (!eq || materialSupports(b, '装备', num(template(eq).reqLevel))));
       if (kind === 'gem' && mode === 'GEM_INLAY') {
-        const list = gems.filter((b) => !eq || ((ATTACK_SLOTS.concat(12).includes(num(template(eq).slotType)) ? GEM_TYPES.attack : GEM_TYPES.defense).includes(b.itemTmpl.gemType) && !slots(eq).some((n) => gemTemplate(s, n)?.gemType === b.itemTmpl.gemType)));
+        const holes = eq && slots(eq),
+          types = eq && (ATTACK_SLOTS.concat(12).includes(num(template(eq).slotType))
+            ? GEM_TYPES.attack
+            : DEFENSE_SLOTS.includes(num(template(eq).slotType))
+              ? GEM_TYPES.defense
+              : []);
+        const list = gems.filter((b) => !eq || (types.includes(b.itemTmpl.gemType) && canInlayGemType(s, holes, b.itemTmpl)));
         return list.sort(gemScoreOrder(s, p, bound, list));
       }
       if (kind === 'gem' && mode === 'GEM_SYNTH') {
@@ -4815,9 +4987,10 @@
       if (kind === 'charm') {
         const fn = { GEM_INLAY: 1, GEM_SYNTH: 3, GEM_REMOVE: 4, GEM_POLISH: 5 }[mode];
         const known = { GEM_INLAY: [5053, 5052], GEM_SYNTH: [5058, 5059], GEM_REMOVE: [5055, 5069], GEM_POLISH: [5060] }[mode] || [];
-        const low = eq && gemTemplate(s, slots(eq)[current.selectedRemoveGemIndex])?.gemLevel === 1;
+        const oldGem = eq && gemTemplate(s, slots(eq)[current.selectedRemoveGemIndex]);
+        const requiresAdvanced = requiresAdvancedGemRemoval(oldGem);
         const preferred = mode === 'GEM_SYNTH' && level(current.selectedSynthGems?.[0] || {}) === 5 ? 5059 : known[0];
-        return array(s.bagItems).filter((b) => charmUsable(s, b) && (known.includes(id(b)) || fn && num(b.itemTmpl.functionType) === fn) && !(mode === 'GEM_REMOVE' && low && id(b) === 5055))
+        return array(s.bagItems).filter((b) => charmUsable(s, b) && (known.includes(id(b)) || fn && num(b.itemTmpl.functionType) === fn) && !(mode === 'GEM_REMOVE' && requiresAdvanced && id(b) === 5055))
           .sort((a, b) => Number(id(b) === preferred) - Number(id(a) === preferred) || bound(a, b));
       }
       if (kind !== 'any') return [];
@@ -4866,6 +5039,7 @@
       equipmentStats, bloodJadeLevel, bloodJadeSet,
       scoreStats,
       equipmentScore, equipmentValues, characterScore, SCORE_UNIT, CRIT_CHANCE_OFFSET, scoringDetail, SCORE_ATTRIBUTES,
+      scorePrefs, bagScoreLabel, equipmentTooltipInfo, equipmentTooltipScoreText, profileScoreInfo,
       artifactUptime, artifactEffects, artifactAdvice, gearAdvice, PET_LEVEL_HELP,
       projectedGain, slotCapacity, gearOptions, takeOffFirst, action,
       countItem,
@@ -4921,34 +5095,53 @@
   })();
   if (typeof module !== 'undefined' && module.exports) module.exports = TLPolicy;
 
-  ('use strict');
   const TLRuntime = (() => {
     const P = TLPolicy,
       PREFIX = 'tl-autopilot-v1',
       CONFIG = PREFIX + ':config',
       RUNNING = PREFIX + ':running';
-    const conflictDocuments = new WeakSet();
-    function showConflictNotice(win, doc) {
-      const id = 'tl-idle-helper-conflict';
-      if (conflictDocuments.has(doc) || doc.getElementById(id)) return;
-      const text = P.conflictNotice(win);
-      if (!text) return;
-      conflictDocuments.add(doc);
-      win.console.warn(text);
-      const show = () => {
-        if (doc.getElementById(id)) return;
-        const banner = doc.createElement('div');
-        banner.id = id;
-        banner.setAttribute('role', 'alert');
-        banner.textContent = text;
-        banner.style.cssText = 'position:fixed;left:50%;top:8px;transform:translateX(-50%);z-index:2147483647;background:#7f1d1d;color:#fff;padding:8px 14px;border-radius:6px;font:13px/1.5 sans-serif;max-width:calc(100vw - 32px);box-sizing:border-box;overflow-wrap:anywhere;cursor:pointer;';
-        banner.title = '点击关闭';
-        banner.onclick = () => banner.remove();
-        doc.body.appendChild(banner);
+    // Storage that lives as long as the process.
+    function memoryStorage() {
+      const data = new Map();
+      return {
+        getItem: (key) => (data.has(String(key)) ? data.get(String(key)) : null),
+        setItem: (key, value) => void data.set(String(key), String(value)),
+        removeItem: (key) => void data.delete(String(key)),
+        key: (index) => [...data.keys()][index] ?? null,
+        get length() { return data.size; },
       };
-      if (doc.body) show();
-      else doc.addEventListener('DOMContentLoaded', show, { once: true });
     }
+    // A game client the bridge cannot see: no stores, no components, nothing to click.
+    const noPage = {
+      hookSockets() {},
+      marketPages() { return null; },
+      character() { return null; },
+      stores() { return new Map(); },
+      components() { return []; },
+      battle() { return { stage: 'idle', player: null, party: [], vm: null }; },
+      setBattle() { return false; },
+      nativeNpc() { return false; },
+      closeOwnedWindows() {},
+      closeArenaResult() { return false; },
+      reconnectVisible() { return false; },
+    };
+    // What the core needs from the place it runs in. The game page installs its own (src/browser/page-host.mjs);
+    // without it, storage is kept in memory and nothing outside the script is touched.
+    let host = {
+      storage: memoryStorage(), // the site's storage, in the shape of localStorage
+      session: memoryStorage(), // storage of this tab only, in the shape of sessionStorage
+      indexedDB: null, // an IDBFactory for the full log history, with its IDBKeyRange
+      IDBKeyRange: null,
+      locks: null, // a LockManager, to keep the tab from sleeping
+      canSleep: true,
+      site: '', // host:port of the game site, written into exports
+      reload() {}, // reloads the game
+      onExit() {}, // onExit(fn): fn runs when the page or the process goes away
+      watch() {}, // watch(controller): user input and visibility of the page
+      market() { return null; }, // market(controller): the market and bag scoring of the page
+      page: noPage, // what a bridge reads of the game client and does through it; see Bridge.character
+    };
+    const useHost = (next) => { host = next; };
     const ALLOWED = new Set([
       'ARENA_COMMAND', 'PET_COMMAND', 'TRIAL_COMMAND', 'RINGS_COMMAND', 'XIAOXIAO_COMMAND', 'MARKET_COMMAND', 'COMBAT_START',
       'ENTER_GAME',
@@ -4993,7 +5186,7 @@
     ]);
     const readStorage = (key, fallback) => {
       try {
-        return P.parse(localStorage.getItem(key), fallback);
+        return P.parse(host.storage.getItem(key), fallback);
       } catch {
         return fallback;
       }
@@ -5003,12 +5196,12 @@
       // While a full import runs, in-memory data and settings must not overwrite the merged keys.
       if (storageBlocked || restoringData && P.transferKey(key.slice(PREFIX.length + 1))) return;
       try {
-        localStorage.setItem(key, JSON.stringify(value));
+        host.storage.setItem(key, JSON.stringify(value));
       } catch {}
     };
     function tabRoleHint() {
       try {
-        const id = Number(sessionStorage.getItem(PREFIX + ':role'));
+        const id = Number(host.session.getItem(PREFIX + ':role'));
         return Number.isSafeInteger(id) && id > 0 ? id : 0;
       } catch { return 0; }
     }
@@ -5049,10 +5242,10 @@
     }
     function clearRoleConfigs() {
       if (storageBlocked) return;
-      for (let index = localStorage.length - 1; index >= 0; index--) {
-        const key = localStorage.key(index);
+      for (let index = host.storage.length - 1; index >= 0; index--) {
+        const key = host.storage.key(index);
         if (key?.startsWith(CONFIG + ':') && /^\d+$/.test(key.slice(CONFIG.length + 1)))
-          localStorage.removeItem(key);
+          host.storage.removeItem(key);
       }
     }
     function shouldResume(prefs, id) {
@@ -5087,7 +5280,7 @@
         )
         .replace(/\bBearer\s+[A-Za-z0-9_.\/+\-=]+/gi, 'Bearer [redacted]')
         .slice(0, 260);
-    function createLogStore(factory = typeof indexedDB === 'undefined' ? null : indexedDB) {
+    function createLogStore(factory = host.indexedDB, KeyRange = host.IDBKeyRange) {
       let database = null, opening = null;
       const transaction = (mode, run) => new Promise((resolve, reject) => {
         if (storageBlocked && mode === 'readwrite') return resolve();
@@ -5148,7 +5341,7 @@
         },
         prune(cutoff) {
           return transaction('readwrite', (store) => {
-            const request = store.index('at').openCursor(IDBKeyRange.upperBound(cutoff, true));
+            const request = store.index('at').openCursor(KeyRange.upperBound(cutoff, true));
             request.onsuccess = () => {
               const cursor = request.result;
               if (cursor) { cursor.delete(); cursor.continue(); }
@@ -5178,7 +5371,7 @@
               // Released as soon as it is granted if it was turned off before that.
               const { promise, resolve } = Promise.withResolvers();
               release = resolve;
-              navigator.locks.request(name, { mode: 'shared' }, () => promise).catch(() => {
+              host.locks.request(name, { mode: 'shared' }, () => promise).catch(() => {
                 held = false;
               });
               held = true;
@@ -5195,13 +5388,14 @@
           return held;
         },
         get supported() {
-          return typeof navigator !== 'undefined' && typeof navigator.locks?.request === 'function';
+          return typeof host.locks?.request === 'function';
         },
       };
     }
     // The server answers in well under 0.1 s and takes requests back to back (measured 2026-11-20), so an action
     // follows the previous answer after a short gap, and a town errand follows the end of a fight shortly.
     const ACTION_GAP_MS = 300, TOWN_IDLE_MS = 500, UPKEEP_FIRST_MS = 120000;
+    const BATTLE_FRAME_FRESH_MS = 5000, BATTLE_START_RETRY_MS = 10000;
     function createTicker(fn, onFallback) {
       let worker = null, t = 0, ms = 0, mode = 'main';
       if (typeof Worker === 'function')
@@ -5271,6 +5465,9 @@
     function scoringState(c, bridge, prefs = P.DEFAULTS, untracked = false, now = bridge.scoringNow?.() ?? Date.now()) {
       const field = (k) => untracked ? storeField(c, k) : c[k];
       const role = field('role');
+      const artifactConfigs = field('artifactSkillConfigs');
+      const artifactSkills = Array.isArray(artifactConfigs)
+        ? artifactConfigs : Array.from(artifactConfigs?.values?.() || []);
       bridge.syncTargetRole?.(P.num(role?.id));
       const s = { role, maps: field('maps'), bagItems: field('bagItems'),
         potionTemplates: bridge.cache.potions, monsterTemplates: bridge.cache.monsterTemplates,
@@ -5296,7 +5493,9 @@
             alive: bridge.cache.profileTargets?.rings?.alive ?? 1 };
         profileStats.rings = bridge.ringsHold;
       }
-      return { ...(untracked ? {} : { profileStats }), aoeTargets: bridge.scoringHold.aoeTargets, monsters: selected.list, scoreTargets: { source: selected.source, mapIds: selected.mapIds },
+      return { artifactSkills, towerFloors: bridge.towerFloors?.(P.num(role?.id)) || [],
+        ...(untracked ? {} : { profileStats }), aoeTargets: bridge.scoringHold.aoeTargets, monsters: selected.list,
+        scoreTargets: { source: selected.source, mapIds: selected.mapIds },
         monsterTemplates: s.monsterTemplates, monsterTemplatesAt: bridge.cache.monsterTemplatesAt,
         survivalReason: !heal ? 'potions' : pressure?.battle < 1800000 ? 'data' : undefined,
         survival: bridge.scoringHold.survival, petShare: bridge.scoringHold.petShare ?? null,
@@ -5500,6 +5699,7 @@
         this.write = write;
         this.buckets = {};
         this.window = [];
+        this.channelFrame = null;
         this.lastTick = now();
         this.lastWrite = now();
         const saved = read();
@@ -5577,6 +5777,8 @@
         this.lastLowHpAt = this.lastDeathAt = 0;
         this.buckets = {};
         this.window = [];
+        this.channelFrame = null;
+        this.channelElapsed = null;
         this.previous = null;
         this.exp = this.money = undefined;
         this.lastTick = this.now();
@@ -5616,6 +5818,8 @@
           this.mapId = context.mapId;
           this.previous = null;
           this.window = [];
+          this.channelFrame = null;
+          this.channelElapsed = null;
         }
         if (packet.type === 'COMBAT_STATE') this.combat(d, b);
         if (typeof role?.currentExp === 'number') {
@@ -5637,6 +5841,7 @@
         if (effects.length) b.potion += context.potionPrice((d.message || '').replace(/^使用了 /, ''));
       }
       combat(d, b) {
+        const logs = this.newChannelLogs(d);
         const dead = d.player && (d.player.isDead || !(d.player.currentHp > 0));
         if (d.player) {
           if (dead && this.deathState?.sessionId === d.sessionId && !this.deathState.dead) this.death(this.mapId);
@@ -5645,7 +5850,7 @@
         if (dead) { this.previous = null; return; }
         // A 秦皇地宫 party shows the leader's logs and everyone's damage numbers: own hits and ticks are unknown there.
         const party = d.party > 0;
-        if (!party) this.channels(d, b);
+        if (!party) this.channels(d, b, logs);
         else this.channelElapsed = null;
         const low = d.player?.base.hp > 0 && d.player.currentHp / d.player.base.hp < P.HP_LINE;
         if (d.stage === 'running' && low) this.lastLowHpAt = d.serverTime;
@@ -5699,7 +5904,22 @@
       // the log: 「你施展【金顶绵掌】(第1击)，对…」 has one line per target (every tick is 第1击 since 2026-11-28), and a tick
       // that kills the last target leaves activeChannels empty in the same state (live on 2026-11-24). A log name maps to
       // the id of a channel active now or in the state before, through the combat state's skills (id and old id).
-      channels(d, b) {
+      newChannelLogs(d) {
+        const logs = P.array(d.logs), signatures = logs.map((line) => JSON.stringify(line)), previous = this.channelFrame;
+        const available = new Map();
+        if (previous?.sessionId === d.sessionId) {
+          for (const key of previous.logs) available.set(key, (available.get(key) || 0) + 1);
+        }
+        const fresh = [];
+        for (let i = 0; i < logs.length; i++) {
+          const key = signatures[i], count = available.get(key) || 0;
+          if (count) available.set(key, count - 1);
+          else fresh.push(logs[i]);
+        }
+        this.channelFrame = { sessionId: d.sessionId, logs: signatures };
+        return fresh;
+      }
+      channels(d, b, logs) {
         const count = (id, i) => { ((b.channel ||= {})[id] ||= [0, 0])[i]++; };
         const elapsed = new Map(), ticks = new Set(), before = this.channelElapsed || new Map();
         for (const c of d.stage === 'running' ? P.array(d.activeChannels) : []) {
@@ -5715,7 +5935,7 @@
             Object.keys(P.CHANNEL_SKILLS).find((k) => P.CHANNEL_SKILLS[k].name === name);
         };
         const dodged = new Set();
-        for (const line of P.array(d.logs)) {
+        for (const line of logs) {
           const text = typeof line?.text === 'string' ? line.text : '';
           const m = /你施展【([^】]+)】\(第(\d+)击\)/.exec(text), miss = !m && /^你施展【([^】]+)】，被【[^】]*】闪避了/.exec(text);
           const id = (m || miss) && channelId((m || miss)[1]);
@@ -5811,186 +6031,6 @@
         }
         const recent = hour.wall < 600000 ? Object.fromEntries(Object.keys(hour).map((k) => [k, hour[k] + previous[k]])) : { ...hour };
         return { hour, previous, today, recent, day24, maps: Object.values(maps).filter((b) => b.battle > 0).sort((a, b) => b.battle - a.battle) };
-      }
-    }
-    const MARKET_PAGE_SIZE = 24, MARKET_MAX_PAGES = 30, MARKET_SET_TTL = 60000, MARKET_FETCH_LIMIT = 8000;
-    class MarketPages {
-      constructor(bridge, socket, send) {
-        this.bridge = bridge;
-        this.socket = socket;
-        this.send = send;
-        this.requests = new Map();
-        this.sets = new Map();
-        this.failures = new Map();
-        this.prefix = 'tl-market-' + Math.random().toString(36).slice(2) + '-';
-        this.serial = 0;
-        this.generation = 0;
-      }
-      install() {
-        const socket = this.socket;
-        let owner = socket, native;
-        while (owner && !native) {
-          native = Object.getOwnPropertyDescriptor(owner, 'onmessage');
-          owner = Object.getPrototypeOf(owner);
-        }
-        const current = socket.onmessage, pages = this;
-        let wrapped;
-        Object.defineProperty(socket, 'onmessage', {
-          configurable: true, enumerable: native?.enumerable ?? true,
-          get: () => wrapped,
-          set(handler) {
-            wrapped = typeof handler === 'function' ? function (event) {
-              const deliver = (message) => Reflect.apply(handler, this, [message]);
-              let message = event;
-              try { message = pages.receive(event, deliver); } catch {}
-              if (message) return deliver(message);
-            } : null;
-            native?.set?.call(socket, wrapped);
-          },
-        });
-        socket.onmessage = current;
-      }
-      observe(payload) {
-        if (payload?.action !== 'list' || payload.mine || !['SALE', 'BARTER'].includes(payload.mode) ||
-            payload.requestId == null) return;
-        const { requestId, page, ...query } = payload, key = JSON.stringify(query, (_, value) =>
-          value && typeof value === 'object' && !Array.isArray(value)
-            ? Object.fromEntries(Object.keys(value).sort().map((k) => [k, value[k]])) : value);
-        if (this.query !== key) this.generation++;
-        this.query = key;
-        this.requests.set(requestId, { query, key, page: page ?? 1, generation: this.generation });
-        if (this.requests.size > 100) this.requests.delete(this.requests.keys().next().value);
-        if (this.job && this.job.key !== key) this.finish(this.job);
-      }
-      receive(event, deliver) {
-        if (typeof event.data !== 'string' || !event.data.includes('MARKET_RESPONSE')) return event;
-        const packet = JSON.parse(event.data);
-        if (packet.type !== 'MARKET_RESPONSE') return event;
-        const id = packet.data?.requestId;
-        if (typeof id === 'string' && id.startsWith(this.prefix)) {
-          const job = this.job;
-          if (job?.requestId !== id) return null;
-          try { this.accept(job, packet); } catch { this.fail(job); }
-          return null;
-        }
-        const request = this.requests.get(id);
-        if (!request) return event;
-        this.requests.delete(id);
-        this.visible = null;
-        if (this.bridge.socket !== this.socket || request.generation !== this.generation) return event;
-        try {
-          return this.gameReply(request, { event, deliver, packet });
-        } catch {
-          this.recordFailure(request.key, Date.now());
-          return event;
-        }
-      }
-      setKey(query, options) {
-        return JSON.stringify([query, options.prefs.market.sort, options.mode, options.hide, options.role?.id ?? null]);
-      }
-      gameReply(request, held) {
-        const score = this.bridge.marketScore, options = score?.globalListingOptions();
-        if (!options || !held.packet.success || held.packet.data.action !== 'list') return held.event;
-        held.page = request.page;
-        const key = this.setKey(request.key, options), now = Date.now(), cached = this.sets.get(key);
-        if (cached && now - cached.at < MARKET_SET_TTL) return this.rewrite(held, cached.items);
-        if (now < (this.failures.get(request.key) ?? 0)) return held.event;
-        if (this.job?.setKey === key) {
-          this.job.held.push(held);
-          return null;
-        }
-        if (this.job) this.finish(this.job);
-        const { page, pages, items } = held.packet.data, count = Math.max(1, pages);
-        if (!Number.isInteger(pages) || pages < 0 || pages > MARKET_MAX_PAGES ||
-            !Number.isInteger(page) || page < 1 || page > count || !Array.isArray(items)) {
-          this.recordFailure(request.key, now);
-          return held.event;
-        }
-        const job = { ...request, setKey: key, count, rows: new Array(count), held: [held], next: 0,
-          deadline: now + MARKET_FETCH_LIMIT };
-        job.rows[page - 1] = items;
-        job.timer = setTimeout(() => this.fail(job), MARKET_FETCH_LIMIT);
-        this.job = job;
-        this.advance(job);
-        return null;
-      }
-      accept(job, packet) {
-        const { action, page, pages, items } = packet.data;
-        if (!packet.success || action !== 'list' || page !== job.next + 1 || pages !== job.count || !Array.isArray(items)) {
-          this.fail(job);
-          return;
-        }
-        job.rows[job.next] = items;
-        this.advance(job);
-      }
-      advance(job) {
-        try {
-          if (Date.now() >= job.deadline) return this.fail(job);
-          while (job.rows[job.next]) job.next++;
-          if (job.next === job.count) return this.build(job);
-          job.requestId = this.prefix + ++this.serial;
-          Reflect.apply(this.send, this.socket, [JSON.stringify({
-            type: 'MARKET_COMMAND', payload: { ...job.query, page: job.next + 1, requestId: job.requestId },
-          })]);
-        } catch {
-          if (this.job === job) this.fail(job);
-        }
-      }
-      build(job) {
-        const score = this.bridge.marketScore, options = score?.globalListingOptions();
-        if (!options || this.setKey(job.key, options) !== job.setKey) return this.finish(job);
-        let items = job.rows.flat();
-        if (options.hide) items = items.filter((row) => P.listingBuyable(row, options.role));
-        if (options.mode !== 'off') {
-          const compare = score.sortListings(items, options.mode, options.state || score.state() || {}, options.prefs);
-          if (!compare) return this.finish(job);
-          items.sort(compare);
-        }
-        const now = Date.now();
-        if (now >= job.deadline) return this.fail(job);
-        for (const [key, set] of this.sets) if (now - set.at >= MARKET_SET_TTL) this.sets.delete(key);
-        this.sets.set(job.setKey, { at: now, items });
-        if (this.sets.size > 8) this.sets.delete(this.sets.keys().next().value);
-        this.finish(job, items);
-      }
-      recordFailure(key, now) {
-        for (const [query, until] of this.failures) if (until <= now) this.failures.delete(query);
-        this.failures.set(key, now + MARKET_SET_TTL);
-      }
-      fail(job) {
-        if (this.job !== job) return;
-        this.recordFailure(job.key, Date.now());
-        this.finish(job);
-      }
-      cancelPending() {
-        this.generation++;
-        this.finish(this.job);
-      }
-      finish(job, items) {
-        if (!job || this.job !== job) return;
-        this.job = null;
-        clearTimeout(job.timer);
-        for (const held of job.held) {
-          let message = held.event;
-          this.visible = null;
-          try {
-            if (items) message = this.rewrite(held, items);
-          } catch {
-            this.sets.delete(job.setKey);
-            this.recordFailure(job.key, Date.now());
-            items = null;
-          }
-          try { held.deliver(message); } catch (error) { window.reportError?.(error); }
-        }
-      }
-      rewrite(held, set) {
-        const total = set.length, pages = Math.max(1, Math.ceil(total / MARKET_PAGE_SIZE)),
-          page = Math.max(1, Math.min(pages, held.page)), first = (page - 1) * MARKET_PAGE_SIZE,
-          items = set.slice(first, first + MARKET_PAGE_SIZE), packet = held.packet;
-        const message = { data: JSON.stringify({ ...packet, data: { ...packet.data, items, page, pages, total } }) };
-        this.bridge.cacheMarketItems(items);
-        this.visible = { query: this.query, rows: items.map(MarketScore.cardKey) };
-        return message;
       }
     }
     class Bridge {
@@ -6095,31 +6135,15 @@
       }
       installSocketHook() {
         if (this.socketHookInstalled) return;
-        const Native = window.WebSocket;
-        if (typeof Native !== 'function') throw new Error('浏览器没有 WebSocket');
-        const bridge = this;
-        const send = Native.prototype.send;
-        Native.prototype.send = function (...args) {
-          if (bridge.tryAdopt(this)) bridge.observeSend(args[0]);
-          else bridge.tryAdoptLane(this);
-          return Reflect.apply(send, this, args);
-        };
-        window.WebSocket = new Proxy(Native, {
-          construct(target, args, newTarget) {
-            const socket = Reflect.construct(target, args, newTarget);
-            if (bridge.gameSocketUrl(args[0])) bridge.attach(socket);
-            else if (bridge.laneName(args[0])) bridge.attachLane(socket);
-            return socket;
-          },
-        });
+        host.page.hookSockets(this);
         this.socketHookInstalled = true;
       }
       // The client of 2026-12-01 opens /ws?multi=1 for commands and replies, then /ws?lane=battle (combat frames)
       // and /ws?lane=messages (chat and system pushes) beside it. Only the main socket is the bridge's socket.
       socketUrl(value) {
         try {
-          const url = new URL(String(value), location.href);
-          return url.pathname === '/ws' && url.hostname === location.hostname && url.port === location.port ? url : null;
+          const site = new URL('https://' + host.site + '/'), url = new URL(String(value), site);
+          return url.pathname === '/ws' && url.hostname === site.hostname && url.port === site.port ? url : null;
         } catch {
           return null;
         }
@@ -6300,10 +6324,12 @@
         const send = socket.send;
         const bridge = this;
         try {
-          const pages = new MarketPages(this, socket, send);
-          pages.install();
-          this.marketSocketPages.set(socket, pages);
-          this.marketPages = pages;
+          const pages = host.page.marketPages(this, socket, send);
+          if (pages) {
+            pages.install();
+            this.marketSocketPages.set(socket, pages);
+            this.marketPages = pages;
+          }
         } catch {}
         socket.send = function (data) {
           if (this === socket && socket !== bridge.socket) bridge.tryAdopt(socket);
@@ -6345,7 +6371,16 @@
           packet = { ...packet, data: P.ownCombat(packet.data, this.character()?.role?.id) };
         if (type === 'QINHUANG_RESPONSE' && packet.success && packet.data?.action === 'BROWSE')
           this.cache.qinhuang = { parties: copy(P.array(packet.data.parties)), at: Date.now() };
-        if (type === 'COMBAT_STATE') this.syncTargetRole(P.num(this.character()?.role?.id));
+        if (type === 'COMBAT_STATE') {
+          const roleId = P.num(this.character()?.role?.id);
+          this.syncTargetRole(roleId);
+          const stage = packet.data?.stage, previous = this.lastCombatFrame;
+          if (host.page.battleMenuToggle && packet.success !== false && typeof stage === 'string') {
+            if (stage === 'idle' || previous?.roleId !== roleId || this.lastMessage - previous.at >= BATTLE_FRAME_FRESH_MS)
+              this.warnedBattleMismatch = false;
+            this.lastCombatFrame = { roleId, stage, at: this.lastMessage };
+          }
+        }
         if (type === 'COMBAT_STATE' && (this.cache.rings?.rings?.run ||
             P.RINGS_MAP_IDS.includes(P.num(this.character()?.role?.mapId)))) {
           if (this.ringsCombat && packet.data?.stage !== 'running') this.invalidateRings();
@@ -6600,140 +6635,46 @@
         if (this.ringsEpoch === this.ringsConfirmed || this.ringsDirtyAt == null) this.ringsDirtyAt = Date.now();
         this.ringsEpoch = (this.ringsEpoch || 0) + 1;
       }
-      pinia() {
-        const app = window.document?.querySelector?.('#app')?.__vue_app__;
-        if (!app?._context?.provides) return null;
-        for (const key of Reflect.ownKeys(app._context.provides)) {
-          const value = app._context.provides[key];
-          if (value?._s instanceof Map && value._s.has('character')) return value;
-        }
-        return null;
-      }
-      character() {
-        return this.pinia()?._s.get('character') || null;
-      }
-      stores() {
-        return this.pinia()?._s || new Map();
-      }
-      root() {
-        return document.querySelector('#app')?._vnode || this.pinia()?._a?._instance?.vnode || null;
-      }
-      // Whether the component rendered the element or something inside it. The character profile of the client of
-      // 2026-11-19 renders a fragment (its root el is a text anchor) with the panel in a teleported dialog. After a
-      // re-render only the block's dynamic vnodes keep their el, so they are searched too.
-      static renders(vm, el, limit = 4000) {
-        const root = vm.subTree;
-        if (root?.el === el || root?.el?.contains?.(el)) return true;
-        const nodes = [root], seen = new Set();
-        const add = list => { if (Array.isArray(list)) for (const child of list.slice(0, Math.max(0, limit - nodes.length))) nodes.push(child); };
-        for (let i = 0; i < nodes.length && i < limit; i++) {
-          const node = nodes[i];
-          if (!node || typeof node !== 'object' || seen.has(node)) continue;
-          if (node.el === el || node.el?.nodeType === 1 && el.contains?.(node.el)) return true;
-          seen.add(node);
-          if (node.component?.subTree) nodes.push(node.component.subTree);
-          if (node.suspense?.activeBranch) nodes.push(node.suspense.activeBranch);
-          add(node.children);
-          add(node.dynamicChildren);
-        }
-        return false;
-      }
-      components() {
-        const out = [],
-          seen = new Set();
-        const walk = (node) => {
-          if (!node || typeof node !== 'object' || seen.has(node) || seen.size > 12000) return;
-          seen.add(node);
-          if (node.component) {
-            out.push(node.component);
-            walk(node.component.subTree);
-          }
-          if (Array.isArray(node.children)) node.children.forEach(walk);
-          if (node.suspense) {
-            walk(node.suspense.activeBranch);
-            walk(node.suspense.pendingBranch);
-          }
-        };
-        walk(this.root());
-        return out;
-      }
+      // What the game client shows and offers, read by the host's page (src/browser/page.mjs). The bridge of a host
+      // without a page sees no client.
+      character() { return host.page.character(this); }
+      stores() { return host.page.stores(this); }
+      components() { return host.page.components(this); }
       battle() {
-        const vm = this.components().find(
-          (vm) =>
-            vm.props?.player &&
-            Array.isArray(vm.props.monsterSlots) &&
-            typeof vm.props.stage === 'string',
-        );
-        // The page puts this role's own unit into `player`, also in a 秦皇地宫 party (members in partyMembers).
-        return vm
-          ? { stage: vm.props.stage, player: vm.props.player, party: P.array(vm.props.partyMembers), vm }
-          : { stage: 'idle', player: null, party: [], vm: null };
+        const battle = host.page.battle(this);
+        if (battle.stage !== 'idle' && this.warnedBattleMismatch) this.warnedBattleMismatch = false;
+        return battle;
       }
       setBattle(start) {
+        if (!start || !host.page.battleMenuToggle) return host.page.setBattle(this, start);
+        this.battleStartReason = null;
         const battle = this.battle();
-        if (!start && battle.stage !== 'idle') {
-          const stop = battle.vm?.vnode?.props?.onStop;
-          if (typeof stop === 'function') {
-            stop();
-            return true;
-          }
+        if (battle.stage !== 'idle') {
+          this.battleStartReason = '原页面已进入战斗';
+          return true;
         }
-        if (start && battle.stage !== 'idle') return true;
-        if (!start) return true;
-        // The client of 2026-11-28 evening moved 战斗 from the menu's `items` to its `topItems`.
-        for (const vm of this.components()) {
-          const items = [vm.props?.items, vm.props?.topItems].flatMap((list) => Array.isArray(list) ? list : []);
-          const item = items.find((i) => i?.label === '战斗'),
-            click = vm.vnode?.props?.onClick;
-          if (item && typeof click === 'function') {
-            click(item);
-            return true;
+        const roleId = P.num(this.character?.()?.role?.id), now = Date.now(), frame = this.lastCombatFrame;
+        // A start through the menu would stop the battle if only the page reader missed the running stage.
+        if (frame && frame.roleId === roleId && frame.stage !== 'idle' && now - frame.at < BATTLE_FRAME_FRESH_MS) {
+          this.battleStartReason = '原页面战斗状态与服务器不一致，未重复点击「战斗」';
+          if (!this.warnedBattleMismatch) {
+            this.warnedBattleMismatch = true;
+            this.log(this.battleStartReason, 'warning');
           }
+          return false;
         }
-        return false;
-      }
-      nativeNpc(id) {
-        for (const vm of this.components()) {
-          const candidates = vm.props?.npcs;
-          if (!Array.isArray(candidates)) continue;
-          const npc = candidates.find(
-            (n) => n.id === id || (id === P.NPC.tailor && String(n.name).includes('裁缝')),
-          );
-          if (!npc) continue;
-          const props = vm.vnode?.props || {};
-          const fn = props.onNpcClick || props.onClickNpc || props.onClick;
-          if (typeof fn === 'function') {
-            fn(npc);
-            return true;
-          }
+        this.warnedBattleMismatch = false;
+        if (this.lastBattleStart?.roleId === roleId && now - this.lastBattleStart.at < BATTLE_START_RETRY_MS) {
+          this.battleStartReason = '等待原页面进入战斗';
+          return false;
         }
-        return false;
+        const clicked = host.page.setBattle(this, start, battle);
+        if (clicked) this.lastBattleStart = { roleId, at: now };
+        return clicked;
       }
-      closeOwnedWindows() {
-        for (const vm of this.components())
-          if (
-            [
-              'GemShop',
-              'SmithyShop',
-              'TailorShop',
-              'YuciExchangeDialog',
-              'ShopWindow',
-              'Inventory',
-            ].includes(vm.type?.__name || vm.type?.name) &&
-            vm.props?.modelValue === true &&
-            typeof vm.emit === 'function'
-          )
-            vm.emit('update:modelValue', false);
-      }
-      closeArenaResult(doc = document) {
-        for (const arena of doc.querySelectorAll('.arena-battle'))
-          for (const button of arena.querySelectorAll('button'))
-            if (button.textContent.trim() === '返回排行榜') {
-              button.click();
-              return true;
-            }
-        return false;
-      }
+      nativeNpc(id) { return host.page.nativeNpc(this, id); }
+      closeOwnedWindows() { return host.page.closeOwnedWindows(this); }
+      closeArenaResult(doc) { return host.page.closeArenaResult(this, doc); }
       towerFloors(role) {
         if (this.cache.floorRole !== role) {
           this.cache.floorRole = role;
@@ -6860,7 +6801,6 @@
           welfareHistory: this.cache.welfareHistory || null,
           combat: this.statsRates?.() || null,
           arenaMatch: this.cache.arenaMatch || null,
-          towerFloors: this.towerFloors(r.id),
           arenaLosses: this.arenaLosses(r.id),
           trial: this.cache.trial ? { ...this.cache.trial.trial, at: this.cache.trial.at } : null,
           rings: this.cache.rings ? { ...this.cache.rings.rings, at: this.cache.rings.at } : null,
@@ -6879,7 +6819,6 @@
           bagItems: copy(c.bagItems) || [],
           skills: copy(c.skills) || [],
           characterSkills: copy(c.characterSkills),
-          artifactSkills: copy(Array.from(c.artifactSkillConfigs?.values() || [])),
           maps: copy(c.maps) || [],
           equipSets: copy(c.equipSets) || [],
           levelTmpls: c.levelTmpls,
@@ -6894,11 +6833,7 @@
           forgePreviews: this.cache.forgePreviews,
         };
       }
-      reconnectVisible() {
-        for (const s of this.stores().values())
-          if (s.reconnectModal) return !!s.reconnectModal.show;
-        return false;
-      }
+      reconnectVisible() { return host.page.reconnectVisible(this); }
       expireActivityStatus() {
         for (const key of ['zl', 'camp', 'wushuang'])
           if (
@@ -7075,1201 +7010,6 @@
         });
       }
     }
-    // The selected tab of the bag and the warehouse: class is-active, and aria-pressed since the client of 2026-11-28.
-    const ACTIVE_TAB = '.game-tab-button.is-active, .game-tab-button[aria-pressed="true"]';
-    // 九州商会「我要出售」: a 「最大」 button right after each picked item's count box, and staying on the tab after the
-    // player's own sale listing. The client switches to 「我的交易」 on success (market-window, 2026-11-24). Since
-    // 2026-11-28 a sale holds one item in .single-shelf-actions and a barter up to six in .picked rows; the button
-    // beside the box reads 「移出」 (「移除」 before).
-    class MarketSellTools {
-      constructor(controller, schedule = (fn, ms) => setTimeout(fn, ms)) {
-        this.controller = controller;
-        this.schedule = schedule;
-        if (controller.bridge) controller.bridge.onMarketCreate = () => this.stay();
-      }
-      scan(doc) {
-        if (!this.controller.prefs.convenience?.marketMax) {
-          for (const button of doc.querySelectorAll('.tl-max')) button.remove();
-          return;
-        }
-        for (const row of doc.querySelectorAll('.market-window .picked, .market-window .single-shelf-actions')) {
-          const input = row.querySelector('input[type=number]');
-          const remove = [...row.children].find((b) => b.tagName === 'BUTTON' && ['移除', '移出'].includes(b.textContent.trim()));
-          const box = input && [...row.children].find((n) => n === input || n.querySelector?.('input[type=number]') === input);
-          if (!box || !remove || row.querySelector('.tl-max')) continue;
-          const button = remove.cloneNode(false);
-          button.type = 'button';
-          button.classList.add('tl-max');
-          button.textContent = '最大';
-          button.title = '填入最大数量';
-          button.addEventListener('click', () => this.fillMax(input));
-          box.after(button);
-        }
-      }
-      // The count box is a v-model number input: the game reads it on the input event.
-      fillMax(input) {
-        const max = Math.floor(Number(input.max || input.getAttribute('max')));
-        if (!(max >= 1)) return;
-        input.value = String(max);
-        const view = input.ownerDocument?.defaultView || globalThis;
-        input.dispatchEvent(new view.Event('input', { bubbles: true }));
-      }
-      // Runs after the game handled the response and re-rendered: 「我要出售」 resets the form and reloads the items.
-      stay(doc = document) {
-        if (!this.controller.prefs.convenience?.marketStay) return;
-        this.schedule(() => {
-          const buttons = [...(doc.querySelector('.market-window')?.querySelectorAll('button') || [])];
-          const tab = (label) => buttons.find((b) => b.textContent.trim() === label);
-          if (tab('我的交易')?.classList.contains('active')) tab('我要出售')?.click();
-        }, 0);
-      }
-    }
-    class PetLevelButton {
-      constructor(controller, schedule = (fn, ms) => setTimeout(fn, ms)) {
-        this.controller = controller;
-        this.schedule = schedule;
-        this.rows = new Map();
-      }
-      scan(doc) {
-        const enabled = this.controller.prefs.convenience?.petLevelButton;
-        for (const [row, entry] of this.rows) {
-          if (enabled && doc.contains(entry.button) && row.contains(entry.button)) continue;
-          this.rows.delete(row);
-          entry.run = null;
-          entry.confirm = null;
-        }
-        if (!enabled) {
-          for (const button of doc.querySelectorAll('[data-tl-pet30]')) button.remove();
-          return;
-        }
-        for (const row of doc.querySelectorAll('.pet-care .feeding-row')) {
-          const entry = this.rows.get(row) || this.insert(row);
-          if (entry) this.refresh(entry);
-        }
-      }
-      gameButton(row, label) {
-        return [...row.querySelectorAll('button')].find(b => b.textContent.trim() === label);
-      }
-      insert(row) {
-        const max = this.gameButton(row, '喂到上限');
-        if (!max || row.querySelector('[data-tl-pet30]')) return;
-        const button = max.cloneNode(false), entry = { row, button, confirm: null, run: null };
-        button.type = 'button';
-        button.dataset.tlPet30 = '';
-        button.disabled = false;
-        button.addEventListener('click', () => this.click(entry));
-        max.after(button);
-        this.rows.set(row, entry);
-        return entry;
-      }
-      read(row) {
-        const panel = row.closest('.selected-content');
-        const name = (panel?.querySelector('button.pet-name') || panel?.querySelector('h3'))?.textContent.trim();
-        const level = Number(panel?.querySelector('span')?.textContent.match(/(\d+)级/)?.[1]);
-        const role = Number(storeField(this.controller.bridge.character(), 'role')?.level);
-        const one = this.gameButton(row, '升一级');
-        const reason = !(level > 0 && role > 0 && name && one) ? '未读到珍兽或人物等级' :
-          level >= 30 ? '已到 30 级' : level >= role ? '已到人物等级' : one.disabled ? '正在处理' : '';
-        return { name, level, role, one, reason };
-      }
-      refresh(entry, pet = this.read(entry.row)) {
-        if (entry.confirm && (entry.confirm.name !== pet.name || pet.reason)) entry.confirm = null;
-        if (entry.run && entry.run.name !== pet.name) entry.run = null;
-        const disabled = !entry.run && !!pet.reason;
-        const label = entry.run ? '停止（' + pet.level + '级）' : entry.confirm ? '确认升到30级' : '升到30级';
-        const title = disabled ? pet.reason : P.PET_LEVEL_HELP;
-        if (entry.button.disabled !== disabled) entry.button.disabled = disabled;
-        if (entry.button.title !== title) entry.button.title = title;
-        if (entry.button.textContent !== label) entry.button.textContent = label;
-      }
-      click(entry) {
-        if (entry.run) { entry.run.stop = true; return; }
-        const pet = this.read(entry.row);
-        if (pet.reason || !this.active(entry)) return this.refresh(entry, pet);
-        if (entry.confirm?.name === pet.name) {
-          entry.confirm = null;
-          entry.run = { name: pet.name, stop: false };
-          return this.step(entry, pet);
-        }
-        const confirm = entry.confirm = { name: pet.name };
-        this.refresh(entry, pet);
-        this.schedule(() => {
-          if (entry.confirm !== confirm) return;
-          entry.confirm = null;
-          if (this.active(entry)) this.refresh(entry);
-        }, 3000);
-      }
-      active(entry) {
-        return this.controller.prefs.convenience?.petLevelButton && entry.row.isConnected && entry.row.contains(entry.button);
-      }
-      step(entry, pet) {
-        this.refresh(entry, pet);
-        const run = entry.run;
-        pet.one.click();
-        this.schedule(() => this.poll(entry, run, pet.level, 1), 100);
-      }
-      poll(entry, run, previous, attempt) {
-        if (entry.run !== run) return;
-        if (!this.active(entry)) { entry.run = null; return; }
-        const pet = this.read(entry.row);
-        if (run.name !== pet.name || !pet.one || !(pet.level > 0 && pet.role > 0)) return this.finish(entry, pet);
-        if (pet.one.disabled && pet.level < Math.min(30, pet.role) && attempt < 120) {
-          this.refresh(entry, pet);
-          this.schedule(() => this.poll(entry, run, previous, attempt + 1), 100);
-          return;
-        }
-        if (pet.level >= Math.min(30, pet.role) && pet.level > previous)
-          this.controller.bridge.stores().get('ui')?.showMessage('「' + pet.name + '」已升到 ' + pet.level + ' 级', 'success');
-        if (run.stop || pet.reason || pet.level <= previous) return this.finish(entry, pet);
-        this.step(entry, pet);
-      }
-      finish(entry, pet) {
-        entry.run = null;
-        this.refresh(entry, pet);
-      }
-    }
-    const BAG_BOUND_SELECT = 'select[aria-label="绑定状态筛选"]';
-    class MarketScore {
-      static scoreCache = new WeakMap();
-      static scorePrefs(prefs, type) {
-        let cached = MarketScore.scoreCache.get(prefs);
-        if (!cached) {
-          cached = {};
-          MarketScore.scoreCache.set(prefs, cached);
-        }
-        const scoring = type === 'power' ? 'linear' : 'combat';
-        const weights = type === 'power' ? P.WEIGHTS : prefs.gear.weights;
-        if (!cached[type] || cached[type].gear.scoring !== scoring || cached[type].gear.weights !== weights ||
-            cached[type].gear.defenseWeight !== prefs.gear.defenseWeight || cached[type].gear.autoDefense !== prefs.gear.autoDefense) {
-          cached[type] = prefs.gear.scoring === scoring && prefs.gear.weights === weights
-            ? prefs : { ...prefs, gear: { ...prefs.gear, scoring, weights } };
-        }
-        return cached[type];
-      }
-      // A 商会 listing scores when it holds one piece of equipment; plain equipment objects score as they are.
-      static equipment(it, state) {
-        it = raw(it);
-        if (!it) return null;
-        if (Array.isArray(it.assets)) {
-          const assets = it.assets.map(raw);
-          it = assets.length === 1 && assets[0]?.kind === 'EQUIP' ? raw(assets[0].display) : null;
-          if (!it) return null;
-        }
-        if (!(P.num(it.itemType) === 1 || it.equipTmpl)) return null;
-        const tmpl = raw(
-          it.equipTmpl ||
-          state.allEquipTemplates?.get?.(P.num(it.itemId)) ||
-          P.lookup(state.allEquipTemplates, it.itemId));
-        if (!tmpl) return null;
-        return { ...it, equipTmpl: tmpl, tmplId: it.tmplId ?? tmpl.id, isEquipped: 0 };
-      }
-      static equipmentSignature(eq) {
-        eq = raw(eq);
-        const t = raw(eq.equipTmpl || eq.tmpl || eq);
-        return JSON.stringify([eq.id, eq.tmplId, eq.itemId, eq.enhanceLevel, raw(eq.gemSlots),
-          eq.isAppraisal, raw(eq.appraisalStats), raw(eq.extraStats), eq.quality,
-          t.id, t.slotType, t.reqLevel, raw(t.baseStats), raw(t.extraStats), t.qualityBase, !!eq.inscribed, raw(eq.bloodJade)]);
-      }
-      static prepare(owner, state, prefs, mode = prefs.market.sort) {
-        // The listing cache tracks display preferences separately from policy scoring.
-        state = Object.fromEntries(Object.entries(raw(state)).map(([k, v]) => [k, raw(v)]));
-        state.equipments = P.array(state.equipments).map(raw);
-        const combat = MarketScore.scorePrefs(prefs, 'combat'),
-          weights = P.combatWeights(state, combat), ctx = P.combatContext(state, combat),
-          structural = JSON.stringify([mode, prefs.gear.scoring, prefs.gear.weights, state.role?.id, state.role?.level,
-            state.equipments.filter((e) => e.isEquipped).map(MarketScore.equipmentSignature), !!ctx, weights !== null,
-            // The fixed-weight gain prices the blood jade bonus from the attributes once they are there.
-            P.num(state.finalAttributes?.hp) > 0]),
-          numeric = JSON.stringify([weights, ctx?.defenseWeight]), now = Date.now();
-        let cache = Object.hasOwn(owner, 'listingScores') ? owner.listingScores : null;
-        if (!cache || cache.weights !== prefs.gear.weights || cache.structural !== structural ||
-            (cache.numeric !== numeric && now - cache.at >= 60000))
-          owner.listingScores = cache = { structural, numeric, weights: prefs.gear.weights,
-            at: now, listings: new Map(), bags: new Map() };
-        return { cache, state, prefs, combat, power: MarketScore.scorePrefs(prefs, 'power'), ready: weights !== null };
-      }
-      static entry(view, item, bag = false) {
-        item = raw(item);
-        if (!item) return null;
-        const eq = bag ? item : MarketScore.equipment(item, view.state),
-          signature = eq ? MarketScore.equipmentSignature(eq) : '',
-          entries = bag ? view.cache.bags : view.cache.listings, id = item.id ?? item;
-        let entry = entries.get(id);
-        if (!entry || entry.signature !== signature) {
-          entry = { signature, eq, scores: {}, gains: {}, labels: {} };
-          entries.set(id, entry);
-        }
-        return entry;
-      }
-      static score(entry, type, view) {
-        if (!Object.hasOwn(entry.scores, type))
-          entry.scores[type] = type === 'power'
-            ? P.scoreStats(P.equipmentStats(entry.eq, view.state.gemInfos), P.WEIGHTS)
-            : P.equipmentScore(entry.eq, view.state, view.combat);
-        return entry.scores[type];
-      }
-      static gain(entry, type, view) {
-        if (!Object.hasOwn(entry.gains, type))
-          entry.gains[type] = P.projectedGain(entry.eq, view.state, view[type]);
-        return entry.gains[type];
-      }
-      sortListings(list, mode, state, prefs) {
-        const keys = this.listingKeys(list, mode, state, prefs);
-        if (!keys) return null;
-        return (a, b) => {
-          a = raw(a); b = raw(b);
-          if (a == null || b == null) return a == null ? (b == null ? 0 : 1) : -1;
-          const x = keys.get(a), y = keys.get(b);
-          return Number(y.equipment) - Number(x.equipment) || y.value - x.value;
-        };
-      }
-      // The sort value of each listing: equipment or not, and its power, score or gain.
-      listingKeys(list, mode, state, prefs) {
-        if (mode === 'off' || !state) return null;
-        const view = MarketScore.prepare(this, state, prefs, mode);
-        if (mode !== 'power' && !view.ready) return null;
-        const keys = new Map();
-        for (const value of raw(list)) {
-          const it = raw(value);
-          if (keys.has(it)) continue;
-          const entry = MarketScore.entry(view, it);
-          keys.set(it, entry?.eq ? { equipment: true, value: mode === 'gain'
-            ? MarketScore.gain(entry, 'combat', view).percent : MarketScore.score(entry, mode, view) }
-            : { equipment: false, value: 0 });
-        }
-        return keys;
-      }
-      globalListingOptions() {
-        const prefs = this.controller.prefs, { sort, hideUnbuyable: hide, showScore } = prefs.market;
-        if (showScore === false || (sort === 'off' && !hide)) return null;
-        const scored = sort === 'combat' || sort === 'gain', state = scored ? this.state() : null,
-          mode = scored && !this.listingKeys([], sort, state, prefs) ? 'off' : sort;
-        return mode !== 'off' || hide ? { prefs, mode, hide, role: this.role(), state } : null;
-      }
-      refreshListings() {
-        this.schedule();
-        const game = typeof document !== 'undefined' && this.gameSort();
-        if (!game) return;
-        this.controller.bridge?.marketPages?.cancelPending();
-        game.dispatchEvent(new Event('change', { bubbles: true }));
-      }
-      role() {
-        const c = this.controller.bridge?.character?.(), role = c ? storeField(c, 'role') : null;
-        return role?.id ? role : null;
-      }
-      gameSort(bar = document.querySelectorAll('.market-window .filter-bar')[0]) {
-        return bar && Array.from(bar.querySelectorAll('select')).find((node) =>
-          !node.classList.contains('tl-market-sort') && Array.from(node.options || []).some((option) => option.value === 'newest'));
-      }
-      // The script sort and hide controls sit in the game's filter bar.
-      scanControls() {
-        const bar = document.querySelectorAll('.market-window .filter-bar')[0], prefs = this.controller.prefs,
-          game = this.gameSort(bar);
-        if (prefs.market.showScore === false) for (const node of document.querySelectorAll('.tl-market-sort')) node.remove();
-        else if (game) this.scanSort(game, prefs);
-        const own = bar && Array.from(bar.querySelectorAll('label')).find((node) =>
-          !node.classList.contains('tl-market-unbuyable') && node.querySelector('input[type=checkbox]'));
-        if (own) this.scanHide(own, prefs);
-      }
-      scanHide(own, prefs) {
-        let label = own.parentNode.querySelector('.tl-market-unbuyable');
-        if (!label) {
-          label = own.cloneNode(true);
-          label.classList.add('tl-market-unbuyable');
-          label.title = '隐藏自己上架和指定卖给他人的商品';
-          for (const node of Array.from(label.childNodes)) if (node.nodeType === 3) node.remove();
-          label.appendChild(document.createTextNode('隐藏无法购买'));
-          own.before(label);
-          label.querySelector('input').addEventListener('change', (e) => {
-            const current = this.controller.prefs;
-            this.controller.updateConfig({ ...current, market: { ...current.market, hideUnbuyable: e.target.checked } });
-            this.refreshListings();
-          });
-        }
-        const input = label.querySelector('input'), on = !!prefs.market.hideUnbuyable;
-        if (input.checked !== on) input.checked = on;
-      }
-      constructor(controller) {
-        this.controller = controller;
-        if (controller.bridge) controller.bridge.marketScore = this;
-        this.petLevelButton = new PetLevelButton(controller);
-        this.sellTools = new MarketSellTools(controller);
-        if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return;
-        this.timer = 0;
-        this.observer = null;
-        const boot = () => {
-          if (this.observer || !document.documentElement) return;
-          this.observer = new MutationObserver(() => this.schedule());
-          this.observer.observe(document.documentElement, {
-            childList: true,
-            subtree: true,
-            characterData: true,
-          });
-          document.addEventListener('change', event => {
-            if (event.target?.matches?.(BAG_BOUND_SELECT) && event.target.closest('.inventory-window')) this.schedule();
-          });
-          this.schedule();
-        };
-        if (document.documentElement) boot();
-        else document.addEventListener('DOMContentLoaded', boot, { once: true });
-      }
-      schedule() {
-        if (this.timer) return;
-        this.timer = setTimeout(() => {
-          this.timer = 0;
-          try {
-            this.scan();
-          } catch {}
-        }, 250);
-      }
-      // A 商会 row: the seller id in the title of its item button, the title, and the whole price of a sale. Text sits in
-      // the element's own text nodes, between the empty anchors of Vue fragments and before a <small> or <em>. The price
-      // is the first <span> of .price (a barter row has only a note there).
-      read(row) {
-        const own = (el) => Array.from(el?.childNodes || []).filter((n) => n.nodeType === 3).map((n) => n.textContent).join('').trim();
-        const info = row.querySelector('.product-info'), strong = info?.querySelector('strong'),
-          owner = String(info?.getAttribute?.('title') || '').match(/ · #(\d+) · /),
-          shown = Array.from(row.querySelector('.price')?.children || []).find((n) => n.tagName === 'SPAN'),
-          [price, currency] = MarketScore.price(shown?.textContent.trim() || '');
-        return { title: own(strong), owner: owner ? owner[1] : '', price, currency };
-      }
-      // A price as the client shows it since 2026-11-30: money as "12金 3银 4铜" (1 金 = 100 银 = 10000 铜, the server's
-      // unit; zero parts are left out) and 元宝 as "1,100 元宝". Returns [price, currency], or [-1, 0] for other text.
-      static price(text) {
-        const yuanbao = text.match(/^(\d[\d,]*)\s*元宝$/);
-        if (yuanbao) return [Number(yuanbao[1].replace(/,/g, '')), 2];
-        const coins = text.match(/^(?:(\d+)金)?\s*(?:(\d+)银)?\s*(?:(\d+)铜)?$/);
-        if (!text || !coins) return [-1, 0];
-        return [Number(coins[1] || 0) * 1e4 + Number(coins[2] || 0) * 100 + Number(coins[3] || 0), 1];
-      }
-      // Barter rows show a note instead of a price.
-      static cardKey(it) {
-        it = raw(it);
-        const sale = it.mode === 'SALE';
-        return JSON.stringify([String(it.owner_id ?? ''), String(it.title || '').trim(),
-          sale ? P.num(it.price) : -1, sale ? P.num(it.currency, 1) : 0]);
-      }
-      static rowKey(info) {
-        return JSON.stringify([info.owner, info.title, info.price, info.currency]);
-      }
-      static index(owner) {
-        const cache = owner.controller.bridge.cache, source = cache.market, version = cache.marketVersion;
-        let index = owner.marketIndex;
-        if (!index || index.source !== source || index.version !== version) {
-          index = { source, version, items: new Map() };
-          for (const item of source.values()) {
-            if (!item) continue;
-            const key = MarketScore.cardKey(item), matches = index.items.get(key) || [];
-            matches.push(raw(item));
-            index.items.set(key, matches);
-          }
-          owner.marketIndex = index;
-        }
-        return index.items;
-      }
-      matches(row) {
-        const info = this.read(row);
-        if (!info.title || !info.owner) return { info, list: [] };
-        return { info, list: MarketScore.index(this).get(MarketScore.rowKey(info)) || [] };
-      }
-      label(row, state, prefs, view, found = this.matches(row)) {
-        const scoringPrefs = MarketScore.scorePrefs(prefs, prefs.market.scoreType);
-        if (!found.list.length) return null;
-        view ||= MarketScore.prepare(this, state, prefs);
-        const scored = [];
-        for (const it of found.list) {
-          const entry = MarketScore.entry(view, it);
-          if (!entry.eq) continue;
-          scored.push({
-            score: MarketScore.score(entry, prefs.market.scoreType, view),
-            gain: MarketScore.gain(entry, prefs.market.scoreType, view),
-          });
-        }
-        if (!scored.length) return null;
-        const scores = scored.map((v) => Math.round(v.score)),
-          min = Math.min(...scores),
-          max = Math.max(...scores);
-        if (min !== max)
-          return {
-            text: (prefs.market.scoreType === 'power' ? '战力 ' : '评分 ') + min + '~' + max + (scored[0].gain.pending ? ' · 待数据' : ''),
-            color: scored[0].gain.pending ? '#9e9e9e' : '#ffd54f',
-            title: (prefs.market.scoreType === 'power' ? '战力 ' : '') + '同名同价有多件不同属性的商品，评分范围 ' + min + '~' + max +
-              (scored[0].gain.pending ? '\n实战评分等待战斗数据' : ''),
-          };
-        const gain = scored[0].gain;
-        if (gain.pending || scoringPrefs.gear.scoring === 'combat') {
-          const signed = (v) => (v >= 0 ? '+' : '') + v.toFixed(1);
-          return { text: '评分 ' + min + (gain.pending ? ' · 待数据' :
-            ' · ' + signed(gain.percent) + '%'),
-            color: gain.pending ? '#9e9e9e' :
-              gain.percent >= P.num(prefs.gear?.minGainPercent, 1) ? '#69f0ae' :
-              gain.percent > 0 ? '#c5e1a5' : '#9e9e9e',
-            title: '装备评分 ' + min + '\n' + (gain.pending ? '实战评分等待战斗数据' :
-              '换上后实战评分 ' + signed(gain.percent) + '%（输出 ' +
-              signed(gain.outputPercent) + '%，生存 ' + signed(gain.survivalPercent) + '%）'),
-          };
-        }
-        const g = scored[0].gain,
-          pct = g.percent,
-          sign = pct > 0 ? '+' : '';
-        const color =
-          pct >= P.num(prefs.gear?.minGainPercent, 1) ? '#69f0ae' : pct > 0 ? '#c5e1a5' : '#9e9e9e';
-        return {
-          text: '战力 ' + min + ' · ' + sign + pct.toFixed(1) + '%',
-          color,
-          title:
-            '战力 ' +
-            min +
-            '\n替换同部位后整套评分 ' +
-            Math.round(g.current) +
-            ' → ' +
-            Math.round(g.after) +
-            '（' +
-            sign +
-            pct.toFixed(1) +
-            '%）\n含基础/附加属性、强化、鉴定、宝石与套装；按游戏战力权重',
-        };
-      }
-      tipInfo(item, state, prefs, context) {
-        if (!item?.equipTmpl) return null;
-        const combatPrefs = MarketScore.scorePrefs(prefs, 'combat'),
-          pending = P.combatWeights(state, combatPrefs) === null,
-          compare = context?.compare !== false && !item.isEquipped,
-          gain = compare && !pending ? P.projectedGain(item, state, combatPrefs) : null,
-          signed = (v) => (v >= 0 ? '+' : '') + v.toFixed(1);
-        return {
-          power: Math.round(P.equipmentScore(item, state, MarketScore.scorePrefs(prefs, 'power'))),
-          score: Math.round(P.equipmentScore(item, state, combatPrefs)),
-          pending,
-          compare,
-          powerUp: compare && P.projectedGain(item, state, MarketScore.scorePrefs(prefs, 'power')).gain > 0,
-          combatUp: !!gain && gain.gain > 0,
-          title: context?.title ?? (pending ? '实战评分等待战斗数据' : gain ?
-            '换上后实战评分 ' + signed(gain.percent) + '%（输出 ' +
-            signed(gain.outputPercent) + '%，生存 ' + signed(gain.survivalPercent) + '%）' : ''),
-        };
-      }
-      drawBound(el, item) {
-        let line = el.querySelector('.tl-tip-bound');
-        const on = (value) => [1, '1', true, 'true'].includes(value);
-        const bound = on(item?.isBound);
-        const anchor = el.querySelector('.tooltip-row') || el.querySelector('.tooltip-name, .item-name') || el.firstElementChild;
-        if (!anchor || anchor === line || (!bound && ![0, '0', false, 'false'].includes(item?.isBound)) ||
-            [...el.querySelectorAll('.binding-line')].some((node) => node !== line)) {
-          line?.remove();
-          return;
-        }
-        if (!line) {
-          line = document.createElement('div');
-          line.className = 'binding-line tl-tip-bound';
-          for (const attr of anchor.attributes)
-            if (attr.name.startsWith('data-v-')) line.setAttribute(attr.name, attr.value);
-        }
-        const label = bound ? '已绑定' : on(item.equipTmpl?.bindOnEquip) || on(item.bindOnEquip)
-          ? '未绑定 · 装备后绑定' : '未绑定';
-        if (line.textContent !== label) {
-          line.textContent = label;
-          line.style.color = bound ? '' : '#b9f6ca';
-        }
-        if (anchor.nextElementSibling !== line) anchor.parentNode.insertBefore(line, anchor.nextSibling);
-      }
-      drawTip(el, info, item) {
-        const row = el.querySelector('.tooltip-row');
-        if (!info || !row) return;
-        const gamePower = [...el.querySelectorAll('.tooltip-power')]
-          .find((node) => !node.className.split(/\s+/).includes('tl-tip-score'));
-        if (gamePower) return this.drawGameTip(el, gamePower, info, item);
-        const first = el.querySelector('.tl-tip-bound') || row,
-          sibling = first.nextElementSibling,
-          anchor = sibling?.textContent.trim().startsWith('收益') ? sibling : first,
-          key = JSON.stringify([item, info]),
-          oldPower = el.querySelector('.tl-tip-power'),
-          oldLines = el.querySelectorAll('.tl-tip-score');
-        if (oldPower && oldPower._tipKey === key && oldLines.length === 2 &&
-            anchor.nextElementSibling === oldPower && oldPower.nextElementSibling === oldLines[1]) return;
-        for (const node of el.querySelectorAll('.tl-tip-score, .tl-tip-arrow')) node.remove();
-        const power = document.createElement('div'),
-          line = document.createElement('div');
-        power.className = 'tl-tip-score tl-tip-power';
-        line.className = 'tl-tip-score';
-        for (const node of [power, line]) {
-          node.style.cssText = 'color:#ddd0b6;font-size:12px';
-          for (const attr of row.attributes)
-            if (attr.name.startsWith('data-v-')) node.setAttribute(attr.name, attr.value);
-        }
-        power.textContent = '战斗力: ' + info.power.toLocaleString();
-        power._tipKey = key;
-        line.textContent = '实战评分: ' + (info.pending ? '待战斗数据' : info.score.toLocaleString());
-        line.title = info.title;
-        anchor.parentNode.insertBefore(power, anchor.nextSibling);
-        power.parentNode.insertBefore(line, power.nextSibling);
-        const arrow = (parent, up) => {
-          const span = document.createElement('span');
-          span.className = 'tl-tip-arrow';
-          span.textContent = up ? ' △' : ' ▽';
-          span.style.color = up ? '#69f0ae' : '#ef5350';
-          parent.appendChild(span);
-        };
-        if (info.compare) {
-          arrow(power, info.powerUp);
-          if (!info.pending) arrow(line, info.combatUp);
-        }
-      }
-      drawGameTip(el, power, info, item) {
-        const key = JSON.stringify([item, info]),
-          bound = el.querySelector('.tl-tip-bound'),
-          anchor = bound && el.querySelector('.tooltip-power, .tl-tip-bound') === power ? bound : power,
-          lines = el.querySelectorAll('.tl-tip-score'),
-          line = lines[0],
-          powerArrows = power.querySelectorAll('.tl-tip-arrow');
-        if (lines.length === 1 && line._tipKey === key && anchor.nextElementSibling === line &&
-            powerArrows.length === (info.compare ? 1 : 0) &&
-            line.querySelectorAll('.tl-tip-arrow').length === (info.compare && !info.pending ? 1 : 0)) return;
-        for (const node of el.querySelectorAll('.tl-tip-score, .tl-tip-arrow')) node.remove();
-        const score = document.createElement('div');
-        score.className = power.className + ' tl-tip-score';
-        for (const attr of power.attributes)
-          if (attr.name.startsWith('data-v-')) score.setAttribute(attr.name, attr.value);
-        score.textContent = '实战评分: ' + (info.pending ? '待战斗数据' : info.score.toLocaleString());
-        score.title = info.title;
-        score._tipKey = key;
-        anchor.parentNode.insertBefore(score, anchor.nextSibling);
-        if (!info.compare) return;
-        this.tipArrow(power, info.powerUp);
-        if (!info.pending) this.tipArrow(score, info.combatUp);
-      }
-      tipArrow(parent, up) {
-        const span = document.createElement('span');
-        span.className = 'tl-tip-arrow';
-        span.textContent = up ? ' △' : ' ▽';
-        span.style.color = up ? '#69f0ae' : '#ef5350';
-        parent.appendChild(span);
-      }
-      // The own 人物面板 scores under the worn 三环 or 浮屠 profile; the view needs the full state, kept for 2 s.
-      wornView(prefs) {
-        const worn = this.controller.gearProfile?.worn, now = Date.now(), memo = this.wornMemo;
-        if (!P.ASSAULT_IDS.includes(worn)) return null;
-        if (memo && memo.worn === worn && memo.prefs === prefs && now - memo.at < 2000) return memo.view;
-        const full = this.controller.bridge.state?.();
-        const view = full && P.assaultAvailable(full, prefs, worn) ? P.profileView(full, prefs, worn) : null;
-        this.wornMemo = { worn, prefs, at: now, view };
-        return view;
-      }
-      profileScore(stats, state, prefs) {
-        const value = P.characterScore(stats, state, MarketScore.scorePrefs(prefs, 'combat'));
-        return {
-          score: Math.round(value),
-          pending: value === null,
-        };
-      }
-      state() {
-        const c = this.controller.bridge.character(), field = (k) => c ? storeField(c, k) : undefined,
-          role = field('role');
-        return role?.id
-          ? {
-              role,
-              ...(this.controller.bridge.noBatchSell ? { batchSell: false } : {}),
-              skills: copy(field('skills')),
-              characterSkills: copy(field('characterSkills')),
-              artifactSkills: copy(Array.from(field('artifactSkillConfigs')?.values() || [])),
-              maps: field('maps'),
-              finalAttributes: copy(field('finalAttributes')),
-              pets: this.controller.bridge.petListRequired ? null : this.controller.bridge.cache.pets?.state ?? null,
-              ...scoringState(c, this.controller.bridge, this.controller.prefs, true),
-              equipments: field('equipments'),
-              bagItems: field('bagItems'),
-              warehouseEquips: field('warehouseEquips'),
-              warehouseItems: field('warehouseItems'),
-              equipSets: field('equipSets'),
-              gemInfos: field('gemInfos'),
-              allEquipTemplates: field('allEquipTemplates'),
-            }
-          : null;
-      }
-      scanSort(game, prefs) {
-        let select = game.parentNode.querySelector('.tl-market-sort');
-        if (!select) {
-          select = document.createElement('select');
-          select.className = 'tl-market-sort';
-          for (const attr of game.attributes)
-            if (attr.name.startsWith('data-v-')) select.setAttribute(attr.name, attr.value);
-          for (const [value, text] of [['off', '脚本排序：关'], ['power', '按战斗力'],
-            ['combat', '按实战评分'], ['gain', '按实战提升']]) {
-            const option = document.createElement('option');
-            option.value = value;
-            option.textContent = text;
-            select.appendChild(option);
-          }
-          game.after(select);
-          select.addEventListener('change', () => {
-            const current = this.controller.prefs;
-            this.controller.updateConfig({ ...current, market: { ...current.market, sort: select.value } });
-            this.refreshListings();
-          });
-        }
-        if (select.value !== prefs.market.sort) select.value = prefs.market.sort;
-        const options = this.globalListingOptions(), pages = this.controller.bridge?.marketPages,
-          fallback = pages && pages.visible?.query !== pages.query && Date.now() < (pages.failures.get(pages.query) ?? 0);
-        const title = options && !fallback ? '按全部页排序（最多 30 页，每分钟刷新一次）' :
-          !options && ['combat', 'gain'].includes(prefs.market.sort) ? '实战评分等待战斗数据，暂按游戏排序' :
-          '商会每页 24 条，只排当前这一页';
-        if (select.title !== title) select.title = title;
-      }
-      scan() {
-        try { this.petLevelButton.scan(document); } catch { /* Game windows can disappear during a scan. */ }
-        try { this.sellTools.scan(document); } catch { /* Same. */ }
-        try { this.drawRoleIds(); } catch { /* Same. */ }
-        this.scanControls();
-        const cards = document.querySelectorAll('.market-window .product-list > .product-row'),
-          grids = document.querySelectorAll('.inventory-grid, .warehouse-grid'),
-          profiles = document.querySelectorAll('.stats-area'),
-          tips = document.querySelectorAll('.tlbb-tooltip');
-        const prefs = this.controller.prefs, tipScore = prefs.market.tipScore !== false, tipBound = prefs.market.tipBound !== false;
-        if (!tipScore)
-          for (const node of document.querySelectorAll('.tl-tip-score, .tl-tip-arrow, .tl-profile-score')) node.remove();
-        if (!tipBound)
-          for (const node of document.querySelectorAll('.tl-tip-bound')) node.remove();
-        const toolsOn = prefs.market.bagFilter || prefs.market.setTag || prefs.market.tipSet;
-        if (this.bagStyle || ((grids.length || tips.length) && toolsOn))
-          this.ensureBagStyle(toolsOn && (grids.length || tips.length));
-        if (this.bagFrames) this.clearClosedBags(grids);
-        if (!cards.length && !grids.length && !tips.length && !profiles.length) return;
-        const state = cards.length || grids.length || tipScore || (tips.length && prefs.market.tipSet) ? this.state() : null;
-        let collection;
-        const getCollection = () => collection ||= this.inventoryCollection(state);
-        const tipSet = prefs.market.tipSet && state?.equipSets?.length;
-        const scanTips = tips.length && (tipScore || tipBound || tipSet),
-          scoreProfiles = profiles.length && state && tipScore,
-          instances = scanTips || scoreProfiles ? Array.from(this.controller.bridge.components()) : [],
-          profileInstances = instances.filter((vm) => vm.type?.__name === 'CharacterProfile' && vm.props?.modelValue),
-          entries = this.controller.bridge.cache?.viewedPlayers;
-        if (tips.length && !tipSet)
-          for (const node of document.querySelectorAll('.tl-tip-set, .tl-tip-set-where')) node.remove();
-        if (scanTips) {
-          const items = new Map();
-          for (const vm of instances)
-            if (vm.type?.__name === 'ItemTooltip') items.set(vm.subTree?.el, vm.props.item);
-          for (const tip of tips) {
-            if (!items.has(tip)) {
-              if (tipSet) this.drawTipSet(tip, null);
-              continue;
-            }
-            const item = items.get(tip);
-            if (tipBound) this.drawBound(tip, item);
-            if ((!tipScore && !tipSet) || !state) continue;
-            const context = P.tooltipContext(item, profileInstances.map((vm) => vm.props), state, entries);
-            // A viewed player without skills has no score: no line rather than one that waits for battle data.
-            if (tipScore && context.state) this.drawTip(tip, this.tipInfo(item, context.state, prefs, context), item);
-            else if (tipScore) for (const node of tip.querySelectorAll('.tl-tip-score, .tl-tip-arrow')) node.remove();
-            if (tipSet) {
-              const data = context.compare && item?.equipTmpl ? getCollection() : null;
-              this.drawTipSet(tip, data, item);
-            }
-          }
-        }
-        if (scoreProfiles) for (const el of profiles) this.drawProfile(el, profileInstances, state, entries, prefs);
-        if (cards.length) this.scanMarket(Array.from(cards), prefs.market?.showScore !== false ? state : null, prefs);
-        if (grids.length) this.scanBag(grids, state, prefs, getCollection);
-      }
-      // White "ID:<id>" in the bottom right corner of a character window, because 商会 trades name buyers by role id
-      // and the game shows none. A viewed window (class character-window-center) takes the id of its own component.
-      drawRoleIds() {
-        // Since 2026-11-28 most windows carry original-profile; only the character windows get the id.
-        const windows = document.querySelectorAll('.original-profile.character-window, .original-profile.character-window-center');
-        if (!windows.length) return;
-        const bridge = this.controller.bridge, viewed = (win) => /\bcharacter-window-center\b/.test(win.className);
-        const instances = Array.from(windows).some(viewed) ?
-          Array.from(bridge.components()).filter((vm) => vm.type?.__name === 'CharacterProfile' && vm.props?.modelValue) : [];
-        for (const win of windows) {
-          const shell = win.querySelector('.game-window-shell');
-          if (!shell) continue;
-          const isViewed = viewed(win), vm = isViewed ? instances.find((v) => Bridge.renders(v, win)) : null;
-          const id = P.profileRoleId(isViewed, vm?.props, storeField(bridge.character(), 'role'), bridge.cache?.viewedPlayers);
-          let label = shell.querySelector('.tl-role-id');
-          if (id == null) {
-            label?.remove();
-            continue;
-          }
-          if (!label) {
-            label = document.createElement('span');
-            label.className = 'tl-role-id';
-            label.style.cssText = 'position:absolute;right:16px;bottom:6px;z-index:2;color:#fff;font-size:12px;line-height:16px;user-select:text;';
-            shell.appendChild(label);
-          }
-          const text = 'ID:' + id;
-          if (label.textContent !== text) label.textContent = text;
-        }
-      }
-      drawProfile(el, profileInstances, state, entries, prefs) {
-        const vm = profileInstances.find(v => Bridge.renders(v, el));
-        if (!vm && profileInstances.some(v => P.isViewedProfile(v.props))) return;
-        const header = el.firstElementChild;
-        if (!header) return;
-        const selected = P.profileState(vm?.props, state, entries), worn = selected === state ? this.wornView(prefs) : null;
-        const info = selected ? this.profileScore(vm?.props.statsOverride ?? selected.finalAttributes, worn?.state || selected, worn?.prefs || prefs) : null;
-        const list = el.querySelector('dl.identity-stats');
-        let line = el.querySelector('.tl-profile-score');
-        if (line && (list ? line.parentNode !== list : line.querySelector('dt'))) {
-          line.remove();
-          line = null;
-        }
-        if (!line) {
-          line = document.createElement('div');
-          line.className = 'tl-profile-score';
-          if (list) {
-            const term = document.createElement('dt'), value = document.createElement('dd');
-            term.textContent = '实战评分';
-            value.style.color = '#69f0ae';
-            line.appendChild(term);
-            line.appendChild(value);
-            list.appendChild(line);
-          } else {
-            const style = getComputedStyle(header);
-            line.style.cssText = 'text-align:right;color:#69f0ae;font-size:' + style.fontSize + ';font-weight:' + style.fontWeight + ';';
-            el.insertBefore(line, header.nextSibling);
-          }
-        }
-        if (list && list.lastElementChild !== line) list.appendChild(line);
-        const missing = !selected && P.viewedSkillsMissing(vm?.props, entries);
-        const target = list ? line.lastElementChild : line,
-          text = list ? P.profileScoreValue(info, missing) : P.profileScoreText(info, missing);
-        if (target.textContent !== text) target.textContent = text;
-      }
-      inventoryCollection(state) {
-        const signature = eq => [eq.id, P.equipmentTemplateId(eq), !!eq.isEquipped];
-        const key = JSON.stringify([state.role?.id, state.equipSets?.length, state.allEquipTemplates?.size, P.array(state.equipments).map(signature),
-          P.array(state.warehouseEquips).map(signature)]);
-        const old = this.bagCollection;
-        if (old?.key === key && old.state.equipSets === state.equipSets &&
-            old.state.allEquipTemplates === state.allEquipTemplates) return old;
-        const sets = P.setCollection(state);
-        return this.bagCollection = { key, state, sets, byId: new Map(sets.map(set => [set.id, set])) };
-      }
-      drawTipSet(tip, data, item) {
-        const info = data && P.setOfTemplate(data.state, P.equipmentTemplateId(item));
-        let line = tip.querySelector?.('.tl-tip-set');
-        if (!info) {
-          line?.remove();
-          for (const node of tip.querySelectorAll?.('.tl-tip-set-where') || []) node.remove();
-          return;
-        }
-        const set = data.byId.get(info.id), members = set?.members || [];
-        const rows = Array.from(tip.querySelectorAll('.set-member'));
-        const aliases = new Map();
-        for (const m of members) {
-          aliases.set(m.name, m);
-          for (const id of m.ids) {
-            const t = data.state.allEquipTemplates?.get?.(id) || P.lookup(data.state.allEquipTemplates, id);
-            if (t?.name) aliases.set(t.name, m);
-          }
-        }
-        const names = [...aliases.keys()].sort((a, b) => b.length - a.length);
-        for (const row of rows) {
-          let where = row.querySelector('.tl-tip-set-where');
-          const label = row.textContent.replace(/ · (背包|仓库)$/, '').trim();
-          const m = aliases.get(names.find(name => label.includes(name)));
-          const text = m && !m.worn && (m.bag ? ' · 背包' : m.warehouse ? ' · 仓库' : '');
-          if (!text) { where?.remove(); continue; }
-          if (!where) where = this.bagNode(row, 'span', 'tl-tip-set-where');
-          if (where.textContent !== text) where.textContent = text;
-        }
-        const last = rows.at(-1), group = last?.parentElement;
-        let anchor = last?.closest?.('.set-block, .set-info, .tooltip-set') ||
-          (group?.classList.contains('set-members') && group.parentElement !== tip ? group.parentElement : group);
-        if (!anchor || anchor === tip) anchor = last || tip.querySelector('.tl-tip-bound') || tip.querySelector('.tooltip-row');
-        if (!anchor) { line?.remove(); return; }
-        if (anchor.nextElementSibling?.textContent.trim().startsWith('收益')) anchor = anchor.nextElementSibling;
-        while (anchor.nextElementSibling?.classList.contains('tl-tip-score')) anchor = anchor.nextElementSibling;
-        const total = set?.total ?? P.setIndex(data.state).sets.find(s => s.id === info.id).groups.length;
-        const text = '已收集 ' + (set?.owned || 0) + '/' + total + '（穿戴 ' + (set?.worn || 0) +
-          ' · 背包 ' + members.filter(m => m.bag).length + ' · 仓库 ' + members.filter(m => m.warehouse).length + '）';
-        if (!line) { line = document.createElement('div'); line.className = 'tl-tip-set'; }
-        if (line.textContent !== text) line.textContent = text;
-        if (anchor.nextElementSibling !== line) anchor.parentNode.insertBefore(line, anchor.nextSibling);
-      }
-      ensureBagStyle(on) {
-        if (!on) { this.bagStyle?.remove(); this.bagStyle = null; return; }
-        if (!document.head || this.bagStyle?.parentNode === document.head) return;
-        const existing = document.getElementById('tl-bag-style');
-        if (existing) { this.bagStyle = existing; return; }
-        const style = document.createElement('style');
-        style.id = 'tl-bag-style';
-        style.textContent = `
-.tl-bag-set{position:absolute;top:0;left:0;padding:0 2px;font:bold 9px/12px sans-serif;pointer-events:none;background:#121821dc;color:#ddd;z-index:1}
-.tl-bag-set.tl-bag-complete{color:#f0d684}
-.tl-bag-bar,.tl-bag-sets{position:absolute;top:40px;background:#121821f5;color:#f0d684;border:1px solid #5a4d38;border-radius:4px;box-sizing:border-box;z-index:5;font:12px/1.5 sans-serif}
-.tl-bag-bar{right:100%;margin-right:4px;display:flex;flex-direction:column;gap:2px;padding:2px}
-.tl-bag-bar.tl-bag-right{left:100%;right:auto;margin:0 0 0 4px}
-.tl-bag-sets{right:calc(100% + 36px);width:250px;max-height:420px;overflow:auto;padding:6px}
-.tl-bag-sets.tl-bag-right{right:auto;left:calc(100% + 36px)}
-.tl-bag-bar button,.tl-bag-sets button{color:inherit;background:#202733;border:1px solid #5a4d38;border-radius:3px;cursor:pointer}
-.tl-bag-bar button{width:22px;height:22px;padding:0;font-size:12px}
-.tl-bag-bar button[aria-pressed=true],.tl-bag-sets button[aria-pressed=true]{background:#4b4029;border-color:#f0d684}
-.tl-bag-separator{border-top:1px solid #5a4d38}
-.tl-bag-title,.tl-bag-row{display:flex;align-items:center;gap:4px}
-.tl-bag-title{justify-content:space-between}.tl-bag-row{width:100%;margin-top:4px;text-align:left}
-.tl-bag-dot{width:6px;height:6px;border-radius:50%;border:1px solid #9e9e9e;flex:none}
-.tl-bag-worn{background:#69f0ae;border-color:#69f0ae}.tl-bag-owned{background:#f0d684;border-color:#f0d684}
-.tl-bag-detail{padding:3px;color:#ddd}.tl-bag-missing{color:#9e9e9e}.tl-bag-chip{color:#f0d684;margin-left:4px}
-.tl-tip-set,.tl-tip-set-where{color:#f0d684}.tl-tip-set{font-size:12px}`;
-        document.head.appendChild(style);
-        this.bagStyle = style;
-      }
-      bagNode(parent, tag, cls, text) {
-        const node = document.createElement(tag);
-        node.className = cls;
-        if (text != null) node.textContent = text;
-        parent.appendChild(node);
-        return node;
-      }
-      bagButton(parent, cls, text, label, click) {
-        const button = this.bagNode(parent, 'button', cls, text);
-        button.setAttribute('type', 'button');
-        button.setAttribute('aria-label', label);
-        button.title = label;
-        button.addEventListener('click', click);
-        return button;
-      }
-      closeSetList() {
-        if (!this.openBagFrame) return;
-        this.openBagFrame.querySelector('.tl-bag-sets')?.remove();
-        this.openBagFrame = null;
-        document.removeEventListener('click', this.outsideBagClick, true);
-      }
-      toggleSetList(frame) {
-        const open = this.openBagFrame === frame;
-        this.closeSetList();
-        if (!open) {
-          this.openBagFrame = frame;
-          this.outsideBagClick = event => {
-            if (!frame.querySelector('.tl-bag-sets')?.contains(event.target) &&
-                !frame.querySelector('.tl-bag-bar')?.contains(event.target)) this.closeSetList();
-          };
-          document.addEventListener('click', this.outsideBagClick, true);
-        }
-        this.scan();
-        frame.querySelector('.tl-bag-sets')?.focus();
-      }
-      drawSetList(frame, data, side) {
-        let dialog = frame.querySelector('.tl-bag-sets');
-        if (!dialog) {
-          dialog = this.bagNode(frame, 'div', 'tl-bag-sets');
-          dialog.setAttribute('role', 'dialog');
-          dialog.setAttribute('aria-label', '套装收集');
-          dialog.tabIndex = -1;
-          dialog.addEventListener('keydown', e => {
-            if (e.key !== 'Escape') return;
-            e.stopPropagation();
-            this.closeSetList();
-            frame.querySelector('.tl-bag-toggle')?.focus();
-          });
-        }
-        const cls = 'tl-bag-sets' + side;
-        if (dialog.className !== cls) dialog.className = cls;
-        const selected = this.bagFilter.setId;
-        if (dialog._sets === data && dialog._selected === selected &&
-            dialog._elements.every(([node, parent]) => node.parentNode === parent)) return;
-        dialog._sets = data;
-        dialog._selected = selected;
-        dialog.textContent = '';
-        const title = this.bagNode(dialog, 'div', 'tl-bag-title', '套装收集（' + data.sets.length + '）');
-        const select = id => {
-          this.bagFilter.setId = id === selected ? 0 : id;
-          this.scan();
-          dialog.focus();
-        };
-        if (selected) this.bagButton(title, 'tl-bag-clear', '清除筛选', '清除筛选', () => select(0));
-        if (!data.sets.length) this.bagNode(dialog, 'div', 'tl-bag-missing', '还没有套装装备');
-        for (const set of data.sets) {
-          const label = set.name + ' ' + set.owned + '/' + set.total;
-          const row = this.bagButton(dialog, 'tl-bag-row', label, label, () => select(set.id));
-          row.setAttribute('aria-pressed', String(selected === set.id));
-          for (const m of set.members) this.bagNode(row, 'span', 'tl-bag-dot ' +
-            (m.worn ? 'tl-bag-worn' : m.bag || m.warehouse ? 'tl-bag-owned' : 'tl-bag-missing'));
-          if (selected !== set.id) continue;
-          const detail = this.bagNode(dialog, 'div', 'tl-bag-detail');
-          for (const m of set.members) {
-            const count = (place, n) => n && place + (n > 1 ? '×' + n : '');
-            const places = [m.worn && '已穿戴', count('背包', m.bag), count('仓库', m.warehouse)].filter(Boolean);
-            this.bagNode(detail, 'div', places.length ? '' : 'tl-bag-missing',
-              [P.SLOT_NAMES[m.slot], m.name, places.join(' · ') || '缺'].join(' '));
-          }
-          for (const tier of set.tiers) {
-            const line = this.bagNode(detail, 'div', '', tier.pieces + ' 件：' +
-              tier.effects.map(e => e.name + (e.value >= 0 ? ' +' : ' ') + e.value).join('、'));
-            this.bagNode(line, 'span', 'tl-bag-chip', tier.active ? '已激活' : tier.reachable ? '可激活' :
-              '还差 ' + (tier.pieces - set.owned) + ' 件');
-          }
-          if (set.spare) this.bagNode(detail, 'div', '', '重复 ' + set.spare + ' 件');
-        }
-        dialog._elements = Array.from(dialog.querySelectorAll('*'), node => [node, node.parentNode]);
-      }
-      drawBagBar(frame, data, scoring) {
-        const bar = frame.querySelector('.tl-bag-bar') || this.bagNode(frame, 'div', 'tl-bag-bar');
-        // The game stage clips what leaves it. With little room at the left the strip moves over the window border
-        // (the grid starts 18 px inside); with none it goes to the right side.
-        const room = frame.getBoundingClientRect().left - (frame.closest?.('.web-game-stage')?.getBoundingClientRect?.().left ?? 0);
-        const side = room < 14 ? ' tl-bag-right' : '', shift = side || room >= 32 ? 0 : Math.ceil(32 - room);
-        if (bar.className !== 'tl-bag-bar' + side) bar.className = 'tl-bag-bar' + side;
-        const margin = shift ? 4 - shift + 'px' : '';
-        if (bar.style.marginRight !== margin) bar.style.marginRight = margin;
-        bar._listInside = !side && room < 290 ? shift : null;
-        this.drawBagButtons(bar, frame, !!data, scoring);
-        if (this.openBagFrame !== frame) return;
-        if (!data) return this.closeSetList();
-        const dialog = this.drawSetList(frame, data, side) || frame.querySelector('.tl-bag-sets');
-        // Without room for the list outside, it opens over the window, right of the strip.
-        if (!dialog?.style) return;
-        const inside = bar._listInside, left = inside == null ? '' : inside + 'px', right = inside == null ? '' : 'auto';
-        if (dialog.style.left !== left) dialog.style.left = left;
-        if (dialog.style.right !== right) dialog.style.right = right;
-      }
-      drawBagButtons(bar, frame, equipment, scoring) {
-        const filter = this.bagFilter, slots = P.SLOT_NAMES.length;
-        const mode = !equipment ? 'bound' : scoring ? 'score' : 'equipment';
-        const count = equipment ? slots + 4 + Number(scoring) : 2;
-        if (bar._mode !== mode || bar.children.length !== count) {
-          bar.textContent = '';
-          bar._mode = mode;
-          bar.setAttribute('role', 'toolbar');
-          bar.setAttribute('aria-label', equipment ? '装备筛选' : '绑定筛选');
-          if (equipment) this.drawBagEquipmentButtons(bar, frame, scoring);
-          for (const [value, text, title] of [['unbound', '未', '只看未绑定'], ['bound', '绑', '只看已绑定']]) {
-            this.bagButton(bar, 'tl-bag-bound', text, title, () => {
-              filter.bound = filter.bound === value ? '' : value;
-              this.scan();
-            });
-          }
-        }
-        const states = equipment ? P.SLOT_NAMES.map((_, slot) => filter.slot === slot).concat(null, !!filter.setId) : [];
-        if (equipment && scoring) states.push(filter.upgrade);
-        states.push(filter.bound === 'unbound', filter.bound === 'bound');
-        Array.from(bar.children).forEach((button, i) => {
-          if (states[i] === null) return;
-          const pressed = String(states[i]);
-          if (button.getAttribute('aria-pressed') !== pressed) button.setAttribute('aria-pressed', pressed);
-        });
-      }
-      drawBagEquipmentButtons(bar, frame, scoring) {
-        const filter = this.bagFilter;
-        P.SLOT_NAMES.forEach((name, slot) => {
-          this.bagButton(bar, 'tl-bag-slot', P.SLOT_SHORT[slot] || '全', slot ? '部位：' + name : '全部部位', () => {
-            filter.slot = filter.slot === slot ? 0 : slot;
-            this.scan();
-          });
-        });
-        this.bagNode(bar, 'div', 'tl-bag-separator');
-        this.bagButton(bar, 'tl-bag-toggle', '套', '套装收集', () => this.toggleSetList(frame));
-        if (scoring) this.bagButton(bar, 'tl-bag-upgrade', '▲', '只看可提升', () => {
-          filter.upgrade = !filter.upgrade;
-          this.scan();
-        });
-      }
-      clearClosedBags(grids) {
-        for (const [grid, frame] of this.bagFrames) {
-          if (Array.prototype.includes.call(grids, grid)) continue;
-          grid._tlBagObserver?.disconnect();
-          grid._tlBagObserver = null;
-          this.clearBagFrame(frame);
-          for (const cell of grid.children) {
-            if (cell.style.opacity === '0.22') cell.style.opacity = '';
-            cell.querySelector('.tl-bag-set')?.remove();
-          }
-          this.bagFrames.delete(grid);
-        }
-      }
-      clearBagFrame(frame) {
-        frame?.querySelector('.tl-bag-bar')?.remove();
-        if (frame && frame === this.openBagFrame) this.closeSetList();
-      }
-      bagTab(grid, frame) {
-        let root = grid,
-          tab = frame?.querySelector(ACTIVE_TAB);
-        for (let i = 0; root && !tab; i++) {
-          root = root.parentElement;
-          tab = root?.querySelector(ACTIVE_TAB);
-        }
-        return tab ? tab.textContent.trim() : null;
-      }
-      // The inventory grid renders unequipped equipment in filtered store order.
-      bagList(grid, state, frame, tab = this.bagTab(grid, frame)) {
-        if (!state || tab !== '装备') return null;
-        const slots = Array.from(grid.children).filter((n) => n.classList?.contains('grid-slot'));
-        if (!slots.length) return null;
-        const warehouse = grid.classList.contains('warehouse-grid'),
-          bound = warehouse ? 'all' : grid.closest?.('.inventory-window')?.querySelector(BAG_BOUND_SELECT)?.value,
-          items = P.array(warehouse ? state.warehouseEquips : state.equipments)
-            .filter((e) => e.equipTmpl && (warehouse || (!e.isEquipped && P.boundFilterMatch(e, bound))));
-        const filled = slots.filter((n) => !n.classList.contains('empty-slot')).length;
-        if (filled !== Math.min(items.length, slots.length)) return null;
-        return { slots, items };
-      }
-      warehouseStackList(slots, state, tab) {
-        const items = P.warehouseTabItems(tab, state);
-        // Stack cells can have the empty-slot class while holding an icon.
-        const filled = slots.filter(slot => slot.querySelector('.v-img')).length;
-        return filled === Math.min(P.WAREHOUSE_CAPACITY, items.length) ? items.slice(0, P.WAREHOUSE_CAPACITY) : null;
-      }
-      bagLabel(eq, state, prefs, view) {
-        view ||= MarketScore.prepare(this, state, prefs);
-        const entry = MarketScore.entry(view, eq, true),
-          key = JSON.stringify([prefs.market.bagScoreType, prefs.gear?.minGainPercent]);
-        if (Object.hasOwn(entry.labels, key)) return entry.labels[key];
-        const scoringPrefs = MarketScore.scorePrefs(prefs, prefs.market.bagScoreType);
-        const score = Math.round(MarketScore.score(entry, prefs.market.bagScoreType, view)),
-          gain = MarketScore.gain(entry, prefs.market.bagScoreType, view),
-          pct = gain.percent,
-          sign = pct > 0 ? '+' : '',
-          up = pct >= P.num(prefs.gear?.minGainPercent, 1),
-          short = score >= 10000 ? (score / 10000).toFixed(score >= 100000 ? 0 : 1) + '万' : String(score);
-        if (gain.pending || scoringPrefs.gear.scoring === 'combat') {
-          const signed = (v) => (v >= 0 ? '+' : '') + v.toFixed(1);
-          return entry.labels[key] = { text: (!gain.pending && pct > 0 ? '▲' : '') + short,
-            color: gain.pending ? '#e0e0e0' : up ? '#69f0ae' : pct > 0 ? '#c5e1a5' : '#e0e0e0',
-            title: '战力 ' + score + '\n' + (gain.pending ? '实战评分等待战斗数据' :
-              '换上后实战评分 ' + signed(pct) + '%（输出 ' + signed(gain.outputPercent) +
-              '%，生存 ' + signed(gain.survivalPercent) + '%）'),
-          };
-        }
-        return entry.labels[key] = {
-          text: (pct > 0 ? '▲' : '') + short,
-          color: up ? '#69f0ae' : pct > 0 ? '#c5e1a5' : '#e0e0e0',
-          title:
-            '战力 ' +
-            score +
-            '\n替换同部位后整套 ' +
-            Math.round(gain.current) +
-            ' → ' +
-            Math.round(gain.after) +
-            '（' +
-            sign +
-            pct.toFixed(1) +
-            '%）',
-        };
-      }
-      scanBag(grids, state, prefs, getCollection = () => this.inventoryCollection(state)) {
-        const scoring = prefs.market.bagScore !== false;
-        const filter = this.bagFilter ||= { slot: 0, setId: 0, upgrade: false, bound: '' };
-        if (!scoring) filter.upgrade = false;
-        const view = state && scoring ? MarketScore.prepare(this, state, prefs) : null;
-        for (const grid of grids) this.scanBagGrid(grid, state, prefs, view, getCollection);
-      }
-      watchBagGrid(grid, frame, host) {
-        if (!frame) {
-          if (!this.bagFrames?.delete(grid)) return;
-          grid._tlBagObserver?.disconnect();
-          grid._tlBagObserver = null;
-          return;
-        }
-        (this.bagFrames ||= new Map()).set(grid, host);
-        if (grid._tlBagObserver || typeof MutationObserver === 'undefined') return;
-        grid._tlBagObserver = new MutationObserver(() => this.schedule());
-        grid._tlBagObserver.observe(frame.closest('.inventory-window, .warehouse-window') || frame,
-          { subtree: true, attributes: true, attributeFilter: ['class', 'style', 'aria-pressed'] });
-      }
-      scanBagGrid(grid, state, prefs, view, getCollection) {
-        const { bagFilter, setTag } = prefs.market, filter = this.bagFilter;
-        const frame = grid.closest?.('.game-window-shell__frame'), tab = this.bagTab(grid, frame);
-        // The frame clips its children (overflow: hidden); the strip and the list hang outside it, on the shell.
-        const host = frame?.closest?.('.game-window-shell') || frame;
-        const stackTab = grid.classList.contains('warehouse-grid') && (tab === '道具' || tab === '材料');
-        const list = this.bagList(grid, state, frame, tab);
-        const slots = list?.slots || Array.from(grid.children).filter(node => node.classList?.contains('grid-slot'));
-        const data = state && ((bagFilter && host && tab === '装备') || (setTag && list)) ? getCollection() : null;
-        const stacks = stackTab && bagFilter && state && filter.bound ? this.warehouseStackList(slots, state, tab) : null;
-        this.watchBagGrid(grid, bagFilter || setTag ? frame : null, host);
-        if (bagFilter && host && (data || stackTab)) this.drawBagBar(host, data, prefs.market.bagScore !== false);
-        else this.clearBagFrame(host);
-        const context = { state, prefs, view, data };
-        slots.forEach((slot, index) => {
-          const eq = list && !slot.classList.contains('empty-slot') ? list.items[index] : null;
-          const stack = stacks?.[index] && slot.querySelector('.v-img') ? stacks[index] : null;
-          this.drawBagCell(slot, eq, stack, context);
-        });
-      }
-      drawBagCell(slot, eq, stack, { state, prefs, view, data }) {
-        const filter = this.bagFilter, { bagFilter, setTag } = prefs.market;
-        const old = slot.querySelector(':scope > .tl-bag-score'),
-          want = eq && view ? this.bagLabel(eq, state, prefs, view) : null;
-        const set = eq && data && P.setOfTemplate(data.state, P.equipmentTemplateId(eq));
-        let tag = slot.querySelector(':scope > .tl-bag-set');
-        if (setTag && set) {
-          if (!tag) tag = this.bagNode(slot, 'span', 'tl-bag-set');
-          const entry = data.byId.get(set.id), cls = 'tl-bag-set' + (entry && entry.owned === entry.total ? ' tl-bag-complete' : '');
-          if (tag.className !== cls) tag.className = cls;
-          const letter = Array.from(set.name)[0];
-          if (tag.textContent !== letter) tag.textContent = letter;
-        } else tag?.remove();
-        const match = eq ? P.bagFilterMatch(eq, filter, { setId: set?.id, upgrade: want?.text.startsWith('▲') }) :
-          !stack || P.boundFilterMatch(stack, filter.bound);
-        if (bagFilter && !match && slot.style.opacity !== '0.22') slot.style.opacity = '0.22';
-        else if ((!bagFilter || match) && slot.style.opacity === '0.22') slot.style.opacity = '';
-        if (!want) return old?.remove();
-        const el = old || document.createElement('span');
-        if (!old) {
-          el.className = 'tl-bag-score';
-          el.style.cssText =
-            'position:absolute;left:1px;bottom:0;font-size:9px;line-height:1;font-weight:700;text-shadow:1px 1px 1px #000,-1px -1px 1px #000;pointer-events:none;z-index:1;white-space:nowrap;';
-          slot.appendChild(el);
-        }
-        if (el.textContent !== want.text) el.textContent = want.text;
-        if (el.dataset.color !== want.color) {
-          el.dataset.color = want.color;
-          el.style.color = want.color;
-        }
-      }
-      scanMarket(rows, state, prefs) {
-        const view = state ? MarketScore.prepare(this, state, prefs) : null,
-          found = rows.map((row) => this.matches(row)), visible = this.controller.bridge?.marketPages?.visible?.rows,
-          global = visible?.length === rows.length && found.every(({ info }, i) => MarketScore.rowKey(info) === visible[i]),
-          role = !global && prefs.market.hideUnbuyable ? this.role() : null;
-        rows.forEach((row, i) => {
-          const text = [...row.querySelectorAll('.product-info > span')].find((n) => !n.classList.contains('service-icon')),
-            old = Array.from(row.querySelectorAll('.tl-market-score'));
-          const want = state && text ? this.label(row, state, prefs, view, found[i]) : null;
-          const keep = want && old.find((n) => n.parentElement === text);
-          for (const n of old) if (n !== keep) n.remove();
-          const hide = !!role && !P.listingBuyable(found[i].list[0] || { owner_id: found[i].info.owner }, role);
-          if (hide !== !!row.dataset.tlHidden) {
-            if (hide) row.dataset.tlHidden = '1';
-            else delete row.dataset.tlHidden;
-            row.style.display = hide ? 'none' : '';
-          }
-          if (!want) return;
-          const el = keep || document.createElement('span');
-          if (!keep) {
-            el.className = 'tl-market-score';
-            el.style.cssText =
-              'display:inline-block;font-size:10px;line-height:14px;padding:0 5px;border:1px solid currentColor;border-radius:4px;white-space:nowrap;font-weight:600;';
-            text.appendChild(el);
-          }
-          if (el.textContent !== want.text) el.textContent = want.text;
-          if (el.title !== want.title) el.title = want.title;
-          if (el.dataset.color !== want.color) {
-            el.dataset.color = want.color;
-            el.style.color = want.color;
-          }
-        });
-        this.orderRows(rows, found, global ? null : state, prefs);
-      }
-      // Equipment first by the chosen value, the rest after it in the game's order.
-      orderRows(rows, found, state, prefs) {
-        const items = found.map((f) => raw(f.list[0] ?? null)), order = rows.map((_, i) => i),
-          keys = state ? this.listingKeys(items, prefs.market.sort, state, prefs) : null,
-          compare = keys && ((a, b) => {
-            const x = keys.get(items[a]), y = keys.get(items[b]);
-            return Number(y.equipment) - Number(x.equipment) || y.value - x.value || a - b;
-          });
-        if (compare) order.sort(compare);
-        order.forEach((index, place) => {
-          const row = rows[index], value = compare ? String(place + 1) : '';
-          if ((row.dataset.tlOrder || '') === value) return;
-          if (value) row.dataset.tlOrder = value;
-          else delete row.dataset.tlOrder;
-          row.style.order = value;
-        });
-      }
-    }
     function applyConfig(controller, next, preserveData = false) {
       const previous = controller.prefs;
       controller.prefs = next;
@@ -8310,7 +7050,7 @@
       const previous = controller.roleHint;
       controller.roleHint = id;
       if (previous !== id) controller.loadRoleData?.(id, previous);
-      try { sessionStorage.setItem(PREFIX + ':role', String(id)); } catch {}
+      try { host.session.setItem(PREFIX + ':role', String(id)); } catch {}
       if (controller.prefs?.roleConfig === 'per-role' && controller.configRole !== id) loadRoleConfig(controller, id);
       if (!controller.provisionalResume) return;
       controller.provisionalResume = false;
@@ -8380,6 +7120,7 @@
         this.action = null;
         this.arenaCloseUntil = 0;
         this.suppressed = new Map();
+        this.lockedNoticeKeys = new Set();
         this.id = crypto.randomUUID?.() || Math.random().toString(36).slice(2);
         this.ledger = null;
         this.roleId = 0;
@@ -8414,7 +7155,7 @@
         this.bridge.pressure = (maps) => this.stats?.pressure((id) => P.farmMap(P.array(maps).find((m) => P.num(m.id) === id)));
         this.bridge.petShare = (maps) => this.stats?.petShare((id) => P.farmMap(P.array(maps).find((m) => P.num(m.id) === id)));
         this.bridge.channelTicks = (maps) => this.stats?.channelTicks((id) => P.farmMap(P.array(maps).find((m) => P.num(m.id) === id)));
-        window.addEventListener('pagehide', () => {
+        host.onExit(() => {
           if (storageBlocked) return;
           this.stats?.flush();
           this.mapRates?.flush();
@@ -8442,7 +7183,7 @@
             : '计时器：主线程（Worker 不可用，后台会降频）',
         );
         this.installInteractionPause();
-        this.market = new MarketScore(this);
+        this.market = host.market(this);
       }
       ensureStats(id) {
         this.ensureGearState(id);
@@ -8691,21 +7432,9 @@
         this.saveGearState();
         this.updateGearCheck(after, now);
       }
+      // The host sets manualUntil while the player works the game, and ticks when the page shows again.
       installInteractionPause() {
-        this.warehouseShortcuts ||= new WarehouseShortcuts(this);
-        this.warehouseShortcuts.start();
-        for (const type of ['pointerdown', 'keydown'])
-          document.addEventListener(
-            type,
-            (e) => {
-              if (e.isTrusted && !e.composedPath().some((el) => el?.id === 'tl-autopilot-host' || el?.id === 'tl-disguise-host'))
-                this.manualUntil = Math.max(this.manualUntil, Date.now() + 5000);
-            },
-            true,
-          );
-        document.addEventListener('visibilitychange', () => {
-          if (this.enabled) this.tick().catch(() => {});
-        });
+        host.watch(this);
       }
       log(text, level = 'info') {
         const at = Date.now(), entry = {
@@ -8853,13 +7582,13 @@
         const queued = this.logQueue.toReversed();
         const logs = this.logDatabaseOn ? P.logPrune([...queued, ...await this.logStore.read()], this.prefs.logs.keepDays) : [];
         return { format: 'tl-autopilot-full', formatVersion: 1, script: this.status().version,
-          exportedAt: Date.now(), host: location.host, roleId: roleTag(this), config, data: this.storageSnapshot(), logs };
+          exportedAt: Date.now(), host: host.site, roleId: roleTag(this), config, data: this.storageSnapshot(), logs };
       }
       // The stored keys a full export carries, without the prefix.
       storageSnapshot() {
         const data = Object.create(null), prefix = PREFIX + ':';
-        for (let index = 0; index < localStorage.length; index++) {
-          const key = localStorage.key(index);
+        for (let index = 0; index < host.storage.length; index++) {
+          const key = host.storage.key(index);
           if (!key?.startsWith(prefix) || !P.transferKey(key.slice(prefix.length))) continue;
           const value = readStorage(key, undefined);
           if (value !== undefined) data[key.slice(prefix.length)] = value;
@@ -8882,7 +7611,7 @@
         restoringData = true;
         try {
           for (const [key, value] of Object.entries(data)) {
-            if (P.transferKey(key)) localStorage.setItem(PREFIX + ':' + key, JSON.stringify(value));
+            if (P.transferKey(key)) host.storage.setItem(PREFIX + ':' + key, JSON.stringify(value));
           }
           await this.mergeTransferLogs(logs);
           this.log('已导入全量配置');
@@ -8893,7 +7622,7 @@
         } finally { restoringData = false; }
       }
       reloadPage() {
-        location.reload();
+        host.reload();
       }
       async exportLogs() {
         await this.logReady;
@@ -9084,6 +7813,7 @@
           if (this.roleId !== id) {
             this.invasionAwaitPush = false;
             this.invasionVisit = null;
+            this.lockedNoticeKeys = new Set();
           }
           this.roleId = id;
           // Recruiting teams and two-hour rounds can span local midnight.
@@ -9113,7 +7843,7 @@
         const lease = readStorage(this.leaseKey(), null);
         if (lease?.id === this.id)
           try {
-            localStorage.removeItem(this.leaseKey());
+            host.storage.removeItem(this.leaseKey());
           } catch {}
       }
       async start() {
@@ -9560,11 +8290,19 @@
         try {
           const context = prefs.trade?.enabled ? this.tradeContext(state) : { ...state, warehouseSuppressed: this.suppressed };
           const s = this.gearState(context, now);
-          if (!prefs.rings?.enabled && !prefs.invasion?.enabled) return P.plans(s, prefs, this.ledger, now);
+          const onLocked = (notice) => {
+            if (!notice?.key || !notice.text) return;
+            const key = P.num(state?.role?.id) + ':' + notice.key;
+            const seen = this.lockedNoticeKeys ||= new Set();
+            if (seen.has(key)) return;
+            seen.add(key);
+            this.log(notice.text, 'warning');
+          };
+          if (!prefs.rings?.enabled && !prefs.invasion?.enabled) return P.plans(s, prefs, this.ledger, now, onLocked);
           return P.plans({ ...s, invasionVisit: this.invasionVisit, invasionPriorRefused: this.invasionPriorRefused,
             activity: this.activity || this.arenaPending || s.activity,
             ...this.ringsTiming(s, now) }, prefs,
-          { ...this.ledger, rings: this.ringsDaily(s.rings) }, now);
+          { ...this.ledger, rings: this.ringsDaily(s.rings) }, now, onLocked);
         } finally {
           const ended = clock(), ms = Math.max(0, ended - started), at = this.now?.() ?? Date.now();
           this.nextPlanAt = ended + 4 * ms;
@@ -9780,7 +8518,18 @@
             this.ringsPotionAt = Date.now();
             this.ringsPotionLast = { attr: a.potionAttr, field, value: this.bridge.ringsCombatState?.[field], pending: true };
           }
-          if (a.unequipFirst && !(await this.takeOff(a))) return;
+          if (a.unequipFirst) {
+            if (!(await this.takeOff(a))) return;
+            const current = this.bridge.state() || before,
+              check = P.materialCheck({ ...a, unequipFirst: null }, current, this.prefs);
+            if (!check.ok) {
+              this.reason = a.label + '：' + check.reason;
+              this.log(this.reason, 'warning');
+              this.suppress(a, 60000);
+              this.paint();
+              return;
+            }
+          }
           const result = await this.bridge.request(a, this.responseTimeout());
           if (trade) { await this.tradeResult(a, before, result, buyFunds); return; }
           if (a.warehouseMove) {
@@ -10065,6 +8814,11 @@
         }
       }
       syncKeepAwake() {
+        if (host.canSleep === false) {
+          this.keepAwake.set(false);
+          this.keepAwakeLogged = 'off';
+          return;
+        }
         const want = this.enabled && this.prefs.keepAwake;
         const held = this.keepAwake.set(want);
         const state = held ? 'held' : want && !this.keepAwake.supported ? 'unsupported' : 'off';
@@ -10294,9 +9048,12 @@
         // 「队伍全员阵亡，战斗已停止。点击“战斗”离开队伍。」: 战斗 then only leaves the party (live on 2026-12-01).
         if (runtime.stage === 'idle' && P.array(runtime.party).length) {
           if (actionBlocked) return;
-          this.log('秦皇地宫：队伍全员阵亡，离开队伍', 'warning');
           this.bridge.setBattle(true);
-          this.lastLocal = now;
+          if (this.bridge.battleStartReason) this.reason = this.bridge.battleStartReason;
+          else {
+            this.log('秦皇地宫：队伍全员阵亡，离开队伍', 'warning');
+            this.lastLocal = now;
+          }
           this.paint();
           return;
         }
@@ -10497,9 +9254,12 @@
         if (runtime.stage === 'idle') {
           this.bridge.closeOwnedWindows();
           const started = this.bridge.setBattle(true);
-          this.reason = started ? '已通过原页面开始战斗' : '未找到原页面战斗入口，托管等待';
-          this.lastLocal = now;
-          this.log(this.reason, started ? 'info' : 'warning');
+          if (this.bridge.battleStartReason) this.reason = this.bridge.battleStartReason;
+          else {
+            this.reason = started ? '已通过原页面开始战斗' : '未找到原页面战斗入口，托管等待';
+            this.lastLocal = now;
+            this.log(this.reason, started ? 'info' : 'warning');
+          }
         } else this.reason = '战斗中：' + (map?.name || s.role.mapId) + (party ? '（队伍 ' + party + ' 人）' : '') +
           (!special && this.smartDecision ? ' · ' + this.smartDecision.reason : '');
         this.paint();
@@ -10507,15 +9267,14 @@
       maybeApplyUpdate(now) {
         // The state snapshot is costly, so the tower check comes last: only when an update is due.
         if (P.arenaRush(this.prefs, now) || !this.prefs.updates.autoApply || !this.enabled || !this.prefs.resumeAfterReload ||
-          this.activity || this.arenaPending || !this.updates || !TLUpdates.shouldApply(
-            readStorage(TLUpdates.KEY, {}), this.updates.currentVersion, now) ||
+          this.activity || this.arenaPending || !this.updates?.applyDue(now) ||
           P.num(this.bridge.state()?.role.mapId) === 20070) return false;
         // Whether Tampermonkey has installed the new version is not visible from here, so a reload is
         // tried once at once, then every 6 hours, 5 times per version.
         this.updates.markApply(now);
         saveRunning(this, true);
         this.log('发现新版本 v' + this.updates.status().latestVersion + '，刷新页面以启用');
-        location.reload();
+        host.reload();
         return true;
       }
       maybeReload(now) {
@@ -10540,8 +9299,1519 @@
         saveRunning(this, true);
         this.log(message, 'warning');
         this.reloading = true;
-        location.reload();
+        host.reload();
         return true;
+      }
+    }
+    const arraySafe = (v) => (Array.isArray(v) ? v : []);
+    return {
+      Stats, MapRates, statsNumber, statsDuration, requestAllowed, matchesResponse, mergeTargets, Controller, Bridge, ALLOWED, PREFIX, readStorage, writeStorage, taggedKey, readTagged, saveConfigField, day, safeMessage, createTicker, createKeepAwake, createLogStore, createPaintScheduler, scoringState, copy,
+      useHost, memoryStorage, raw, storeField, arraySafe,
+    };
+  })();
+  if (typeof module !== 'undefined' && module.exports) module.exports.TLRuntime = TLRuntime;
+
+  const TLPage = (() => {
+    const P = TLPolicy,
+      { copy, raw, storeField, safeMessage, arraySafe, scoringState } = TLRuntime;
+    const conflictDocuments = new WeakSet();
+    function showConflictNotice(win, doc) {
+      const id = 'tl-idle-helper-conflict';
+      if (conflictDocuments.has(doc) || doc.getElementById(id)) return;
+      const text = P.conflictNotice(win);
+      if (!text) return;
+      conflictDocuments.add(doc);
+      win.console.warn(text);
+      const show = () => {
+        if (doc.getElementById(id)) return;
+        const banner = doc.createElement('div');
+        banner.id = id;
+        banner.setAttribute('role', 'alert');
+        banner.textContent = text;
+        banner.style.cssText = 'position:fixed;left:50%;top:8px;transform:translateX(-50%);z-index:2147483647;background:#7f1d1d;color:#fff;padding:8px 14px;border-radius:6px;font:13px/1.5 sans-serif;max-width:calc(100vw - 32px);box-sizing:border-box;overflow-wrap:anywhere;cursor:pointer;';
+        banner.title = '点击关闭';
+        banner.onclick = () => banner.remove();
+        doc.body.appendChild(banner);
+      };
+      if (doc.body) show();
+      else doc.addEventListener('DOMContentLoaded', show, { once: true });
+    }
+    function pinia() {
+      const app = window.document?.querySelector?.('#app')?.__vue_app__;
+      if (!app?._context?.provides) return null;
+      for (const key of Reflect.ownKeys(app._context.provides)) {
+        const value = app._context.provides[key];
+        if (value?._s instanceof Map && value._s.has('character')) return value;
+      }
+      return null;
+    }
+    function root() {
+      return document.querySelector('#app')?._vnode || pinia()?._a?._instance?.vnode || null;
+    }
+    // Whether the component rendered the element or something inside it. The character profile of the client of
+    // 2026-11-19 renders a fragment (its root el is a text anchor) with the panel in a teleported dialog. After a
+    // re-render only the block's dynamic vnodes keep their el, so they are searched too.
+    function renders(vm, el, limit = 4000) {
+      const root = vm.subTree;
+      if (root?.el === el || root?.el?.contains?.(el)) return true;
+      const nodes = [root], seen = new Set();
+      const add = list => { if (Array.isArray(list)) for (const child of list.slice(0, Math.max(0, limit - nodes.length))) nodes.push(child); };
+      for (let i = 0; i < nodes.length && i < limit; i++) {
+        const node = nodes[i];
+        if (!node || typeof node !== 'object' || seen.has(node)) continue;
+        if (node.el === el || node.el?.nodeType === 1 && el.contains?.(node.el)) return true;
+        seen.add(node);
+        if (node.component?.subTree) nodes.push(node.component.subTree);
+        if (node.suspense?.activeBranch) nodes.push(node.suspense.activeBranch);
+        add(node.children);
+        add(node.dynamicChildren);
+      }
+      return false;
+    }
+    // The game page as the bridge reads it: the client's pinia stores and Vue components, and its own sockets.
+    const page = {
+      battleMenuToggle: true,
+      hookSockets(bridge) {
+        const Native = window.WebSocket;
+        if (typeof Native !== 'function') throw new Error('浏览器没有 WebSocket');
+        const send = Native.prototype.send;
+        Native.prototype.send = function (...args) {
+          if (bridge.tryAdopt(this)) bridge.observeSend(args[0]);
+          else bridge.tryAdoptLane(this);
+          return Reflect.apply(send, this, args);
+        };
+        window.WebSocket = new Proxy(Native, {
+          construct(target, args, newTarget) {
+            const socket = Reflect.construct(target, args, newTarget);
+            if (bridge.gameSocketUrl(args[0])) bridge.attach(socket);
+            else if (bridge.laneName(args[0])) bridge.attachLane(socket);
+            return socket;
+          },
+        });
+      },
+      marketPages(bridge, socket, send) {
+        return new MarketPages(bridge, socket, send);
+      },
+      character(bridge) {
+        return pinia()?._s.get('character') || null;
+      },
+      stores(bridge) {
+        return pinia()?._s || new Map();
+      },
+      components(bridge) {
+        const out = [],
+          seen = new Set();
+        const walk = (node) => {
+          if (!node || typeof node !== 'object' || seen.has(node) || seen.size > 12000) return;
+          seen.add(node);
+          if (node.component) {
+            out.push(node.component);
+            walk(node.component.subTree);
+          }
+          if (Array.isArray(node.children)) node.children.forEach(walk);
+          if (node.suspense) {
+            walk(node.suspense.activeBranch);
+            walk(node.suspense.pendingBranch);
+          }
+        };
+        walk(root());
+        return out;
+      },
+      battle(bridge) {
+        const matches = bridge.components().filter((vm) => {
+          const props = vm.props;
+          return typeof props?.stage === 'string' &&
+            (Array.isArray(props.monsterSlots) || Array.isArray(props.monsters));
+        });
+        const vm = matches.find((candidate) => candidate.props.stage !== 'idle') || matches[0];
+        // The page puts this role's own unit into `player`, also in a 秦皇地宫 party (members in partyMembers).
+        return vm
+          ? { stage: vm.props.stage, player: vm.props.player ?? null,
+              party: P.array(vm.props.partyMembers ?? vm.props.party), vm }
+          : { stage: 'idle', player: null, party: [], vm: null };
+      },
+      setBattle(bridge, start, battle = bridge.battle()) {
+        if (battle.stage !== 'idle') {
+          if (start) return true;
+          const stop = battle.vm?.vnode?.props?.onStop;
+          if (typeof stop === 'function') {
+            stop();
+            return true;
+          }
+        }
+        if (!start && battle.stage === 'idle') return true;
+        // The client of 2026-11-28 evening moved 战斗 from the menu's `items` to its `topItems`.
+        for (const vm of bridge.components()) {
+          const items = [vm.props?.items, vm.props?.topItems].flatMap((list) => Array.isArray(list) ? list : []);
+          const item = items.find((i) => i?.label === '战斗'),
+            click = vm.vnode?.props?.onClick;
+          if (item && typeof click === 'function') {
+            click(item);
+            return true;
+          }
+        }
+        return false;
+      },
+      nativeNpc(bridge, id) {
+        for (const vm of bridge.components()) {
+          const candidates = vm.props?.npcs;
+          if (!Array.isArray(candidates)) continue;
+          const npc = candidates.find(
+            (n) => n.id === id || (id === P.NPC.tailor && String(n.name).includes('裁缝')),
+          );
+          if (!npc) continue;
+          const props = vm.vnode?.props || {};
+          const fn = props.onNpcClick || props.onClickNpc || props.onClick;
+          if (typeof fn === 'function') {
+            fn(npc);
+            return true;
+          }
+        }
+        return false;
+      },
+      closeOwnedWindows(bridge) {
+        for (const vm of bridge.components())
+          if (
+            [
+              'GemShop',
+              'SmithyShop',
+              'TailorShop',
+              'YuciExchangeDialog',
+              'ShopWindow',
+              'Inventory',
+            ].includes(vm.type?.__name || vm.type?.name) &&
+            vm.props?.modelValue === true &&
+            typeof vm.emit === 'function'
+          )
+            vm.emit('update:modelValue', false);
+      },
+      closeArenaResult(bridge, doc = document) {
+        for (const arena of doc.querySelectorAll('.arena-battle'))
+          for (const button of arena.querySelectorAll('button'))
+            if (button.textContent.trim() === '返回排行榜') {
+              button.click();
+              return true;
+            }
+        return false;
+      },
+      reconnectVisible(bridge) {
+        for (const s of bridge.stores().values())
+          if (s.reconnectModal) return !!s.reconnectModal.show;
+        return false;
+      },
+    };
+    const MARKET_PAGE_SIZE = 24, MARKET_MAX_PAGES = 30, MARKET_SET_TTL = 60000, MARKET_FETCH_LIMIT = 8000;
+    class MarketPages {
+      constructor(bridge, socket, send) {
+        this.bridge = bridge;
+        this.socket = socket;
+        this.send = send;
+        this.requests = new Map();
+        this.sets = new Map();
+        this.failures = new Map();
+        this.prefix = 'tl-market-' + Math.random().toString(36).slice(2) + '-';
+        this.serial = 0;
+        this.generation = 0;
+      }
+      install() {
+        const socket = this.socket;
+        let owner = socket, native;
+        while (owner && !native) {
+          native = Object.getOwnPropertyDescriptor(owner, 'onmessage');
+          owner = Object.getPrototypeOf(owner);
+        }
+        const current = socket.onmessage, pages = this;
+        let wrapped;
+        Object.defineProperty(socket, 'onmessage', {
+          configurable: true, enumerable: native?.enumerable ?? true,
+          get: () => wrapped,
+          set(handler) {
+            wrapped = typeof handler === 'function' ? function (event) {
+              const deliver = (message) => Reflect.apply(handler, this, [message]);
+              let message = event;
+              try { message = pages.receive(event, deliver); } catch {}
+              if (message) return deliver(message);
+            } : null;
+            native?.set?.call(socket, wrapped);
+          },
+        });
+        socket.onmessage = current;
+      }
+      observe(payload) {
+        if (payload?.action !== 'list' || payload.mine || !['SALE', 'BARTER'].includes(payload.mode) ||
+            payload.requestId == null) return;
+        const { requestId, page, ...query } = payload, key = JSON.stringify(query, (_, value) =>
+          value && typeof value === 'object' && !Array.isArray(value)
+            ? Object.fromEntries(Object.keys(value).sort().map((k) => [k, value[k]])) : value);
+        if (this.query !== key) this.generation++;
+        this.query = key;
+        this.requests.set(requestId, { query, key, page: page ?? 1, generation: this.generation });
+        if (this.requests.size > 100) this.requests.delete(this.requests.keys().next().value);
+        if (this.job && this.job.key !== key) this.finish(this.job);
+      }
+      receive(event, deliver) {
+        if (typeof event.data !== 'string' || !event.data.includes('MARKET_RESPONSE')) return event;
+        const packet = JSON.parse(event.data);
+        if (packet.type !== 'MARKET_RESPONSE') return event;
+        const id = packet.data?.requestId;
+        if (typeof id === 'string' && id.startsWith(this.prefix)) {
+          const job = this.job;
+          if (job?.requestId !== id) return null;
+          try { this.accept(job, packet); } catch { this.fail(job); }
+          return null;
+        }
+        const request = this.requests.get(id);
+        if (!request) return event;
+        this.requests.delete(id);
+        this.visible = null;
+        if (this.bridge.socket !== this.socket || request.generation !== this.generation) return event;
+        try {
+          return this.gameReply(request, { event, deliver, packet });
+        } catch {
+          this.recordFailure(request.key, Date.now());
+          return event;
+        }
+      }
+      setKey(query, options) {
+        return JSON.stringify([query, options.prefs.market.sort, options.mode, options.hide, options.role?.id ?? null]);
+      }
+      gameReply(request, held) {
+        const score = this.bridge.marketScore, options = score?.globalListingOptions();
+        if (!options || !held.packet.success || held.packet.data.action !== 'list') return held.event;
+        held.page = request.page;
+        const key = this.setKey(request.key, options), now = Date.now(), cached = this.sets.get(key);
+        if (cached && now - cached.at < MARKET_SET_TTL) return this.rewrite(held, cached.items);
+        if (now < (this.failures.get(request.key) ?? 0)) return held.event;
+        if (this.job?.setKey === key) {
+          this.job.held.push(held);
+          return null;
+        }
+        if (this.job) this.finish(this.job);
+        const { page, pages, items } = held.packet.data, count = Math.max(1, pages);
+        if (!Number.isInteger(pages) || pages < 0 || pages > MARKET_MAX_PAGES ||
+            !Number.isInteger(page) || page < 1 || page > count || !Array.isArray(items)) {
+          this.recordFailure(request.key, now);
+          return held.event;
+        }
+        const job = { ...request, setKey: key, count, rows: new Array(count), held: [held], next: 0,
+          deadline: now + MARKET_FETCH_LIMIT };
+        job.rows[page - 1] = items;
+        job.timer = setTimeout(() => this.fail(job), MARKET_FETCH_LIMIT);
+        this.job = job;
+        this.advance(job);
+        return null;
+      }
+      accept(job, packet) {
+        const { action, page, pages, items } = packet.data;
+        if (!packet.success || action !== 'list' || page !== job.next + 1 || pages !== job.count || !Array.isArray(items)) {
+          this.fail(job);
+          return;
+        }
+        job.rows[job.next] = items;
+        this.advance(job);
+      }
+      advance(job) {
+        try {
+          if (Date.now() >= job.deadline) return this.fail(job);
+          while (job.rows[job.next]) job.next++;
+          if (job.next === job.count) return this.build(job);
+          job.requestId = this.prefix + ++this.serial;
+          Reflect.apply(this.send, this.socket, [JSON.stringify({
+            type: 'MARKET_COMMAND', payload: { ...job.query, page: job.next + 1, requestId: job.requestId },
+          })]);
+        } catch {
+          if (this.job === job) this.fail(job);
+        }
+      }
+      build(job) {
+        const score = this.bridge.marketScore, options = score?.globalListingOptions();
+        if (!options || this.setKey(job.key, options) !== job.setKey) return this.finish(job);
+        let items = job.rows.flat();
+        if (options.hide) items = items.filter((row) => P.listingBuyable(row, options.role));
+        if (options.mode !== 'off') {
+          const compare = score.sortListings(items, options.mode, options.state || score.state() || {}, options.prefs);
+          if (!compare) return this.finish(job);
+          items.sort(compare);
+        }
+        const now = Date.now();
+        if (now >= job.deadline) return this.fail(job);
+        for (const [key, set] of this.sets) if (now - set.at >= MARKET_SET_TTL) this.sets.delete(key);
+        this.sets.set(job.setKey, { at: now, items });
+        if (this.sets.size > 8) this.sets.delete(this.sets.keys().next().value);
+        this.finish(job, items);
+      }
+      recordFailure(key, now) {
+        for (const [query, until] of this.failures) if (until <= now) this.failures.delete(query);
+        this.failures.set(key, now + MARKET_SET_TTL);
+      }
+      fail(job) {
+        if (this.job !== job) return;
+        this.recordFailure(job.key, Date.now());
+        this.finish(job);
+      }
+      cancelPending() {
+        this.generation++;
+        this.finish(this.job);
+      }
+      finish(job, items) {
+        if (!job || this.job !== job) return;
+        this.job = null;
+        clearTimeout(job.timer);
+        for (const held of job.held) {
+          let message = held.event;
+          this.visible = null;
+          try {
+            if (items) message = this.rewrite(held, items);
+          } catch {
+            this.sets.delete(job.setKey);
+            this.recordFailure(job.key, Date.now());
+            items = null;
+          }
+          try { held.deliver(message); } catch (error) { window.reportError?.(error); }
+        }
+      }
+      rewrite(held, set) {
+        const total = set.length, pages = Math.max(1, Math.ceil(total / MARKET_PAGE_SIZE)),
+          page = Math.max(1, Math.min(pages, held.page)), first = (page - 1) * MARKET_PAGE_SIZE,
+          items = set.slice(first, first + MARKET_PAGE_SIZE), packet = held.packet;
+        const message = { data: JSON.stringify({ ...packet, data: { ...packet.data, items, page, pages, total } }) };
+        this.bridge.cacheMarketItems(items);
+        this.visible = { query: this.query, rows: items.map(MarketScore.cardKey) };
+        return message;
+      }
+    }
+    // The selected tab of the bag and the warehouse: class is-active, and aria-pressed since the client of 2026-11-28.
+    const ACTIVE_TAB = '.game-tab-button.is-active, .game-tab-button[aria-pressed="true"]';
+    // 九州商会「我要出售」: a 「最大」 button right after each picked item's count box, and staying on the tab after the
+    // player's own sale listing. The client switches to 「我的交易」 on success (market-window, 2026-11-24). Since
+    // 2026-11-28 a sale holds one item in .single-shelf-actions and a barter up to six in .picked rows; the button
+    // beside the box reads 「移出」 (「移除」 before).
+    class MarketSellTools {
+      constructor(controller, schedule = (fn, ms) => setTimeout(fn, ms)) {
+        this.controller = controller;
+        this.schedule = schedule;
+        if (controller.bridge) controller.bridge.onMarketCreate = () => this.stay();
+      }
+      scan(doc) {
+        if (!this.controller.prefs.convenience?.marketMax) {
+          for (const button of doc.querySelectorAll('.tl-max')) button.remove();
+          return;
+        }
+        for (const row of doc.querySelectorAll('.market-window .picked, .market-window .single-shelf-actions')) {
+          const input = row.querySelector('input[type=number]');
+          const remove = [...row.children].find((b) => b.tagName === 'BUTTON' && ['移除', '移出'].includes(b.textContent.trim()));
+          const box = input && [...row.children].find((n) => n === input || n.querySelector?.('input[type=number]') === input);
+          if (!box || !remove || row.querySelector('.tl-max')) continue;
+          const button = remove.cloneNode(false);
+          button.type = 'button';
+          button.classList.add('tl-max');
+          button.textContent = '最大';
+          button.title = '填入最大数量';
+          button.addEventListener('click', () => this.fillMax(input));
+          box.after(button);
+        }
+      }
+      // The count box is a v-model number input: the game reads it on the input event.
+      fillMax(input) {
+        const max = Math.floor(Number(input.max || input.getAttribute('max')));
+        if (!(max >= 1)) return;
+        input.value = String(max);
+        const view = input.ownerDocument?.defaultView || globalThis;
+        input.dispatchEvent(new view.Event('input', { bubbles: true }));
+      }
+      // Runs after the game handled the response and re-rendered: 「我要出售」 resets the form and reloads the items.
+      stay(doc = document) {
+        if (!this.controller.prefs.convenience?.marketStay) return;
+        this.schedule(() => {
+          const buttons = [...(doc.querySelector('.market-window')?.querySelectorAll('button') || [])];
+          const tab = (label) => buttons.find((b) => b.textContent.trim() === label);
+          if (tab('我的交易')?.classList.contains('active')) tab('我要出售')?.click();
+        }, 0);
+      }
+    }
+    class PetLevelButton {
+      constructor(controller, schedule = (fn, ms) => setTimeout(fn, ms)) {
+        this.controller = controller;
+        this.schedule = schedule;
+        this.rows = new Map();
+      }
+      scan(doc) {
+        const enabled = this.controller.prefs.convenience?.petLevelButton;
+        for (const [row, entry] of this.rows) {
+          if (enabled && doc.contains(entry.button) && row.contains(entry.button)) continue;
+          this.rows.delete(row);
+          entry.run = null;
+          entry.confirm = null;
+        }
+        if (!enabled) {
+          for (const button of doc.querySelectorAll('[data-tl-pet30]')) button.remove();
+          return;
+        }
+        for (const row of doc.querySelectorAll('.pet-care .feeding-row')) {
+          const entry = this.rows.get(row) || this.insert(row);
+          if (entry) this.refresh(entry);
+        }
+      }
+      gameButton(row, label) {
+        return [...row.querySelectorAll('button')].find(b => b.textContent.trim() === label);
+      }
+      insert(row) {
+        const max = this.gameButton(row, '喂到上限');
+        if (!max || row.querySelector('[data-tl-pet30]')) return;
+        const button = max.cloneNode(false), entry = { row, button, confirm: null, run: null };
+        button.type = 'button';
+        button.dataset.tlPet30 = '';
+        button.disabled = false;
+        button.addEventListener('click', () => this.click(entry));
+        max.after(button);
+        this.rows.set(row, entry);
+        return entry;
+      }
+      read(row) {
+        const panel = row.closest('.selected-content');
+        const name = (panel?.querySelector('button.pet-name') || panel?.querySelector('h3'))?.textContent.trim();
+        const level = Number(panel?.querySelector('span')?.textContent.match(/(\d+)级/)?.[1]);
+        const role = Number(storeField(this.controller.bridge.character(), 'role')?.level);
+        const one = this.gameButton(row, '升一级');
+        const reason = !(level > 0 && role > 0 && name && one) ? '未读到珍兽或人物等级' :
+          level >= 30 ? '已到 30 级' : level >= role ? '已到人物等级' : one.disabled ? '正在处理' : '';
+        return { name, level, role, one, reason };
+      }
+      refresh(entry, pet = this.read(entry.row)) {
+        if (entry.confirm && (entry.confirm.name !== pet.name || pet.reason)) entry.confirm = null;
+        if (entry.run && entry.run.name !== pet.name) entry.run = null;
+        const disabled = !entry.run && !!pet.reason;
+        const label = entry.run ? '停止（' + pet.level + '级）' : entry.confirm ? '确认升到30级' : '升到30级';
+        const title = disabled ? pet.reason : P.PET_LEVEL_HELP;
+        if (entry.button.disabled !== disabled) entry.button.disabled = disabled;
+        if (entry.button.title !== title) entry.button.title = title;
+        if (entry.button.textContent !== label) entry.button.textContent = label;
+      }
+      click(entry) {
+        if (entry.run) { entry.run.stop = true; return; }
+        const pet = this.read(entry.row);
+        if (pet.reason || !this.active(entry)) return this.refresh(entry, pet);
+        if (entry.confirm?.name === pet.name) {
+          entry.confirm = null;
+          entry.run = { name: pet.name, stop: false };
+          return this.step(entry, pet);
+        }
+        const confirm = entry.confirm = { name: pet.name };
+        this.refresh(entry, pet);
+        this.schedule(() => {
+          if (entry.confirm !== confirm) return;
+          entry.confirm = null;
+          if (this.active(entry)) this.refresh(entry);
+        }, 3000);
+      }
+      active(entry) {
+        return this.controller.prefs.convenience?.petLevelButton && entry.row.isConnected && entry.row.contains(entry.button);
+      }
+      step(entry, pet) {
+        this.refresh(entry, pet);
+        const run = entry.run;
+        pet.one.click();
+        this.schedule(() => this.poll(entry, run, pet.level, 1), 100);
+      }
+      poll(entry, run, previous, attempt) {
+        if (entry.run !== run) return;
+        if (!this.active(entry)) { entry.run = null; return; }
+        const pet = this.read(entry.row);
+        if (run.name !== pet.name || !pet.one || !(pet.level > 0 && pet.role > 0)) return this.finish(entry, pet);
+        if (pet.one.disabled && pet.level < Math.min(30, pet.role) && attempt < 120) {
+          this.refresh(entry, pet);
+          this.schedule(() => this.poll(entry, run, previous, attempt + 1), 100);
+          return;
+        }
+        if (pet.level >= Math.min(30, pet.role) && pet.level > previous)
+          this.controller.bridge.stores().get('ui')?.showMessage('「' + pet.name + '」已升到 ' + pet.level + ' 级', 'success');
+        if (run.stop || pet.reason || pet.level <= previous) return this.finish(entry, pet);
+        this.step(entry, pet);
+      }
+      finish(entry, pet) {
+        entry.run = null;
+        this.refresh(entry, pet);
+      }
+    }
+    const BAG_BOUND_SELECT = 'select[aria-label="绑定状态筛选"]';
+    class MarketScore {
+      static scorePrefs(prefs, type) {
+        return P.scorePrefs(prefs, type);
+      }
+      // A 商会 listing scores when it holds one piece of equipment; plain equipment objects score as they are.
+      static equipment(it, state) {
+        it = raw(it);
+        if (!it) return null;
+        if (Array.isArray(it.assets)) {
+          const assets = it.assets.map(raw);
+          it = assets.length === 1 && assets[0]?.kind === 'EQUIP' ? raw(assets[0].display) : null;
+          if (!it) return null;
+        }
+        if (!(P.num(it.itemType) === 1 || it.equipTmpl)) return null;
+        const tmpl = raw(
+          it.equipTmpl ||
+          state.allEquipTemplates?.get?.(P.num(it.itemId)) ||
+          P.lookup(state.allEquipTemplates, it.itemId));
+        if (!tmpl) return null;
+        return { ...it, equipTmpl: tmpl, tmplId: it.tmplId ?? tmpl.id, isEquipped: 0 };
+      }
+      static equipmentSignature(eq) {
+        eq = raw(eq);
+        const t = raw(eq.equipTmpl || eq.tmpl || eq);
+        return JSON.stringify([eq.id, eq.tmplId, eq.itemId, eq.enhanceLevel, raw(eq.gemSlots),
+          eq.isAppraisal, raw(eq.appraisalStats), raw(eq.extraStats), eq.quality,
+          t.id, t.slotType, t.reqLevel, raw(t.baseStats), raw(t.extraStats), t.qualityBase, !!eq.inscribed, raw(eq.bloodJade)]);
+      }
+      static prepare(owner, state, prefs, mode = prefs.market.sort) {
+        // The listing cache tracks display preferences separately from policy scoring.
+        state = Object.fromEntries(Object.entries(raw(state)).map(([k, v]) => [k, raw(v)]));
+        state.equipments = P.array(state.equipments).map(raw);
+        const combat = MarketScore.scorePrefs(prefs, 'combat'),
+          weights = P.combatWeights(state, combat), ctx = P.combatContext(state, combat),
+          structural = JSON.stringify([mode, prefs.gear.scoring, prefs.gear.weights, state.role?.id, state.role?.level,
+            state.equipments.filter((e) => e.isEquipped).map(MarketScore.equipmentSignature), !!ctx, weights !== null,
+            // The fixed-weight gain prices the blood jade bonus from the attributes once they are there.
+            P.num(state.finalAttributes?.hp) > 0]),
+          numeric = JSON.stringify([weights, ctx?.defenseWeight]), now = Date.now();
+        let cache = Object.hasOwn(owner, 'listingScores') ? owner.listingScores : null;
+        if (!cache || cache.weights !== prefs.gear.weights || cache.structural !== structural ||
+            (cache.numeric !== numeric && now - cache.at >= 60000))
+          owner.listingScores = cache = { structural, numeric, weights: prefs.gear.weights,
+            at: now, listings: new Map(), bags: new Map() };
+        return { cache, state, prefs, combat, power: MarketScore.scorePrefs(prefs, 'power'), ready: weights !== null };
+      }
+      static entry(view, item, bag = false) {
+        item = raw(item);
+        if (!item) return null;
+        const eq = bag ? item : MarketScore.equipment(item, view.state),
+          signature = eq ? MarketScore.equipmentSignature(eq) : '',
+          entries = bag ? view.cache.bags : view.cache.listings, id = item.id ?? item;
+        let entry = entries.get(id);
+        if (!entry || entry.signature !== signature) {
+          entry = { signature, eq, scores: {}, gains: {}, labels: {} };
+          entries.set(id, entry);
+        }
+        return entry;
+      }
+      static score(entry, type, view) {
+        if (!Object.hasOwn(entry.scores, type))
+          entry.scores[type] = type === 'power'
+            ? P.scoreStats(P.equipmentStats(entry.eq, view.state.gemInfos), P.WEIGHTS)
+            : P.equipmentScore(entry.eq, view.state, view.combat);
+        return entry.scores[type];
+      }
+      static gain(entry, type, view) {
+        if (!Object.hasOwn(entry.gains, type))
+          entry.gains[type] = P.projectedGain(entry.eq, view.state, view[type]);
+        return entry.gains[type];
+      }
+      sortListings(list, mode, state, prefs) {
+        const keys = this.listingKeys(list, mode, state, prefs);
+        if (!keys) return null;
+        return (a, b) => {
+          a = raw(a); b = raw(b);
+          if (a == null || b == null) return a == null ? (b == null ? 0 : 1) : -1;
+          const x = keys.get(a), y = keys.get(b);
+          return Number(y.equipment) - Number(x.equipment) || y.value - x.value;
+        };
+      }
+      // The sort value of each listing: equipment or not, and its power, score or gain.
+      listingKeys(list, mode, state, prefs) {
+        if (mode === 'off' || !state) return null;
+        const view = MarketScore.prepare(this, state, prefs, mode);
+        if (mode !== 'power' && !view.ready) return null;
+        const keys = new Map();
+        for (const value of raw(list)) {
+          const it = raw(value);
+          if (keys.has(it)) continue;
+          const entry = MarketScore.entry(view, it);
+          keys.set(it, entry?.eq ? { equipment: true, value: mode === 'gain'
+            ? MarketScore.gain(entry, 'combat', view).percent : MarketScore.score(entry, mode, view) }
+            : { equipment: false, value: 0 });
+        }
+        return keys;
+      }
+      globalListingOptions() {
+        const prefs = this.controller.prefs, { sort, hideUnbuyable: hide, showScore } = prefs.market;
+        if (showScore === false || (sort === 'off' && !hide)) return null;
+        const scored = sort === 'combat' || sort === 'gain', state = scored ? this.state() : null,
+          mode = scored && !this.listingKeys([], sort, state, prefs) ? 'off' : sort;
+        return mode !== 'off' || hide ? { prefs, mode, hide, role: this.role(), state } : null;
+      }
+      refreshListings() {
+        this.schedule();
+        const game = typeof document !== 'undefined' && this.gameSort();
+        if (!game) return;
+        this.controller.bridge?.marketPages?.cancelPending();
+        game.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      role() {
+        const c = this.controller.bridge?.character?.(), role = c ? storeField(c, 'role') : null;
+        return role?.id ? role : null;
+      }
+      gameSort(bar = document.querySelectorAll('.market-window .filter-bar')[0]) {
+        return bar && Array.from(bar.querySelectorAll('select')).find((node) =>
+          !node.classList.contains('tl-market-sort') && Array.from(node.options || []).some((option) => option.value === 'newest'));
+      }
+      // The script sort and hide controls sit in the game's filter bar.
+      scanControls() {
+        const bar = document.querySelectorAll('.market-window .filter-bar')[0], prefs = this.controller.prefs,
+          game = this.gameSort(bar);
+        if (prefs.market.showScore === false) for (const node of document.querySelectorAll('.tl-market-sort')) node.remove();
+        else if (game) this.scanSort(game, prefs);
+        const own = bar && Array.from(bar.querySelectorAll('label')).find((node) =>
+          !node.classList.contains('tl-market-unbuyable') && node.querySelector('input[type=checkbox]'));
+        if (own) this.scanHide(own, prefs);
+      }
+      scanHide(own, prefs) {
+        let label = own.parentNode.querySelector('.tl-market-unbuyable');
+        if (!label) {
+          label = own.cloneNode(true);
+          label.classList.add('tl-market-unbuyable');
+          label.title = '隐藏自己上架和指定卖给他人的商品';
+          for (const node of Array.from(label.childNodes)) if (node.nodeType === 3) node.remove();
+          label.appendChild(document.createTextNode('隐藏无法购买'));
+          own.before(label);
+          label.querySelector('input').addEventListener('change', (e) => {
+            const current = this.controller.prefs;
+            this.controller.updateConfig({ ...current, market: { ...current.market, hideUnbuyable: e.target.checked } });
+            this.refreshListings();
+          });
+        }
+        const input = label.querySelector('input'), on = !!prefs.market.hideUnbuyable;
+        if (input.checked !== on) input.checked = on;
+      }
+      constructor(controller) {
+        this.controller = controller;
+        if (controller.bridge) controller.bridge.marketScore = this;
+        this.petLevelButton = new PetLevelButton(controller);
+        this.sellTools = new MarketSellTools(controller);
+        if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return;
+        this.timer = 0;
+        this.observer = null;
+        const boot = () => {
+          if (this.observer || !document.documentElement) return;
+          this.observer = new MutationObserver(() => this.schedule());
+          this.observer.observe(document.documentElement, {
+            childList: true,
+            subtree: true,
+            characterData: true,
+          });
+          document.addEventListener('change', event => {
+            if (event.target?.matches?.(BAG_BOUND_SELECT) && event.target.closest('.inventory-window')) this.schedule();
+          });
+          this.schedule();
+        };
+        if (document.documentElement) boot();
+        else document.addEventListener('DOMContentLoaded', boot, { once: true });
+      }
+      schedule() {
+        if (this.timer) return;
+        this.timer = setTimeout(() => {
+          this.timer = 0;
+          try {
+            this.scan();
+          } catch {}
+        }, 250);
+      }
+      // A 商会 row: the seller id in the title of its item button, the title, and the whole price of a sale. Text sits in
+      // the element's own text nodes, between the empty anchors of Vue fragments and before a <small> or <em>. The price
+      // is the first <span> of .price (a barter row has only a note there).
+      read(row) {
+        const own = (el) => Array.from(el?.childNodes || []).filter((n) => n.nodeType === 3).map((n) => n.textContent).join('').trim();
+        const info = row.querySelector('.product-info'), strong = info?.querySelector('strong'),
+          owner = String(info?.getAttribute?.('title') || '').match(/ · #(\d+) · /),
+          shown = Array.from(row.querySelector('.price')?.children || []).find((n) => n.tagName === 'SPAN'),
+          [price, currency] = MarketScore.price(shown?.textContent.trim() || '');
+        return { title: own(strong), owner: owner ? owner[1] : '', price, currency };
+      }
+      // A price as the client shows it since 2026-11-30: money as "12金 3银 4铜" (1 金 = 100 银 = 10000 铜, the server's
+      // unit; zero parts are left out) and 元宝 as "1,100 元宝". Returns [price, currency], or [-1, 0] for other text.
+      static price(text) {
+        const yuanbao = text.match(/^(\d[\d,]*)\s*元宝$/);
+        if (yuanbao) return [Number(yuanbao[1].replace(/,/g, '')), 2];
+        const coins = text.match(/^(?:(\d+)金)?\s*(?:(\d+)银)?\s*(?:(\d+)铜)?$/);
+        if (!text || !coins) return [-1, 0];
+        return [Number(coins[1] || 0) * 1e4 + Number(coins[2] || 0) * 100 + Number(coins[3] || 0), 1];
+      }
+      // Barter rows show a note instead of a price.
+      static cardKey(it) {
+        it = raw(it);
+        const sale = it.mode === 'SALE';
+        return JSON.stringify([String(it.owner_id ?? ''), String(it.title || '').trim(),
+          sale ? P.num(it.price) : -1, sale ? P.num(it.currency, 1) : 0]);
+      }
+      static rowKey(info) {
+        return JSON.stringify([info.owner, info.title, info.price, info.currency]);
+      }
+      static index(owner) {
+        const cache = owner.controller.bridge.cache, source = cache.market, version = cache.marketVersion;
+        let index = owner.marketIndex;
+        if (!index || index.source !== source || index.version !== version) {
+          index = { source, version, items: new Map() };
+          for (const item of source.values()) {
+            if (!item) continue;
+            const key = MarketScore.cardKey(item), matches = index.items.get(key) || [];
+            matches.push(raw(item));
+            index.items.set(key, matches);
+          }
+          owner.marketIndex = index;
+        }
+        return index.items;
+      }
+      matches(row) {
+        const info = this.read(row);
+        if (!info.title || !info.owner) return { info, list: [] };
+        return { info, list: MarketScore.index(this).get(MarketScore.rowKey(info)) || [] };
+      }
+      label(row, state, prefs, view, found = this.matches(row)) {
+        const scoringPrefs = MarketScore.scorePrefs(prefs, prefs.market.scoreType);
+        if (!found.list.length) return null;
+        view ||= MarketScore.prepare(this, state, prefs);
+        const scored = [];
+        for (const it of found.list) {
+          const entry = MarketScore.entry(view, it);
+          if (!entry.eq) continue;
+          scored.push({
+            score: MarketScore.score(entry, prefs.market.scoreType, view),
+            gain: MarketScore.gain(entry, prefs.market.scoreType, view),
+          });
+        }
+        if (!scored.length) return null;
+        const scores = scored.map((v) => Math.round(v.score)),
+          min = Math.min(...scores),
+          max = Math.max(...scores);
+        if (min !== max)
+          return {
+            text: (prefs.market.scoreType === 'power' ? '战力 ' : '评分 ') + min + '~' + max + (scored[0].gain.pending ? ' · 待数据' : ''),
+            color: scored[0].gain.pending ? '#9e9e9e' : '#ffd54f',
+            title: (prefs.market.scoreType === 'power' ? '战力 ' : '') + '同名同价有多件不同属性的商品，评分范围 ' + min + '~' + max +
+              (scored[0].gain.pending ? '\n实战评分等待战斗数据' : ''),
+          };
+        const gain = scored[0].gain;
+        if (gain.pending || scoringPrefs.gear.scoring === 'combat') {
+          const signed = (v) => (v >= 0 ? '+' : '') + v.toFixed(1);
+          return { text: '评分 ' + min + (gain.pending ? ' · 待数据' :
+            ' · ' + signed(gain.percent) + '%'),
+            color: gain.pending ? '#9e9e9e' :
+              gain.percent >= P.num(prefs.gear?.minGainPercent, 1) ? '#69f0ae' :
+              gain.percent > 0 ? '#c5e1a5' : '#9e9e9e',
+            title: '装备评分 ' + min + '\n' + (gain.pending ? '实战评分等待战斗数据' :
+              '换上后实战评分 ' + signed(gain.percent) + '%（输出 ' +
+              signed(gain.outputPercent) + '%，生存 ' + signed(gain.survivalPercent) + '%）'),
+          };
+        }
+        const g = scored[0].gain,
+          pct = g.percent,
+          sign = pct > 0 ? '+' : '';
+        const color =
+          pct >= P.num(prefs.gear?.minGainPercent, 1) ? '#69f0ae' : pct > 0 ? '#c5e1a5' : '#9e9e9e';
+        return {
+          text: '战力 ' + min + ' · ' + sign + pct.toFixed(1) + '%',
+          color,
+          title:
+            '战力 ' +
+            min +
+            '\n替换同部位后整套评分 ' +
+            Math.round(g.current) +
+            ' → ' +
+            Math.round(g.after) +
+            '（' +
+            sign +
+            pct.toFixed(1) +
+            '%）\n含基础/附加属性、强化、鉴定、宝石与套装；按游戏战力权重',
+        };
+      }
+      tipInfo(item, state, prefs, context) {
+        return P.equipmentTooltipInfo(item, state, prefs, context);
+      }
+      drawBound(el, item) {
+        let line = el.querySelector('.tl-tip-bound');
+        const on = (value) => [1, '1', true, 'true'].includes(value);
+        const bound = on(item?.isBound);
+        const anchor = el.querySelector('.tooltip-row') || el.querySelector('.tooltip-name, .item-name') || el.firstElementChild;
+        if (!anchor || anchor === line || (!bound && ![0, '0', false, 'false'].includes(item?.isBound)) ||
+            [...el.querySelectorAll('.binding-line')].some((node) => node !== line)) {
+          line?.remove();
+          return;
+        }
+        if (!line) {
+          line = document.createElement('div');
+          line.className = 'binding-line tl-tip-bound';
+          for (const attr of anchor.attributes)
+            if (attr.name.startsWith('data-v-')) line.setAttribute(attr.name, attr.value);
+        }
+        const label = bound ? '已绑定' : on(item.equipTmpl?.bindOnEquip) || on(item.bindOnEquip)
+          ? '未绑定 · 装备后绑定' : '未绑定';
+        if (line.textContent !== label) {
+          line.textContent = label;
+          line.style.color = bound ? '' : '#b9f6ca';
+        }
+        if (anchor.nextElementSibling !== line) anchor.parentNode.insertBefore(line, anchor.nextSibling);
+      }
+      drawTip(el, info, item) {
+        const row = el.querySelector('.tooltip-row');
+        if (!info || !row) return;
+        const gamePower = [...el.querySelectorAll('.tooltip-power')]
+          .find((node) => !node.className.split(/\s+/).includes('tl-tip-score'));
+        if (gamePower) return this.drawGameTip(el, gamePower, info, item);
+        const first = el.querySelector('.tl-tip-bound') || row,
+          sibling = first.nextElementSibling,
+          anchor = sibling?.textContent.trim().startsWith('收益') ? sibling : first,
+          key = JSON.stringify([item, info]),
+          oldPower = el.querySelector('.tl-tip-power'),
+          oldLines = el.querySelectorAll('.tl-tip-score');
+        if (oldPower && oldPower._tipKey === key && oldLines.length === 2 &&
+            anchor.nextElementSibling === oldPower && oldPower.nextElementSibling === oldLines[1]) return;
+        for (const node of el.querySelectorAll('.tl-tip-score, .tl-tip-arrow')) node.remove();
+        const power = document.createElement('div'),
+          line = document.createElement('div');
+        power.className = 'tl-tip-score tl-tip-power';
+        line.className = 'tl-tip-score';
+        for (const node of [power, line]) {
+          node.style.cssText = 'color:#ddd0b6;font-size:12px';
+          for (const attr of row.attributes)
+            if (attr.name.startsWith('data-v-')) node.setAttribute(attr.name, attr.value);
+        }
+        power.textContent = '战斗力: ' + info.power.toLocaleString();
+        power._tipKey = key;
+        line.textContent = P.equipmentTooltipScoreText(info);
+        line.title = info.title;
+        anchor.parentNode.insertBefore(power, anchor.nextSibling);
+        power.parentNode.insertBefore(line, power.nextSibling);
+        const arrow = (parent, up) => {
+          const span = document.createElement('span');
+          span.className = 'tl-tip-arrow';
+          span.textContent = up ? ' △' : ' ▽';
+          span.style.color = up ? '#69f0ae' : '#ef5350';
+          parent.appendChild(span);
+        };
+        if (info.compare) {
+          arrow(power, info.powerUp);
+          if (!info.pending) arrow(line, info.combatUp);
+        }
+      }
+      drawGameTip(el, power, info, item) {
+        const key = JSON.stringify([item, info]),
+          bound = el.querySelector('.tl-tip-bound'),
+          anchor = bound && el.querySelector('.tooltip-power, .tl-tip-bound') === power ? bound : power,
+          lines = el.querySelectorAll('.tl-tip-score'),
+          line = lines[0],
+          powerArrows = power.querySelectorAll('.tl-tip-arrow');
+        if (lines.length === 1 && line._tipKey === key && anchor.nextElementSibling === line &&
+            powerArrows.length === (info.compare ? 1 : 0) &&
+            line.querySelectorAll('.tl-tip-arrow').length === (info.compare && !info.pending ? 1 : 0)) return;
+        for (const node of el.querySelectorAll('.tl-tip-score, .tl-tip-arrow')) node.remove();
+        const score = document.createElement('div');
+        score.className = power.className + ' tl-tip-score';
+        for (const attr of power.attributes)
+          if (attr.name.startsWith('data-v-')) score.setAttribute(attr.name, attr.value);
+        score.textContent = P.equipmentTooltipScoreText(info);
+        score.title = info.title;
+        score._tipKey = key;
+        anchor.parentNode.insertBefore(score, anchor.nextSibling);
+        if (!info.compare) return;
+        this.tipArrow(power, info.powerUp);
+        if (!info.pending) this.tipArrow(score, info.combatUp);
+      }
+      tipArrow(parent, up) {
+        const span = document.createElement('span');
+        span.className = 'tl-tip-arrow';
+        span.textContent = up ? ' △' : ' ▽';
+        span.style.color = up ? '#69f0ae' : '#ef5350';
+        parent.appendChild(span);
+      }
+      // The own 人物面板 scores under the worn 三环 or 浮屠 profile; the view needs the full state, kept for 2 s.
+      wornView(prefs) {
+        const worn = this.controller.gearProfile?.worn, now = Date.now(), memo = this.wornMemo;
+        if (!P.ASSAULT_IDS.includes(worn)) return null;
+        if (memo && memo.worn === worn && memo.prefs === prefs && now - memo.at < 2000) return memo.view;
+        const full = this.controller.bridge.state?.();
+        const view = full && P.assaultAvailable(full, prefs, worn) ? P.profileView(full, prefs, worn) : null;
+        this.wornMemo = { worn, prefs, at: now, view };
+        return view;
+      }
+      profileScore(stats, state, prefs) {
+        return P.profileScoreInfo(stats, state, prefs);
+      }
+      state() {
+        const c = this.controller.bridge.character(), field = (k) => c ? storeField(c, k) : undefined,
+          role = field('role');
+        return role?.id
+          ? {
+              role,
+              ...(this.controller.bridge.noBatchSell ? { batchSell: false } : {}),
+              skills: copy(field('skills')),
+              characterSkills: copy(field('characterSkills')),
+              maps: field('maps'),
+              finalAttributes: copy(field('finalAttributes')),
+              pets: this.controller.bridge.petListRequired ? null : this.controller.bridge.cache.pets?.state ?? null,
+              ...scoringState(c, this.controller.bridge, this.controller.prefs, true),
+              equipments: field('equipments'),
+              bagItems: field('bagItems'),
+              warehouseEquips: field('warehouseEquips'),
+              warehouseItems: field('warehouseItems'),
+              equipSets: field('equipSets'),
+              gemInfos: field('gemInfos'),
+              allEquipTemplates: field('allEquipTemplates'),
+            }
+          : null;
+      }
+      scanSort(game, prefs) {
+        let select = game.parentNode.querySelector('.tl-market-sort');
+        if (!select) {
+          select = document.createElement('select');
+          select.className = 'tl-market-sort';
+          for (const attr of game.attributes)
+            if (attr.name.startsWith('data-v-')) select.setAttribute(attr.name, attr.value);
+          for (const [value, text] of [['off', '脚本排序：关'], ['power', '按战斗力'],
+            ['combat', '按实战评分'], ['gain', '按实战提升']]) {
+            const option = document.createElement('option');
+            option.value = value;
+            option.textContent = text;
+            select.appendChild(option);
+          }
+          game.after(select);
+          select.addEventListener('change', () => {
+            const current = this.controller.prefs;
+            this.controller.updateConfig({ ...current, market: { ...current.market, sort: select.value } });
+            this.refreshListings();
+          });
+        }
+        if (select.value !== prefs.market.sort) select.value = prefs.market.sort;
+        const options = this.globalListingOptions(), pages = this.controller.bridge?.marketPages,
+          fallback = pages && pages.visible?.query !== pages.query && Date.now() < (pages.failures.get(pages.query) ?? 0);
+        const title = options && !fallback ? '按全部页排序（最多 30 页，每分钟刷新一次）' :
+          !options && ['combat', 'gain'].includes(prefs.market.sort) ? '实战评分等待战斗数据，暂按游戏排序' :
+          '商会每页 24 条，只排当前这一页';
+        if (select.title !== title) select.title = title;
+      }
+      scan() {
+        try { this.petLevelButton.scan(document); } catch { /* Game windows can disappear during a scan. */ }
+        try { this.sellTools.scan(document); } catch { /* Same. */ }
+        try { this.drawRoleIds(); } catch { /* Same. */ }
+        this.scanControls();
+        const cards = document.querySelectorAll('.market-window .product-list > .product-row'),
+          grids = document.querySelectorAll('.inventory-grid, .warehouse-grid'),
+          profiles = document.querySelectorAll('.stats-area'),
+          tips = document.querySelectorAll('.tlbb-tooltip');
+        const prefs = this.controller.prefs, tipScore = prefs.market.tipScore !== false, tipBound = prefs.market.tipBound !== false;
+        if (!tipScore)
+          for (const node of document.querySelectorAll('.tl-tip-score, .tl-tip-arrow, .tl-profile-score')) node.remove();
+        if (!tipBound)
+          for (const node of document.querySelectorAll('.tl-tip-bound')) node.remove();
+        const toolsOn = prefs.market.bagFilter || prefs.market.setTag || prefs.market.tipSet;
+        if (this.bagStyle || ((grids.length || tips.length) && toolsOn))
+          this.ensureBagStyle(toolsOn && (grids.length || tips.length));
+        if (this.bagFrames) this.clearClosedBags(grids);
+        if (!cards.length && !grids.length && !tips.length && !profiles.length) return;
+        const state = cards.length || grids.length || tipScore || (tips.length && prefs.market.tipSet) ? this.state() : null;
+        let collection;
+        const getCollection = () => collection ||= this.inventoryCollection(state);
+        const tipSet = prefs.market.tipSet && state?.equipSets?.length;
+        const scanTips = tips.length && (tipScore || tipBound || tipSet),
+          scoreProfiles = profiles.length && state && tipScore,
+          instances = scanTips || scoreProfiles ? Array.from(this.controller.bridge.components()) : [],
+          profileInstances = instances.filter((vm) => vm.type?.__name === 'CharacterProfile' && vm.props?.modelValue),
+          entries = this.controller.bridge.cache?.viewedPlayers;
+        if (tips.length && !tipSet)
+          for (const node of document.querySelectorAll('.tl-tip-set, .tl-tip-set-where')) node.remove();
+        if (scanTips) {
+          const items = new Map();
+          for (const vm of instances)
+            if (vm.type?.__name === 'ItemTooltip') items.set(vm.subTree?.el, vm.props.item);
+          for (const tip of tips) {
+            if (!items.has(tip)) {
+              if (tipSet) this.drawTipSet(tip, null);
+              continue;
+            }
+            const item = items.get(tip);
+            if (tipBound) this.drawBound(tip, item);
+            if ((!tipScore && !tipSet) || !state) continue;
+            const context = P.tooltipContext(item, profileInstances.map((vm) => vm.props), state, entries);
+            // A viewed player without skills has no score: no line rather than one that waits for battle data.
+            if (tipScore && context.state) this.drawTip(tip, this.tipInfo(item, context.state, prefs, context), item);
+            else if (tipScore) for (const node of tip.querySelectorAll('.tl-tip-score, .tl-tip-arrow')) node.remove();
+            if (tipSet) {
+              const data = context.compare && item?.equipTmpl ? getCollection() : null;
+              this.drawTipSet(tip, data, item);
+            }
+          }
+        }
+        if (scoreProfiles) for (const el of profiles) this.drawProfile(el, profileInstances, state, entries, prefs);
+        if (cards.length) this.scanMarket(Array.from(cards), prefs.market?.showScore !== false ? state : null, prefs);
+        if (grids.length) this.scanBag(grids, state, prefs, getCollection);
+      }
+      // White "ID:<id>" in the bottom right corner of a character window, because 商会 trades name buyers by role id
+      // and the game shows none. A viewed window (class character-window-center) takes the id of its own component.
+      drawRoleIds() {
+        // Since 2026-11-28 most windows carry original-profile; only the character windows get the id.
+        const windows = document.querySelectorAll('.original-profile.character-window, .original-profile.character-window-center');
+        if (!windows.length) return;
+        const bridge = this.controller.bridge, viewed = (win) => /\bcharacter-window-center\b/.test(win.className);
+        const instances = Array.from(windows).some(viewed) ?
+          Array.from(bridge.components()).filter((vm) => vm.type?.__name === 'CharacterProfile' && vm.props?.modelValue) : [];
+        for (const win of windows) {
+          const shell = win.querySelector('.game-window-shell');
+          if (!shell) continue;
+          const isViewed = viewed(win), vm = isViewed ? instances.find((v) => renders(v, win)) : null;
+          const id = P.profileRoleId(isViewed, vm?.props, storeField(bridge.character(), 'role'), bridge.cache?.viewedPlayers);
+          let label = shell.querySelector('.tl-role-id');
+          if (id == null) {
+            label?.remove();
+            continue;
+          }
+          if (!label) {
+            label = document.createElement('span');
+            label.className = 'tl-role-id';
+            label.style.cssText = 'position:absolute;right:16px;bottom:6px;z-index:2;color:#fff;font-size:12px;line-height:16px;user-select:text;';
+            shell.appendChild(label);
+          }
+          const text = 'ID:' + id;
+          if (label.textContent !== text) label.textContent = text;
+        }
+      }
+      drawProfile(el, profileInstances, state, entries, prefs) {
+        const vm = profileInstances.find(v => renders(v, el));
+        if (!vm && profileInstances.some(v => P.isViewedProfile(v.props))) return;
+        const header = el.firstElementChild;
+        if (!header) return;
+        const selected = P.profileState(vm?.props, state, entries), worn = selected === state ? this.wornView(prefs) : null;
+        const info = selected ? this.profileScore(vm?.props.statsOverride ?? selected.finalAttributes, worn?.state || selected, worn?.prefs || prefs) : null;
+        const list = el.querySelector('dl.identity-stats');
+        let line = el.querySelector('.tl-profile-score');
+        if (line && (list ? line.parentNode !== list : line.querySelector('dt'))) {
+          line.remove();
+          line = null;
+        }
+        if (!line) {
+          line = document.createElement('div');
+          line.className = 'tl-profile-score';
+          if (list) {
+            const term = document.createElement('dt'), value = document.createElement('dd');
+            term.textContent = '实战评分';
+            value.style.color = '#69f0ae';
+            line.appendChild(term);
+            line.appendChild(value);
+            list.appendChild(line);
+          } else {
+            const style = getComputedStyle(header);
+            line.style.cssText = 'text-align:right;color:#69f0ae;font-size:' + style.fontSize + ';font-weight:' + style.fontWeight + ';';
+            el.insertBefore(line, header.nextSibling);
+          }
+        }
+        if (list && list.lastElementChild !== line) list.appendChild(line);
+        const missing = !selected && P.viewedSkillsMissing(vm?.props, entries);
+        const target = list ? line.lastElementChild : line,
+          text = list ? P.profileScoreValue(info, missing) : P.profileScoreText(info, missing);
+        if (target.textContent !== text) target.textContent = text;
+      }
+      inventoryCollection(state) {
+        const signature = eq => [eq.id, P.equipmentTemplateId(eq), !!eq.isEquipped];
+        const key = JSON.stringify([state.role?.id, state.equipSets?.length, state.allEquipTemplates?.size, P.array(state.equipments).map(signature),
+          P.array(state.warehouseEquips).map(signature)]);
+        const old = this.bagCollection;
+        if (old?.key === key && old.state.equipSets === state.equipSets &&
+            old.state.allEquipTemplates === state.allEquipTemplates) return old;
+        const sets = P.setCollection(state);
+        return this.bagCollection = { key, state, sets, byId: new Map(sets.map(set => [set.id, set])) };
+      }
+      drawTipSet(tip, data, item) {
+        const info = data && P.setOfTemplate(data.state, P.equipmentTemplateId(item));
+        let line = tip.querySelector?.('.tl-tip-set');
+        if (!info) {
+          line?.remove();
+          for (const node of tip.querySelectorAll?.('.tl-tip-set-where') || []) node.remove();
+          return;
+        }
+        const set = data.byId.get(info.id), members = set?.members || [];
+        const rows = Array.from(tip.querySelectorAll('.set-member'));
+        const aliases = new Map();
+        for (const m of members) {
+          aliases.set(m.name, m);
+          for (const id of m.ids) {
+            const t = data.state.allEquipTemplates?.get?.(id) || P.lookup(data.state.allEquipTemplates, id);
+            if (t?.name) aliases.set(t.name, m);
+          }
+        }
+        const names = [...aliases.keys()].sort((a, b) => b.length - a.length);
+        for (const row of rows) {
+          let where = row.querySelector('.tl-tip-set-where');
+          const label = row.textContent.replace(/ · (背包|仓库)$/, '').trim();
+          const m = aliases.get(names.find(name => label.includes(name)));
+          const text = m && !m.worn && (m.bag ? ' · 背包' : m.warehouse ? ' · 仓库' : '');
+          if (!text) { where?.remove(); continue; }
+          if (!where) where = this.bagNode(row, 'span', 'tl-tip-set-where');
+          if (where.textContent !== text) where.textContent = text;
+        }
+        const last = rows.at(-1), group = last?.parentElement;
+        let anchor = last?.closest?.('.set-block, .set-info, .tooltip-set') ||
+          (group?.classList.contains('set-members') && group.parentElement !== tip ? group.parentElement : group);
+        if (!anchor || anchor === tip) anchor = last || tip.querySelector('.tl-tip-bound') || tip.querySelector('.tooltip-row');
+        if (!anchor) { line?.remove(); return; }
+        if (anchor.nextElementSibling?.textContent.trim().startsWith('收益')) anchor = anchor.nextElementSibling;
+        while (anchor.nextElementSibling?.classList.contains('tl-tip-score')) anchor = anchor.nextElementSibling;
+        const total = set?.total ?? P.setIndex(data.state).sets.find(s => s.id === info.id).groups.length;
+        const text = '已收集 ' + (set?.owned || 0) + '/' + total + '（穿戴 ' + (set?.worn || 0) +
+          ' · 背包 ' + members.filter(m => m.bag).length + ' · 仓库 ' + members.filter(m => m.warehouse).length + '）';
+        if (!line) { line = document.createElement('div'); line.className = 'tl-tip-set'; }
+        if (line.textContent !== text) line.textContent = text;
+        if (anchor.nextElementSibling !== line) anchor.parentNode.insertBefore(line, anchor.nextSibling);
+      }
+      ensureBagStyle(on) {
+        if (!on) { this.bagStyle?.remove(); this.bagStyle = null; return; }
+        if (!document.head || this.bagStyle?.parentNode === document.head) return;
+        const existing = document.getElementById('tl-bag-style');
+        if (existing) { this.bagStyle = existing; return; }
+        const style = document.createElement('style');
+        style.id = 'tl-bag-style';
+        style.textContent = `
+.tl-bag-set{position:absolute;top:0;left:0;padding:0 2px;font:bold 9px/12px sans-serif;pointer-events:none;background:#121821dc;color:#ddd;z-index:1}
+.tl-bag-set.tl-bag-complete{color:#f0d684}
+.tl-bag-bar,.tl-bag-sets{position:absolute;top:40px;background:#121821f5;color:#f0d684;border:1px solid #5a4d38;border-radius:4px;box-sizing:border-box;z-index:5;font:12px/1.5 sans-serif}
+.tl-bag-bar{right:100%;margin-right:4px;display:flex;flex-direction:column;gap:2px;padding:2px}
+.tl-bag-bar.tl-bag-right{left:100%;right:auto;margin:0 0 0 4px}
+.tl-bag-sets{right:calc(100% + 36px);width:250px;max-height:420px;overflow:auto;padding:6px}
+.tl-bag-sets.tl-bag-right{right:auto;left:calc(100% + 36px)}
+.tl-bag-bar button,.tl-bag-sets button{color:inherit;background:#202733;border:1px solid #5a4d38;border-radius:3px;cursor:pointer}
+.tl-bag-bar button{width:22px;height:22px;padding:0;font-size:12px}
+.tl-bag-bar button[aria-pressed=true],.tl-bag-sets button[aria-pressed=true]{background:#4b4029;border-color:#f0d684}
+.tl-bag-separator{border-top:1px solid #5a4d38}
+.tl-bag-title,.tl-bag-row{display:flex;align-items:center;gap:4px}
+.tl-bag-title{justify-content:space-between}.tl-bag-row{width:100%;margin-top:4px;text-align:left}
+.tl-bag-dot{width:6px;height:6px;border-radius:50%;border:1px solid #9e9e9e;flex:none}
+.tl-bag-worn{background:#69f0ae;border-color:#69f0ae}.tl-bag-owned{background:#f0d684;border-color:#f0d684}
+.tl-bag-detail{padding:3px;color:#ddd}.tl-bag-missing{color:#9e9e9e}.tl-bag-chip{color:#f0d684;margin-left:4px}
+.tl-tip-set,.tl-tip-set-where{color:#f0d684}.tl-tip-set{font-size:12px}`;
+        document.head.appendChild(style);
+        this.bagStyle = style;
+      }
+      bagNode(parent, tag, cls, text) {
+        const node = document.createElement(tag);
+        node.className = cls;
+        if (text != null) node.textContent = text;
+        parent.appendChild(node);
+        return node;
+      }
+      bagButton(parent, cls, text, label, click) {
+        const button = this.bagNode(parent, 'button', cls, text);
+        button.setAttribute('type', 'button');
+        button.setAttribute('aria-label', label);
+        button.title = label;
+        button.addEventListener('click', click);
+        return button;
+      }
+      closeSetList() {
+        if (!this.openBagFrame) return;
+        this.openBagFrame.querySelector('.tl-bag-sets')?.remove();
+        this.openBagFrame = null;
+        document.removeEventListener('click', this.outsideBagClick, true);
+      }
+      toggleSetList(frame) {
+        const open = this.openBagFrame === frame;
+        this.closeSetList();
+        if (!open) {
+          this.openBagFrame = frame;
+          this.outsideBagClick = event => {
+            if (!frame.querySelector('.tl-bag-sets')?.contains(event.target) &&
+                !frame.querySelector('.tl-bag-bar')?.contains(event.target)) this.closeSetList();
+          };
+          document.addEventListener('click', this.outsideBagClick, true);
+        }
+        this.scan();
+        frame.querySelector('.tl-bag-sets')?.focus();
+      }
+      drawSetList(frame, data, side) {
+        let dialog = frame.querySelector('.tl-bag-sets');
+        if (!dialog) {
+          dialog = this.bagNode(frame, 'div', 'tl-bag-sets');
+          dialog.setAttribute('role', 'dialog');
+          dialog.setAttribute('aria-label', '套装收集');
+          dialog.tabIndex = -1;
+          dialog.addEventListener('keydown', e => {
+            if (e.key !== 'Escape') return;
+            e.stopPropagation();
+            this.closeSetList();
+            frame.querySelector('.tl-bag-toggle')?.focus();
+          });
+        }
+        const cls = 'tl-bag-sets' + side;
+        if (dialog.className !== cls) dialog.className = cls;
+        const selected = this.bagFilter.setId;
+        if (dialog._sets === data && dialog._selected === selected &&
+            dialog._elements.every(([node, parent]) => node.parentNode === parent)) return;
+        dialog._sets = data;
+        dialog._selected = selected;
+        dialog.textContent = '';
+        const title = this.bagNode(dialog, 'div', 'tl-bag-title', '套装收集（' + data.sets.length + '）');
+        const select = id => {
+          this.bagFilter.setId = id === selected ? 0 : id;
+          this.scan();
+          dialog.focus();
+        };
+        if (selected) this.bagButton(title, 'tl-bag-clear', '清除筛选', '清除筛选', () => select(0));
+        if (!data.sets.length) this.bagNode(dialog, 'div', 'tl-bag-missing', '还没有套装装备');
+        for (const set of data.sets) {
+          const label = set.name + ' ' + set.owned + '/' + set.total;
+          const row = this.bagButton(dialog, 'tl-bag-row', label, label, () => select(set.id));
+          row.setAttribute('aria-pressed', String(selected === set.id));
+          for (const m of set.members) this.bagNode(row, 'span', 'tl-bag-dot ' +
+            (m.worn ? 'tl-bag-worn' : m.bag || m.warehouse ? 'tl-bag-owned' : 'tl-bag-missing'));
+          if (selected !== set.id) continue;
+          const detail = this.bagNode(dialog, 'div', 'tl-bag-detail');
+          for (const m of set.members) {
+            const count = (place, n) => n && place + (n > 1 ? '×' + n : '');
+            const places = [m.worn && '已穿戴', count('背包', m.bag), count('仓库', m.warehouse)].filter(Boolean);
+            this.bagNode(detail, 'div', places.length ? '' : 'tl-bag-missing',
+              [P.SLOT_NAMES[m.slot], m.name, places.join(' · ') || '缺'].join(' '));
+          }
+          for (const tier of set.tiers) {
+            const line = this.bagNode(detail, 'div', '', tier.pieces + ' 件：' +
+              tier.effects.map(e => e.name + (e.value >= 0 ? ' +' : ' ') + e.value).join('、'));
+            this.bagNode(line, 'span', 'tl-bag-chip', tier.active ? '已激活' : tier.reachable ? '可激活' :
+              '还差 ' + (tier.pieces - set.owned) + ' 件');
+          }
+          if (set.spare) this.bagNode(detail, 'div', '', '重复 ' + set.spare + ' 件');
+        }
+        dialog._elements = Array.from(dialog.querySelectorAll('*'), node => [node, node.parentNode]);
+      }
+      drawBagBar(frame, data, scoring) {
+        const bar = frame.querySelector('.tl-bag-bar') || this.bagNode(frame, 'div', 'tl-bag-bar');
+        // The game stage clips what leaves it. With little room at the left the strip moves over the window border
+        // (the grid starts 18 px inside); with none it goes to the right side.
+        const room = frame.getBoundingClientRect().left - (frame.closest?.('.web-game-stage')?.getBoundingClientRect?.().left ?? 0);
+        const side = room < 14 ? ' tl-bag-right' : '', shift = side || room >= 32 ? 0 : Math.ceil(32 - room);
+        if (bar.className !== 'tl-bag-bar' + side) bar.className = 'tl-bag-bar' + side;
+        const margin = shift ? 4 - shift + 'px' : '';
+        if (bar.style.marginRight !== margin) bar.style.marginRight = margin;
+        bar._listInside = !side && room < 290 ? shift : null;
+        this.drawBagButtons(bar, frame, !!data, scoring);
+        if (this.openBagFrame !== frame) return;
+        if (!data) return this.closeSetList();
+        const dialog = this.drawSetList(frame, data, side) || frame.querySelector('.tl-bag-sets');
+        // Without room for the list outside, it opens over the window, right of the strip.
+        if (!dialog?.style) return;
+        const inside = bar._listInside, left = inside == null ? '' : inside + 'px', right = inside == null ? '' : 'auto';
+        if (dialog.style.left !== left) dialog.style.left = left;
+        if (dialog.style.right !== right) dialog.style.right = right;
+      }
+      drawBagButtons(bar, frame, equipment, scoring) {
+        const filter = this.bagFilter, slots = P.SLOT_NAMES.length;
+        const mode = !equipment ? 'bound' : scoring ? 'score' : 'equipment';
+        const count = equipment ? slots + 4 + Number(scoring) : 2;
+        if (bar._mode !== mode || bar.children.length !== count) {
+          bar.textContent = '';
+          bar._mode = mode;
+          bar.setAttribute('role', 'toolbar');
+          bar.setAttribute('aria-label', equipment ? '装备筛选' : '绑定筛选');
+          if (equipment) this.drawBagEquipmentButtons(bar, frame, scoring);
+          for (const [value, text, title] of [['unbound', '未', '只看未绑定'], ['bound', '绑', '只看已绑定']]) {
+            this.bagButton(bar, 'tl-bag-bound', text, title, () => {
+              filter.bound = filter.bound === value ? '' : value;
+              this.scan();
+            });
+          }
+        }
+        const states = equipment ? P.SLOT_NAMES.map((_, slot) => filter.slot === slot).concat(null, !!filter.setId) : [];
+        if (equipment && scoring) states.push(filter.upgrade);
+        states.push(filter.bound === 'unbound', filter.bound === 'bound');
+        Array.from(bar.children).forEach((button, i) => {
+          if (states[i] === null) return;
+          const pressed = String(states[i]);
+          if (button.getAttribute('aria-pressed') !== pressed) button.setAttribute('aria-pressed', pressed);
+        });
+      }
+      drawBagEquipmentButtons(bar, frame, scoring) {
+        const filter = this.bagFilter;
+        P.SLOT_NAMES.forEach((name, slot) => {
+          this.bagButton(bar, 'tl-bag-slot', P.SLOT_SHORT[slot] || '全', slot ? '部位：' + name : '全部部位', () => {
+            filter.slot = filter.slot === slot ? 0 : slot;
+            this.scan();
+          });
+        });
+        this.bagNode(bar, 'div', 'tl-bag-separator');
+        this.bagButton(bar, 'tl-bag-toggle', '套', '套装收集', () => this.toggleSetList(frame));
+        if (scoring) this.bagButton(bar, 'tl-bag-upgrade', '▲', '只看可提升', () => {
+          filter.upgrade = !filter.upgrade;
+          this.scan();
+        });
+      }
+      clearClosedBags(grids) {
+        for (const [grid, frame] of this.bagFrames) {
+          if (Array.prototype.includes.call(grids, grid)) continue;
+          grid._tlBagObserver?.disconnect();
+          grid._tlBagObserver = null;
+          this.clearBagFrame(frame);
+          for (const cell of grid.children) {
+            if (cell.style.opacity === '0.22') cell.style.opacity = '';
+            cell.querySelector('.tl-bag-set')?.remove();
+          }
+          this.bagFrames.delete(grid);
+        }
+      }
+      clearBagFrame(frame) {
+        frame?.querySelector('.tl-bag-bar')?.remove();
+        if (frame && frame === this.openBagFrame) this.closeSetList();
+      }
+      bagTab(grid, frame) {
+        let root = grid,
+          tab = frame?.querySelector(ACTIVE_TAB);
+        for (let i = 0; root && !tab; i++) {
+          root = root.parentElement;
+          tab = root?.querySelector(ACTIVE_TAB);
+        }
+        return tab ? tab.textContent.trim() : null;
+      }
+      // The inventory grid renders unequipped equipment in filtered store order.
+      bagList(grid, state, frame, tab = this.bagTab(grid, frame)) {
+        if (!state || tab !== '装备') return null;
+        const slots = Array.from(grid.children).filter((n) => n.classList?.contains('grid-slot'));
+        if (!slots.length) return null;
+        const warehouse = grid.classList.contains('warehouse-grid'),
+          bound = warehouse ? 'all' : grid.closest?.('.inventory-window')?.querySelector(BAG_BOUND_SELECT)?.value,
+          items = P.array(warehouse ? state.warehouseEquips : state.equipments)
+            .filter((e) => e.equipTmpl && (warehouse || (!e.isEquipped && P.boundFilterMatch(e, bound))));
+        const filled = slots.filter((n) => !n.classList.contains('empty-slot')).length;
+        if (filled !== Math.min(items.length, slots.length)) return null;
+        return { slots, items };
+      }
+      warehouseStackList(slots, state, tab) {
+        const items = P.warehouseTabItems(tab, state);
+        // Stack cells can have the empty-slot class while holding an icon.
+        const filled = slots.filter(slot => slot.querySelector('.v-img')).length;
+        return filled === Math.min(P.WAREHOUSE_CAPACITY, items.length) ? items.slice(0, P.WAREHOUSE_CAPACITY) : null;
+      }
+      bagLabel(eq, state, prefs, view) {
+        view ||= MarketScore.prepare(this, state, prefs);
+        const entry = MarketScore.entry(view, eq, true),
+          key = JSON.stringify([prefs.market.bagScoreType, prefs.gear?.minGainPercent]);
+        if (Object.hasOwn(entry.labels, key)) return entry.labels[key];
+        return entry.labels[key] = P.bagScoreLabel(eq, state, prefs, {
+          score: MarketScore.score(entry, prefs.market.bagScoreType, view),
+          gain: MarketScore.gain(entry, prefs.market.bagScoreType, view),
+        });
+      }
+      scanBag(grids, state, prefs, getCollection = () => this.inventoryCollection(state)) {
+        const scoring = prefs.market.bagScore !== false;
+        const filter = this.bagFilter ||= { slot: 0, setId: 0, upgrade: false, bound: '' };
+        if (!scoring) filter.upgrade = false;
+        const view = state && scoring ? MarketScore.prepare(this, state, prefs) : null;
+        for (const grid of grids) this.scanBagGrid(grid, state, prefs, view, getCollection);
+      }
+      watchBagGrid(grid, frame, host) {
+        if (!frame) {
+          if (!this.bagFrames?.delete(grid)) return;
+          grid._tlBagObserver?.disconnect();
+          grid._tlBagObserver = null;
+          return;
+        }
+        (this.bagFrames ||= new Map()).set(grid, host);
+        if (grid._tlBagObserver || typeof MutationObserver === 'undefined') return;
+        grid._tlBagObserver = new MutationObserver(() => this.schedule());
+        grid._tlBagObserver.observe(frame.closest('.inventory-window, .warehouse-window') || frame,
+          { subtree: true, attributes: true, attributeFilter: ['class', 'style', 'aria-pressed'] });
+      }
+      scanBagGrid(grid, state, prefs, view, getCollection) {
+        const { bagFilter, setTag } = prefs.market, filter = this.bagFilter;
+        const frame = grid.closest?.('.game-window-shell__frame'), tab = this.bagTab(grid, frame);
+        // The frame clips its children (overflow: hidden); the strip and the list hang outside it, on the shell.
+        const host = frame?.closest?.('.game-window-shell') || frame;
+        const stackTab = grid.classList.contains('warehouse-grid') && (tab === '道具' || tab === '材料');
+        const list = this.bagList(grid, state, frame, tab);
+        const slots = list?.slots || Array.from(grid.children).filter(node => node.classList?.contains('grid-slot'));
+        const data = state && ((bagFilter && host && tab === '装备') || (setTag && list)) ? getCollection() : null;
+        const stacks = stackTab && bagFilter && state && filter.bound ? this.warehouseStackList(slots, state, tab) : null;
+        this.watchBagGrid(grid, bagFilter || setTag ? frame : null, host);
+        if (bagFilter && host && (data || stackTab)) this.drawBagBar(host, data, prefs.market.bagScore !== false);
+        else this.clearBagFrame(host);
+        const context = { state, prefs, view, data };
+        slots.forEach((slot, index) => {
+          const eq = list && !slot.classList.contains('empty-slot') ? list.items[index] : null;
+          const stack = stacks?.[index] && slot.querySelector('.v-img') ? stacks[index] : null;
+          this.drawBagCell(slot, eq, stack, context);
+        });
+      }
+      drawBagCell(slot, eq, stack, { state, prefs, view, data }) {
+        const filter = this.bagFilter, { bagFilter, setTag } = prefs.market;
+        const old = slot.querySelector(':scope > .tl-bag-score'),
+          want = eq && view ? this.bagLabel(eq, state, prefs, view) : null;
+        const set = eq && data && P.setOfTemplate(data.state, P.equipmentTemplateId(eq));
+        let tag = slot.querySelector(':scope > .tl-bag-set');
+        if (setTag && set) {
+          if (!tag) tag = this.bagNode(slot, 'span', 'tl-bag-set');
+          const entry = data.byId.get(set.id), cls = 'tl-bag-set' + (entry && entry.owned === entry.total ? ' tl-bag-complete' : '');
+          if (tag.className !== cls) tag.className = cls;
+          const letter = Array.from(set.name)[0];
+          if (tag.textContent !== letter) tag.textContent = letter;
+        } else tag?.remove();
+        const match = eq ? P.bagFilterMatch(eq, filter, { setId: set?.id, upgrade: want?.text.startsWith('▲') }) :
+          !stack || P.boundFilterMatch(stack, filter.bound);
+        if (bagFilter && !match && slot.style.opacity !== '0.22') slot.style.opacity = '0.22';
+        else if ((!bagFilter || match) && slot.style.opacity === '0.22') slot.style.opacity = '';
+        if (!want) return old?.remove();
+        const el = old || document.createElement('span');
+        if (!old) {
+          el.className = 'tl-bag-score';
+          el.style.cssText =
+            'position:absolute;left:1px;bottom:0;font-size:9px;line-height:1;font-weight:700;text-shadow:1px 1px 1px #000,-1px -1px 1px #000;pointer-events:none;z-index:1;white-space:nowrap;';
+          slot.appendChild(el);
+        }
+        if (el.textContent !== want.text) el.textContent = want.text;
+        if (el.dataset.color !== want.color) {
+          el.dataset.color = want.color;
+          el.style.color = want.color;
+        }
+      }
+      scanMarket(rows, state, prefs) {
+        const view = state ? MarketScore.prepare(this, state, prefs) : null,
+          found = rows.map((row) => this.matches(row)), visible = this.controller.bridge?.marketPages?.visible?.rows,
+          global = visible?.length === rows.length && found.every(({ info }, i) => MarketScore.rowKey(info) === visible[i]),
+          role = !global && prefs.market.hideUnbuyable ? this.role() : null;
+        rows.forEach((row, i) => {
+          const text = [...row.querySelectorAll('.product-info > span')].find((n) => !n.classList.contains('service-icon')),
+            old = Array.from(row.querySelectorAll('.tl-market-score'));
+          const want = state && text ? this.label(row, state, prefs, view, found[i]) : null;
+          const keep = want && old.find((n) => n.parentElement === text);
+          for (const n of old) if (n !== keep) n.remove();
+          const hide = !!role && !P.listingBuyable(found[i].list[0] || { owner_id: found[i].info.owner }, role);
+          if (hide !== !!row.dataset.tlHidden) {
+            if (hide) row.dataset.tlHidden = '1';
+            else delete row.dataset.tlHidden;
+            row.style.display = hide ? 'none' : '';
+          }
+          if (!want) return;
+          const el = keep || document.createElement('span');
+          if (!keep) {
+            el.className = 'tl-market-score';
+            el.style.cssText =
+              'display:inline-block;font-size:10px;line-height:14px;padding:0 5px;border:1px solid currentColor;border-radius:4px;white-space:nowrap;font-weight:600;';
+            text.appendChild(el);
+          }
+          if (el.textContent !== want.text) el.textContent = want.text;
+          if (el.title !== want.title) el.title = want.title;
+          if (el.dataset.color !== want.color) {
+            el.dataset.color = want.color;
+            el.style.color = want.color;
+          }
+        });
+        this.orderRows(rows, found, global ? null : state, prefs);
+      }
+      // Equipment first by the chosen value, the rest after it in the game's order.
+      orderRows(rows, found, state, prefs) {
+        const items = found.map((f) => raw(f.list[0] ?? null)), order = rows.map((_, i) => i),
+          keys = state ? this.listingKeys(items, prefs.market.sort, state, prefs) : null,
+          compare = keys && ((a, b) => {
+            const x = keys.get(items[a]), y = keys.get(items[b]);
+            return Number(y.equipment) - Number(x.equipment) || y.value - x.value || a - b;
+          });
+        if (compare) order.sort(compare);
+        order.forEach((index, place) => {
+          const row = rows[index], value = compare ? String(place + 1) : '';
+          if ((row.dataset.tlOrder || '') === value) return;
+          if (value) row.dataset.tlOrder = value;
+          else delete row.dataset.tlOrder;
+          row.style.order = value;
+        });
       }
     }
     class WarehouseShortcuts {
@@ -10701,6 +10971,11 @@
         this.toast(message, 'warning');
         return null;
       }
+      refuseLocked(equip) {
+        if (!equip?.isLocked) return false;
+        this.toast('装备已锁定，请先按住 Shift 左键点击装备解锁', 'warning');
+        return true;
+      }
       bagEquipment() {
         return P.array(this.bridge.character()?.equipments).filter(e => e?.id != null && !e.isEquipped);
       }
@@ -10758,6 +11033,7 @@
         const lookup = () => this.bridge.character()?.warehouseEquips?.find(e => e?.id === id);
         const equip = lookup();
         if (!equip?.equipTmpl) return false;
+        if (this.refuseLocked(equip)) return false;
         if (!(equip.equipTmpl.price > 0)) {
           this.toast('该装备无法出售', 'warning');
           return false;
@@ -10765,7 +11041,9 @@
         if (!await this.confirmSale(equip)) return this.saleActive() ? false : null;
         if (this.busy(withdraw) && !await this.waitReady(withdraw, timeout)) return null;
         if (!this.saleActive()) return null;
-        if (!lookup()) return false;
+        const current = lookup();
+        if (!current) return false;
+        if (this.refuseLocked(current)) return false;
         const oldIds = new Set(this.bagEquipment().map(e => e.id));
         const packet = await this.send(withdraw, { roleEquipId: id });
         if (!this.saleActive() || packet === false) return null;
@@ -10777,7 +11055,9 @@
       async sellFromBag(id, name) {
         if (this.busy('SHOP_SELL') && !await this.waitReady('SHOP_SELL', '仓库操作没有回应，已停止')) return null;
         if (!this.saleActive()) return null;
-        if (!this.bagEquipment().some(e => e.id === id)) return false;
+        const item = this.bagEquipment().find(e => e.id === id);
+        if (!item) return false;
+        if (this.refuseLocked(item)) return false;
         const money = () => P.num(this.bridge.character()?.role?.money), before = money();
         const sale = await this.send('SHOP_SELL', { roleEquipId: id, count: 1 });
         if (!this.open() || sale === false) return null;
@@ -11035,14 +11315,212 @@
     }
     // The game shows the pet's root rank as "悟性 +N" since the client of 2026-11-19 ("根骨+N" before).
     const petRootRank = (text) => Number(String(text ?? '').match(/(?:悟性|根骨)\s*\+\s*(\d+)/)?.[1] || 0);
-    const arraySafe = (v) => (Array.isArray(v) ? v : []);
     return {
-      petRootRank, PetLevelButton, MarketSellTools, WarehouseShortcuts, Filler, Stats, MapRates, statsNumber, statsDuration, requestAllowed, matchesResponse, mergeTargets, Controller, Bridge, MarketScore, ALLOWED, PREFIX, readStorage, writeStorage, taggedKey, readTagged, saveConfigField, day, safeMessage, createTicker, createKeepAwake, createLogStore, showConflictNotice, createPaintScheduler, scoringState, copy,
+      page, renders, showConflictNotice, MarketPages, MarketSellTools, PetLevelButton, MarketScore, WarehouseShortcuts,
+      Filler, petRootRank,
     };
   })();
-  if (typeof module !== 'undefined' && module.exports) module.exports.TLRuntime = TLRuntime;
+  if (typeof module !== 'undefined' && module.exports) module.exports.TLPage = TLPage;
 
-  ('use strict');
+  // The game page as the core's host. The getters read the page's objects on every use.
+  TLRuntime.useHost({
+    get storage() { return localStorage; },
+    get session() { return sessionStorage; },
+    get indexedDB() { return typeof indexedDB === 'undefined' ? null : indexedDB; },
+    get IDBKeyRange() { return typeof IDBKeyRange === 'undefined' ? null : IDBKeyRange; },
+    get locks() { return typeof navigator === 'undefined' ? undefined : navigator.locks; },
+    get site() { return location.host; },
+    reload() { location.reload(); },
+    onExit(fn) { window.addEventListener('pagehide', fn); },
+    // The player's own clicks and keys hold the autopilot back for 5 seconds; a page shown again ticks at once.
+    watch(controller) {
+      controller.warehouseShortcuts ||= new TLPage.WarehouseShortcuts(controller);
+      controller.warehouseShortcuts.start();
+      for (const type of ['pointerdown', 'keydown'])
+        document.addEventListener(
+          type,
+          (e) => {
+            if (e.isTrusted && !e.composedPath().some((el) => el?.id === 'tl-autopilot-host' || el?.id === 'tl-disguise-host'))
+              controller.manualUntil = Math.max(controller.manualUntil, Date.now() + 5000);
+          },
+          true,
+        );
+      document.addEventListener('visibilitychange', () => {
+        if (controller.enabled) controller.tick().catch(() => {});
+      });
+    },
+    market(controller) { return new TLPage.MarketScore(controller); },
+    page: TLPage.page,
+  });
+
+(() => {
+  const storageKey = 'tl-autopilot-v1:cli-login';
+  const maxAge = 10 * 60 * 1000;
+  const search = typeof location.search === 'string' ? location.search : '';
+  const hash = typeof location.hash === 'string' ? location.hash : '';
+  const hashQuery = hash.indexOf('?');
+  if (!search && hashQuery < 0) return;
+  const searchParams = new URLSearchParams(search);
+  const hashParams = new URLSearchParams(hashQuery < 0 ? '' : hash.slice(hashQuery + 1));
+
+  function handoffParam(name) {
+    const queryValue = searchParams.get(name);
+    return queryValue === null || queryValue === '' ? hashParams.get(name) : queryValue;
+  }
+
+  function replaceAddressInSearchAndHash(...parameters) {
+    const route = hashQuery < 0 ? hash : hash.slice(0, hashQuery);
+    for (const parameter of parameters) {
+      searchParams.delete(parameter);
+      hashParams.delete(parameter);
+    }
+    const query = searchParams.toString();
+    const hashParamsText = hashParams.toString();
+    history.replaceState({}, document.title,
+      (location.pathname || '/') + (query ? '?' + query : '') + route + (hashParamsText ? '?' + hashParamsText : ''));
+  }
+
+  function showLoginCode(code) {
+    const host = document.createElement('div');
+    host.setAttribute('data-tl-cli-login-code', '');
+    Object.assign(host.style, {
+      position: 'fixed',
+      top: '12px',
+      right: '12px',
+      zIndex: '2147483647',
+    });
+
+    const shadow = host.attachShadow({ mode: 'open' });
+    const style = document.createElement('style');
+    style.textContent = `
+      :host { all: initial; }
+      *, *::before, *::after { box-sizing: border-box; }
+      section { width: min(420px, calc(100vw - 24px)); padding: 18px; border: 1px solid #cbd5e1;
+        border-radius: 10px; background: #fff; color: #172033; box-shadow: 0 12px 36px #0f172a33;
+        font: 14px/1.5 system-ui, sans-serif; }
+      h2 { margin: 0 0 12px; font-size: 18px; }
+      p { margin: 12px 0 16px; color: #475569; }
+      label { display: block; margin-bottom: 5px; font-weight: 600; }
+      input { width: 100%; padding: 9px 10px; border: 1px solid #94a3b8; border-radius: 6px;
+        color: #172033; background: #f8fafc; font: 13px/1.4 ui-monospace, monospace; user-select: all; }
+      footer { display: flex; justify-content: flex-end; gap: 8px; }
+      button { padding: 7px 12px; border: 1px solid #94a3b8; border-radius: 6px; background: #fff;
+        color: #172033; font: inherit; cursor: pointer; }
+      button.primary { border-color: #2563eb; background: #2563eb; color: #fff; }
+      button:focus-visible, input:focus-visible { outline: 2px solid #2563eb; outline-offset: 2px; }
+    `;
+
+    const dialog = document.createElement('section');
+    dialog.setAttribute('role', 'dialog');
+    dialog.setAttribute('aria-label', '命令行登录码');
+    const title = document.createElement('h2');
+    title.textContent = '命令行登录码';
+    const label = document.createElement('label');
+    label.textContent = '登录码';
+    const field = document.createElement('input');
+    field.type = 'text';
+    field.readOnly = true;
+    field.value = code;
+    field.setAttribute('aria-label', '命令行登录码');
+    label.appendChild(field);
+    const description = document.createElement('p');
+    description.textContent = '在命令行粘贴这段登录码，几分钟内有效；本页不会用它登录游戏';
+    const footer = document.createElement('footer');
+    const copy = document.createElement('button');
+    copy.type = 'button';
+    copy.className = 'primary';
+    copy.textContent = '复制';
+    copy.addEventListener('click', async () => {
+      try {
+        if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) throw new Error('clipboard unavailable');
+        await navigator.clipboard.writeText(code);
+        copy.textContent = '已复制';
+      } catch {
+        field.focus();
+        field.select();
+        copy.textContent = '已选中，请复制';
+      }
+    });
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.textContent = '关闭';
+    close.addEventListener('click', () => host.remove());
+    footer.appendChild(copy);
+    footer.appendChild(close);
+    dialog.appendChild(title);
+    dialog.appendChild(label);
+    dialog.appendChild(description);
+    dialog.appendChild(footer);
+    shadow.appendChild(style);
+    shadow.appendChild(dialog);
+    let mounted = false;
+    let observer;
+    const mount = () => {
+      const root = document.documentElement || document.body;
+      if (!root || mounted) return;
+      mounted = true;
+      observer?.disconnect();
+      document.removeEventListener('DOMContentLoaded', mount);
+      root.appendChild(host);
+    };
+
+    mount();
+    if (!mounted) {
+      document.addEventListener('DOMContentLoaded', mount, { once: true });
+      if (typeof MutationObserver === 'function') {
+        observer = new MutationObserver(mount);
+        observer.observe(document, { childList: true, subtree: true });
+      }
+    }
+  }
+
+  function finishPendingLogin(ticket) {
+    if (!ticket) return false;
+    let pending;
+    try {
+      pending = JSON.parse(sessionStorage.getItem(storageKey));
+    } catch {
+      return false;
+    }
+    const age = typeof pending?.at === 'number' ? Date.now() - pending.at : NaN;
+    const fresh = Number.isFinite(age) && age >= 0 && age < maxAge;
+    if (pending?.mode === 'code') {
+      replaceAddressInSearchAndHash('ticket', 'tl-cli');
+      sessionStorage.removeItem(storageKey);
+      if (fresh) showLoginCode(location.host + ':' + ticket);
+      return true;
+    }
+    if (!fresh || !Number.isInteger(pending?.port) || pending.port < 1024 || pending.port > 65535) return false;
+    history.replaceState({}, document.title, location.pathname + '#/login');
+    sessionStorage.removeItem(storageKey);
+    location.replace(`http://127.0.0.1:${pending.port}/linuxdo?ticket=${encodeURIComponent(ticket)}`);
+    return true;
+  }
+
+  if (finishPendingLogin(handoffParam('ticket'))) return;
+
+  const rawCli = handoffParam('tl-cli');
+  if (rawCli === 'code') {
+    if (confirm('命令行版 TL挂机助手 请求用 linux.do 登录，并在本页显示登录码。继续吗？')) {
+      sessionStorage.setItem(storageKey, JSON.stringify({ mode: 'code', at: Date.now() }));
+      location.replace('/api/auth/linuxdo');
+    } else {
+      replaceAddressInSearchAndHash('tl-cli');
+    }
+    return;
+  }
+
+  const port = /^\d+$/.test(rawCli) ? Number(rawCli) : NaN;
+  if (Number.isInteger(port) && port >= 1024 && port <= 65535) {
+    if (confirm(`命令行版 TL挂机助手 请求用 linux.do 登录这个站点，并把登录信息交给本机端口 ${port}。继续吗？`)) {
+      sessionStorage.setItem(storageKey, JSON.stringify({ port, at: Date.now() }));
+      location.replace('/api/auth/linuxdo');
+    } else {
+      replaceAddressInSearchAndHash('tl-cli');
+    }
+  }
+})();
+
   const TLUpdates = (() => {
     const HOUR = 60 * 60 * 1000,
       IMPORTANT = '【重要】',
@@ -11063,12 +11541,15 @@
       const id = Number((url.match(/^https:\/\/(?:update\.)?greasyfork\.org\/(?:[\w-]+\/)?scripts\/(\d+)/) || [])[1]) || 0;
       return { url, greasyFork: id > 0, greasyForkId: id };
     }
-    const valid = (v) => typeof v === 'string' && /^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(v);
+    const valid = (v) => typeof v === 'string' && /^\d+(?:\.\d+)*$/.test(v);
     function compare(left, right) {
       if (!valid(left) || !valid(right)) throw new Error('版本格式无法识别');
-      const a = left.split('.').map(Number),
-        b = right.split('.').map(Number);
-      for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return Math.sign(a[i] - b[i]);
+      const a = left.split('.').map(BigInt),
+        b = right.split('.').map(BigInt);
+      for (let i = 0; i < Math.max(a.length, b.length); i++) {
+        const lhs = a[i] ?? 0n, rhs = b[i] ?? 0n;
+        if (lhs !== rhs) return lhs > rhs ? 1 : -1;
+      }
       return 0;
     }
     function parseNotes(body) {
@@ -11129,7 +11610,7 @@
           dialog: order >= 0 && important && cache.dialogVersion !== cache.version && cache.dismissedVersion !== cache.version,
           notes: cache.notes || null,
           error: cache.error || this.localError,
-          dismissed: cache.dismissedVersion === cache.version,
+          dismissed: valid(cache.version) && cache.dismissedVersion === cache.version,
           page: PAGE,
           greasyForkPage: greasyForkPage(this.source.greasyForkId || GREASYFORK_ID),
           installUrl: this.source.url || INSTALL,
@@ -11164,6 +11645,10 @@
         if (valid(cache.version) && (version === undefined || version === cache.version))
           TLRuntime.writeStorage(KEY, { ...cache, dialogVersion: cache.version });
         this.onChange();
+      }
+      // Whether a reload is due to start a newer installed version.
+      applyDue(now) {
+        return shouldApply(TLRuntime.readStorage(KEY, {}), this.currentVersion, now);
       }
       markApply(now) {
         const cache = TLRuntime.readStorage(KEY, {});
@@ -11211,9 +11696,12 @@
             let data;
             try { data = await response.json(); }
             catch { throw new Error('GitHub 版本信息格式异常'); }
-            if (!data || typeof data.tag_name !== 'string' ||
-              !/^v\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(data.tag_name) ||
-              data.draft === true || data.prerelease === true ||
+            if (typeof data?.tag_name !== 'string' || !data.tag_name.startsWith('v') || !valid(data.tag_name.slice(1))) {
+              next.version = null;
+              next.notes = null;
+              return;
+            }
+            if (data.draft === true || data.prerelease === true ||
               typeof data.html_url !== 'string' || !data.html_url.startsWith(PAGE + '/'))
               throw new Error('GitHub 版本信息格式异常');
             next.version = data.tag_name.slice(1);
@@ -11235,7 +11723,6 @@
     return { Checker, compare, parseNotes, importantItems, noteItem, shouldApply, installSource, greasyForkPage, IMPORTANT, HOUR, KEY, PAGE, INSTALL, GREASYFORK_ID };
   })();
 
-  ('use strict');
   const TLPanel = (() => {
     const esc = (v) =>
       String(v ?? '').replace(
@@ -11702,6 +12189,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
           const b = e.target.closest('button');
           if (!b) return;
           const action = b.dataset.action;
+          if (action === 'cliLoginCode') { location.href = '/?tl-cli=code'; return; }
           if (action === 'tradeTab' || action === 'tradeSelect') {
             this.selectTrade(action, b);
             return;
@@ -12589,6 +13077,14 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
       buildPage(status, s) {
         const f = (l, p, o) => this.field(l, p, o);
         const g = (title, content, first = false, options = {}) => this.sectionHTML(title, content, first, options);
+        const hasHandoffParameter = (value) => /(?:^|[?&])(?:tl-cli|ticket)(?:=|&|$)/u.test(String(value || ''));
+        const hashQuery = typeof location === 'undefined' ? '' : (location.hash || '').split('?').slice(1).join('?');
+        const loginHandoff = typeof location !== 'undefined' &&
+          (hasHandoffParameter(location.search) || hasHandoffParameter(hashQuery)) ||
+          typeof document !== 'undefined' && typeof document.querySelector === 'function' &&
+          Boolean(document.querySelector('[data-tl-cli-login-code]'));
+        const loginCodeButton = loginHandoff ? '' :
+          '<button type="button" class="btn" data-action="cliLoginCode">命令行登录码</button>';
         let html = '';
         if (this.section === 'stats') {
           html = this.statsHTML(status.stats, s?.maps, status);
@@ -12910,7 +13406,8 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             g('配置', this.help(HELP.json) + '<input class="config-file" type="file" accept=".json" hidden>' +
             '<div class="info-bar tone-err" role="alert"><span aria-hidden="true">!</span><span class="error"></span></div><div class="actions">' +
             [['importConfig', '导入配置文件'], ['export', '导出精简配置'], ['exportFull', '导出全量配置'], ['reset', '重置配置'], ['diagnostics', '导出诊断']]
-              .map(([action, label]) => '<button type="button" class="btn" data-action="' + action + '">' + label + '</button>').join('') + '</div>') +
+              .map(([action, label]) => '<button type="button" class="btn" data-action="' + action + '">' + label + '</button>').join('') +
+            loginCodeButton + '</div>') +
             g('浏览器数据库', f('使用浏览器数据库保存日志', 'storage.indexedDB') +
             '<div class="database-data">' + this.databaseHTML() + '</div><button type="button" class="btn" data-action="clearDatabase">清理数据库</button>') +
             g('伪装', f('开启伪装', 'disguise.enabled') +
@@ -14020,14 +14517,14 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
     window.top === window
   ) {
     if (window.__TL_AUTOPILOT_INSTALLED__) {
-      TLRuntime.showConflictNotice(window, document);
+      TLPage.showConflictNotice(window, document);
       return;
     }
     window.__TL_AUTOPILOT_INSTALLED__ = true;
     const controller = new TLRuntime.Controller();
     controller.updates = new TLUpdates.Checker(controller);
     const panel = new TLPanel.Panel(controller);
-    controller.filler = new TLRuntime.Filler(controller);
+    controller.filler = new TLPage.Filler(controller);
     controller.filler.start();
     controller.updates.onChange = () => controller.paint();
     controller.updates.start();
