@@ -13,12 +13,14 @@ import { createSupervisor, workerError } from './supervisor.mjs';
 import { normalizeConfigImportPath } from './config-import.mjs';
 import { spawnAccountWorker } from './worker-entry.mjs';
 import { runClient } from './client.mjs';
+import { configImportDisclosure } from './ui-overlays.mjs';
 
 const cliVersion = typeof __TL_CLI_VERSION__ === 'undefined'
   ? JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')).version || '0.0.0'
   : __TL_CLI_VERSION__;
 const sites = new Set(['tl', 'tl2', 'tl3']);
-const optionNames = ['help', 'version', 'site', 'username', 'name', 'yes', 'purge', 'autostart', 'relogin-after', 'linuxdo', 'no-browser'];
+const optionNames = ['help', 'version', 'site', 'username', 'name', 'yes', 'purge', 'autostart', 'relogin-after', 'linuxdo',
+  'no-browser', 'preview', 'overwrite-settings', 'overwrite-records'];
 
 export function helpText() {
   return `TL挂机助手 CLI ${cliVersion}
@@ -28,7 +30,7 @@ export function helpText() {
   tl accounts list
   tl accounts add [--site tl|tl2|tl3] [--username 账号] [--name 显示名] [--relogin-after 分钟]
   tl accounts add --linuxdo [--site tl|tl2|tl3] [--name 显示名] [--no-browser]
-  tl accounts import <名称|id> <file>
+  tl accounts import <名称|id> <file> [--preview] [--overwrite-settings 角色ID,...] [--overwrite-records 角色ID,...]
   tl accounts set <名称|id> [--name 显示名] [--autostart on|off] [--relogin-after 分钟]
   tl accounts remove <名称|id> [--yes] [--purge]
   tl run [名称|id ...]
@@ -56,6 +58,9 @@ function parseCommandLine(args) {
         'relogin-after': { type: 'string' },
         linuxdo: { type: 'boolean' },
         'no-browser': { type: 'boolean' },
+        preview: { type: 'boolean' },
+        'overwrite-settings': { type: 'string' },
+        'overwrite-records': { type: 'string' },
       },
     });
   } catch (error) {
@@ -177,6 +182,7 @@ async function askHidden(query, input, output) {
 
 async function collectAccountInput(values, io) {
   const { stdin, stderr } = io;
+  const site = (values.site ?? 'tl').trim().toLowerCase();
   if (!stdin.isTTY) {
     const lines = await readInputLines(stdin);
     let index = 0;
@@ -187,7 +193,6 @@ async function collectAccountInput(values, io) {
       if (!required) return '';
       throw new Error(`缺少${label.replace(/[：:]\s*$/, '')}输入`);
     };
-    const site = read('站点（tl/tl2/tl3）：', values.site, true).trim().toLowerCase();
     const username = read('账号：', values.username, true).trim();
     const password = read('密码：', undefined, true);
     const name = read('显示名（可留空）：', values.name, false).trim();
@@ -195,7 +200,6 @@ async function collectAccountInput(values, io) {
     return { site, username, password, name };
   }
 
-  const site = (values.site ?? await askVisible('站点（tl/tl2/tl3）：', stdin, io.stdout)).trim().toLowerCase();
   const username = (values.username ?? await askVisible('账号：', stdin, io.stdout)).trim();
   const password = await askHidden('密码：', stdin, io.stdout);
   const name = (values.name ?? await askVisible('显示名（可留空）：', stdin, io.stdout)).trim();
@@ -318,26 +322,11 @@ async function removeAccountCommand(home, positionals, values, io) {
   io.stdout.write(`已移除账号 ${accountLabel(account)}${values.purge ? '及其本地数据' : ''}\n`);
 }
 
-async function importAccountCommand(home, positionals, values, io, spawnImportWorker) {
-  rejectUnexpectedOptions(values, new Set());
-  if (positionals.length !== 2) throw new Error('用法：tl accounts import <名称|id> <file>');
-  const [selector, rawFilePath] = positionals;
-  const filePath = normalizeConfigImportPath(rawFilePath);
-  const account = await findAccount(home, selector);
-  if (!account) throw new Error(`找不到账号：${selector}`);
-
-  let file;
-  try {
-    file = readFileSync(filePath, 'utf8');
-  } catch (error) {
-    throw new Error(`读取配置文件失败：${error.message}`, { cause: error });
-  }
-
+async function runImportOnlyWorker(spawnImportWorker, account, home, importOnly) {
   const worker = spawnImportWorker({ workerData: {
-    account, home, requireRegisteredAccount: true,
-    importOnly: { file, overwriteSettings: true, sourceFileName: path.basename(filePath) },
+    account, home, requireRegisteredAccount: true, importOnly,
   } });
-  const result = await new Promise((resolve, reject) => {
+  return new Promise((resolve, reject) => {
     let settled = false;
     const finish = (error, value) => {
       if (settled) return;
@@ -360,7 +349,87 @@ async function importAccountCommand(home, positionals, values, io, spawnImportWo
       if (!settled) finish(new Error(`配置导入工作线程退出（代码 ${code}）`));
     });
   });
+}
 
+function parseRoleChoiceOption(value, optionName) {
+  if (value === undefined) return [];
+  const parts = String(value).split(',').map((part) => part.trim());
+  const roles = parts.map((part) => {
+    const role = Number(part);
+    if (!/^\d+$/.test(part) || !Number.isSafeInteger(role) || role <= 0)
+      throw new Error(`${optionName} 必须是逗号分隔的正整数角色 ID`);
+    return role;
+  });
+  return [...new Set(roles)];
+}
+
+function validateImportChoices(preview, choices) {
+  const rolePreviews = new Map((preview.rolePreviews || []).map((entry) => [Number(entry.role), entry]));
+  for (const [kind, optionName, conflictField] of [
+    ['settings', '--overwrite-settings', 'settingsConflict'],
+    ['records', '--overwrite-records', 'recordConflict'],
+  ]) {
+    for (const role of choices[kind]) {
+      const entry = rolePreviews.get(role);
+      if (!entry || !entry[conflictField])
+        throw new Error(`${optionName} 角色 ${role} 在文件中没有对应冲突`);
+    }
+  }
+}
+
+async function importAccountCommand(home, positionals, values, io, spawnImportWorker) {
+  rejectUnexpectedOptions(values, new Set(['preview', 'overwrite-settings', 'overwrite-records']));
+  if (positionals.length !== 2) throw new Error('用法：tl accounts import <名称|id> <file> [--preview] [--overwrite-settings 角色ID,...] [--overwrite-records 角色ID,...]');
+  const [selector, rawFilePath] = positionals;
+  const filePath = normalizeConfigImportPath(rawFilePath);
+  const account = await findAccount(home, selector);
+  if (!account) throw new Error(`找不到账号：${selector}`);
+  let file;
+  try {
+    file = readFileSync(filePath, 'utf8');
+  } catch (error) {
+    throw new Error(`读取配置文件失败：${error.message}`, { cause: error });
+  }
+
+  const requestedChoices = {
+    settings: parseRoleChoiceOption(values['overwrite-settings'], '--overwrite-settings'),
+    records: parseRoleChoiceOption(values['overwrite-records'], '--overwrite-records'),
+  };
+  const hasChoices = requestedChoices.settings.length > 0 || requestedChoices.records.length > 0;
+  if (!values.preview && !hasChoices) {
+    const result = await runImportOnlyWorker(spawnImportWorker, account, home, {
+      file, choices: { settings: [], records: [] }, sourceFileName: path.basename(filePath),
+    });
+    if (result?.targetSettingsAvailable === false) io.stdout.write('文件未包含目标角色的设置，已保留本地设置。\n');
+    io.stdout.write(`${result?.reloading ? '已导入全量配置' : '已导入配置'}：${accountLabel(account)}\n`);
+    return;
+  }
+
+  const preview = await runImportOnlyWorker(spawnImportWorker, account, home, {
+    file, previewOnly: true, sourceFileName: path.basename(filePath),
+  });
+  const fullImport = preview.format === '全量配置';
+  if (!fullImport && (requestedChoices.settings.length || requestedChoices.records.length))
+    throw new Error('--overwrite-settings 和 --overwrite-records 仅适用于全量配置');
+  validateImportChoices(preview, requestedChoices);
+
+  if (values.preview) {
+    const disclosure = configImportDisclosure(preview, path.basename(filePath), accountLabel(account), requestedChoices);
+    io.stdout.write(`${disclosure.lines.join('\n')}\n`);
+    return;
+  }
+
+  if (requestedChoices.settings.length || requestedChoices.records.length) {
+    const disclosure = configImportDisclosure(preview, path.basename(filePath), accountLabel(account), requestedChoices);
+    io.stdout.write(`${disclosure.lines.join('\n')}\n`);
+  }
+
+  const result = await runImportOnlyWorker(spawnImportWorker, account, home, {
+    file, choices: fullImport ? requestedChoices : undefined,
+    sourceFileName: path.basename(filePath),
+  });
+
+  if (result?.targetSettingsAvailable === false) io.stdout.write('文件未包含目标角色的设置，已保留本地设置。\n');
   io.stdout.write(`${result?.reloading ? '已导入全量配置' : '已导入配置'}：${accountLabel(account)}\n`);
 }
 

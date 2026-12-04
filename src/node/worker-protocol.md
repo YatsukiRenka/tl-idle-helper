@@ -36,13 +36,13 @@ Send `{ type: 'command', id, name, args }` with a unique `id` for each pending c
 | `getConfig`, `exportConfig` | | Current plain configuration object |
 | `setConfig` | `config` | Normalized saved configuration |
 | `exportFull` | | Userscript-compatible `tl-autopilot-full` object |
-| `previewConfigImport` | `file` as JSON text or an object | Format, source site and roles, verified target site and role, settings and record changes, and log scope. Storage stays read-only. |
-| `importConfig` | `file` as JSON text or an object. Optional `choices: { settings, records }` selects full-import overwrites by role ID. `overwriteSettings` selects matching settings when `choices` is omitted. `sourceFileName` records provenance. Use the scope fields described below when applying a confirmed preview. | Updated compact config or `{ reloading: true }` for a full import |
+| `previewConfigImport` | `file` as JSON text or an object | Full-import role merge preview, target role when known, settings availability, effective settings changes, and record and log scope. Storage stays read-only. |
+| `importConfig` | `file` as JSON text or an object. Optional `choices: { settings, records }` selects full-import overwrites by role ID. `overwriteSettings` selects all available settings when `choices` is omitted. `sourceFileName` records provenance. `expectedTargetRoleId` rejects a compact import if the previewed target role changed. | Updated compact config or `{ reloading: true }` for a full import. If the target role is known, the full-import result includes `targetSettingsAvailable`. |
 | `quit` | | Flushes data, leaves the saved running flag alone, replies, then exits with code `0` |
 
 When a full import or online core reload needs a fresh controller, the worker flushes and exits with code `75` if enabled or `76` if paused. Supervisors restart those workers immediately and pass the corresponding `autostart` value. Unexpected exits use crash backoff, which resets after ten continuous minutes online. Exit code `77` ends the worker slot. Once the supervisor is quitting, it does not restart workers.
 
-Full imports require a verified target game role. The terminal passes `expectedTargetRoleId` from the confirmed preview and verifies the file bytes again before sending them. Set `allowOtherRoles` only after disclosing the additional same-site roles and writes. Set `allowCrossSiteSettings` only after disclosing the source and target roles. That transfer remaps the source settings onto the verified target role and keeps records and logs on the source site. Start the worker with `workerData.importOnly` for offline application. It skips connection and saved relogin scheduling.
+The tl, tl2, and tl3 domains use the same game server and role IDs. Full imports merge every role's settings, records, and logs by role ID, even before the account has loaded a role. The merge uses `transferMerge` and `transferMergeData`, preserving local data on conflicts unless selected in `choices`. When the target role is known, the preview marks that role and reports whether its settings are present. Start the worker with `workerData.importOnly` for offline application. Set `previewOnly: true` inside `importOnly` to return a preview from saved storage without saving configuration. Both offline modes skip connection and saved relogin scheduling.
 
 ## Manual play
 

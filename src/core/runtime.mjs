@@ -1941,11 +1941,12 @@ import { TLPolicy } from './policy.mjs';
     function loadRoleConfig(controller, id) {
       const panel = controller.panel, previous = controller.prefs;
       const dirty = panel?.pending && JSON.stringify(panel.pending) !== JSON.stringify(previous);
-      const own = roleConfig(id);
-      controller.configRole = id;
+      const template = P.config(readStorage(CONFIG, {}));
+      const own = template.roleConfig === 'per-role' && roleConfig(id);
+      controller.configRole = template.roleConfig === 'per-role' ? id : 0;
       if (panel?.pending) panel.dirty = dirty;
-      if (!own && readStorage(CONFIG, {})?.roleConfig === 'per-role') saveConfig(previous, id);
-      applyConfig(controller, own || previous);
+      if (!own && controller.configRole) saveConfig(template, id);
+      applyConfig(controller, own || template);
       if (!panel?.pending || dirty) return;
       panel.pending = P.clone(controller.prefs);
       panel.bodyDirty = true;
@@ -2221,7 +2222,7 @@ import { TLPolicy } from './policy.mjs';
       // A click on 装备方案 changes the gear at once, also while 托管 is paused: the stored loadout of the chosen
       // profile first, then the best gains by that profile's score, one item at a time. The tick waits meanwhile.
       async switchProfile() {
-        if (this.profileRun || !this.bridge.connected || !this.bridge.sessionReady) return;
+        if (this.reloading || this.profileRun || !this.bridge.connected || !this.bridge.sessionReady) return;
         const first = this.bridge.state();
         if (!first?.role) return;
         if (P.profileLocked(first)) { this.log('新三环或无相浮屠进行中，暂不换装', 'warning'); return; }
@@ -2233,7 +2234,7 @@ import { TLPolicy } from './policy.mjs';
         this.paint();
         try {
           for (let wait = 0; this.busy && wait < 100; wait++) await this.delay(100);
-          while (run.steps < 30) {
+          while (!this.reloading && run.steps < 30) {
             const s = this.bridge.state();
             if (!s || P.profileLocked(s)) break;
             this.updateProfile(s, Date.now());
@@ -2481,13 +2482,50 @@ import { TLPolicy } from './policy.mjs';
         this.paint();
         return this.clearLogDatabase(roleTag(this));
       }
-      async exportData(config) {
-        await this.logReady;
-        await Promise.all(Array.from(this.logBatches, batch => batch.write));
-        const queued = this.logQueue.toReversed();
-        const logs = this.logDatabaseOn ? P.logPrune([...queued, ...await this.logStore.read()], this.prefs.logs.keepDays) : [];
+      exportConfig({ requireRole = true } = {}) {
+        const role = P.num(this.bridge.character?.()?.role?.id);
+        observeRole(this, role);
+        if (requireRole && this.prefs.roleConfig === 'per-role' && !this.configRole)
+          throw new Error('请先加载游戏角色再导出按角色保存的配置');
+        return copy(this.prefs);
+      }
+      exportLogSummary() {
+        const summary = { count: 0, bytes: 0 };
+        const add = entries => {
+          const next = P.logSummary(entries);
+          summary.count += next.count;
+          summary.bytes += next.bytes;
+        };
+        const prefix = PREFIX + ':';
+        for (let index = 0; index < host.storage.length; index++) {
+          const key = host.storage.key(index);
+          if (!key?.startsWith(prefix) || !/^log(?::|$)/.test(key.slice(prefix.length))) continue;
+          const entries = readStorage(key, null);
+          if (Array.isArray(entries)) add(entries);
+        }
+        if (this.logDatabaseOn) {
+          const database = this.logDatabaseUsage || P.logSummary([]);
+          summary.count += database.count;
+          summary.bytes += database.bytes;
+          add(this.logQueue);
+          for (const batch of this.logBatches) add(batch.entries);
+        }
+        return summary;
+      }
+      async exportData({ includeLogs = true } = {}) {
+        const config = this.exportConfig({ requireRole: false });
+        const roleId = this.roleHint || this.roleId || 0, data = this.storageSnapshot();
+        let logs = [];
+        if (includeLogs) {
+          await this.logReady;
+          await Promise.all(Array.from(this.logBatches, batch => batch.write));
+          const queued = this.logQueue.toReversed();
+          logs = this.logDatabaseOn ? P.logPrune([...queued, ...await this.logStore.read()], config.logs.keepDays) : [];
+        } else {
+          for (const key of Object.keys(data)) if (/^log(?::|$)/.test(key)) delete data[key];
+        }
         return { format: 'tl-autopilot-full', formatVersion: 1, script: this.status().version,
-          exportedAt: Date.now(), host: host.site, roleId: roleTag(this), config, data: this.storageSnapshot(), logs };
+          exportedAt: Date.now(), host: host.site, roleId, config, data, logs };
       }
       // The stored keys a full export carries, without the prefix.
       storageSnapshot() {
@@ -2513,10 +2551,17 @@ import { TLPolicy } from './policy.mjs';
       // Writes the keys of a merged full import (P.transferMergeData), adds missing logs and reloads.
       async importData(data, logs) {
         if (storageBlocked || restoringData) throw new Error('全量配置已在导入');
+        const previousReload = this.reloading, written = [];
         restoringData = true;
+        this.reloading = true;
         try {
           for (const [key, value] of Object.entries(data)) {
-            if (P.transferKey(key)) host.storage.setItem(PREFIX + ':' + key, JSON.stringify(value));
+            if (!P.transferKey(key)) continue;
+            const storageKey = PREFIX + ':' + key, previous = host.storage.getItem(storageKey);
+            const next = JSON.stringify(value);
+            if (previous === next) continue;
+            host.storage.setItem(storageKey, next);
+            written.push({ storageKey, previous, next });
           }
           await this.mergeTransferLogs(logs);
           this.log('已导入全量配置');
@@ -2524,7 +2569,22 @@ import { TLPolicy } from './policy.mjs';
           saveRunning(this, this.enabled);
           storageBlocked = true;
           this.reloadPage();
-        } finally { restoringData = false; }
+        } catch (error) {
+          storageBlocked = false;
+          const failures = [];
+          for (const { storageKey, previous, next } of written.reverse()) {
+            try {
+              if (host.storage.getItem(storageKey) !== next) continue;
+              if (previous === null) host.storage.removeItem(storageKey);
+              else host.storage.setItem(storageKey, previous);
+            } catch (failure) { failures.push(failure); }
+          }
+          if (failures.length) throw new AggregateError([error, ...failures], error.message + '，部分导入数据无法恢复');
+          throw error;
+        } finally {
+          restoringData = false;
+          if (!storageBlocked) this.reloading = previousReload;
+        }
       }
       reloadPage() {
         host.reload();
@@ -2866,10 +2926,10 @@ import { TLPolicy } from './policy.mjs';
         this.paint();
         return stopped;
       }
-      updateConfig(value, { preserveData = false } = {}) {
+      updateConfig(value, { preserveData = false, roleId = this.roleId || this.roleHint || 0 } = {}) {
         const next = P.config(value), changed = next.roleConfig !== this.prefs.roleConfig;
         if (!changed) next.roleConfig = readStorage(CONFIG, {})?.roleConfig === 'per-role' ? 'per-role' : 'shared';
-        this.configRole = next.roleConfig === 'per-role' ? this.roleId || this.roleHint || 0 : 0;
+        this.configRole = next.roleConfig === 'per-role' ? roleId : 0;
         if (changed && this.configRole) saveConfig(next, 0);
         saveConfig(next, this.configRole);
         if (changed && next.roleConfig === 'shared') clearRoleConfigs();
@@ -2878,6 +2938,7 @@ import { TLPolicy } from './policy.mjs';
         return copy(this.prefs);
       }
       preview() {
+        if (this.reloading) return [];
         const s = this.bridge.state();
         if (!s) return [];
         this.setRole(P.num(s.role.id));
@@ -3061,8 +3122,15 @@ import { TLPolicy } from './policy.mjs';
       }
       // At most one 预约 a second, while the autopilot runs; the next state shows whether the queue took it.
       queueSkill(data, now = Date.now()) {
-        if (!this.enabled || !this.prefs.battle.queueSkills || now - (this.queuedSkillAt || 0) < 1000) return;
-        const id = P.queueChoice(data, this.bridge.character?.()?.characterSkills);
+        if (this.reloading || !this.enabled || now - (this.queuedSkillAt || 0) < 1000) return;
+        const character = this.bridge.character?.();
+        if (this.prefs.roleConfig === 'per-role') {
+          const role = P.num(character?.role?.id);
+          if (!Number.isSafeInteger(role) || role <= 0) return;
+          if (this.configRole !== role || this.provisionalResume) observeRole(this, role);
+        }
+        if (!this.enabled || !this.prefs.battle.queueSkills) return;
+        const id = P.queueChoice(data, character?.characterSkills);
         if (id && this.bridge.sendManual('COMBAT_QUEUE_SKILL', { skillId: id })) this.queuedSkillAt = now;
       }
       received(type, packet) {
@@ -3328,6 +3396,7 @@ import { TLPolicy } from './policy.mjs';
           this.log('查询完成：' + completed.map((a) => a.label).join('、'), 'success');
       }
       async execute(a, queryBatch = null) {
+        if (this.reloading) return;
         if (!this.acquireLease()) {
           this.reason = '此角色已在另一标签页托管';
           return;
@@ -3822,7 +3891,7 @@ import { TLPolicy } from './policy.mjs';
           this.paint();
           return;
         }
-        this.tryCloseArenaResult(now);
+        if (id || this.prefs.roleConfig !== 'per-role') this.tryCloseArenaResult(now);
         if (this.bridge.authFailed || reconnectModal || !this.bridge.connected || !this.bridge.sessionReady) {
           this.reason = this.bridge.authFailed
             ? '游戏认证失效，请在原页面重新登录'
@@ -3831,6 +3900,11 @@ import { TLPolicy } from './policy.mjs';
             : statsRole?.id ? '未接管到游戏连接（脚本启动晚于游戏，或其他脚本占用了连接），正在尝试接管；不行请刷新页面'
             : '等待游戏连接';
           this.maybeReload(now);
+          this.paint();
+          return;
+        }
+        if (!id && this.prefs.roleConfig === 'per-role') {
+          this.reason = '等待角色数据';
           this.paint();
           return;
         }

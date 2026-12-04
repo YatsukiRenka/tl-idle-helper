@@ -72,7 +72,7 @@ function isAttentionRole(role) {
   return Boolean(role?.error || role?.status?.persistenceError || ['revoked', 'failed'].includes(state) || pausedByError);
 }
 
-function orderedRoles(roles) {
+export function orderedRoles(roles) {
   return roles.map((role, index) => ({ role, index }))
     .sort((left, right) => Number(isAttentionRole(right.role)) - Number(isAttentionRole(left.role)) || left.index - right.index)
     .map(({ role }) => role);
@@ -186,6 +186,42 @@ function matchingEntries(entries, query) {
     .map(({ entry }) => entry);
 }
 
+function configImportChoiceItems(preview) {
+  return (preview.rolePreviews || []).flatMap((entry) => {
+    const items = [];
+    const settingsConflict = entry.settingsConflict ?? (entry.status === 'conflict' && entry.settings?.length > 0);
+    const recordConflict = entry.recordConflict ?? entry.recordConflicts?.length > 0;
+    if (settingsConflict) items.push({ kind: 'settings', role: Number(entry.role), fields: entry.settings || [] });
+    if (recordConflict) items.push({ kind: 'records', role: Number(entry.role), fields: entry.recordConflicts || [] });
+    return items;
+  });
+}
+
+function toggleConfigImportChoice(choices, item) {
+  const selected = choices[item.kind];
+  const roleId = Number(item.role);
+  return {
+    ...choices,
+    [item.kind]: selected.includes(roleId)
+      ? selected.filter((entry) => entry !== roleId)
+      : [...selected, roleId],
+  };
+}
+
+function configImportConfirmation(active, roles) {
+  const role = roles.find((entry) => String(entry.account?.id) === String(active.action.roleId));
+  const roleName = role ? roleLabel(role) : active.roleName;
+  const choices = active.choices || { settings: [], records: [] };
+  const disclosure = configImportDisclosure(active.preview, active.preview.fileName, roleName, choices);
+  const expectedTargetRoleId = active.preview.format === '精简配置' && active.preview.targetRoleId;
+  return {
+    type: 'confirm', title: '确认导入配置', scrollable: true,
+    text: disclosure.confirmation,
+    action: { ...active.action, args: { ...active.action.args, choices,
+      ...(expectedTargetRoleId ? { expectedTargetRoleId } : {}) } },
+  };
+}
+
 function isPrintable(input) {
   return Boolean(input) && !/[\u0000-\u001f\u007f]/u.test(input);
 }
@@ -231,7 +267,7 @@ function ScreenContent({ screen, model, status, params, roleId, overlayOpen, col
     onRequestImport=${onRequestImport} />`;
 }
 
-function Roster({ roles, selectedRoleId, onSelectRole, onAdd, rows, columns, wide }) {
+function Roster({ roles, selectedRoleId, onSelectRole, onAdd, onAccountMenu, rows, columns, wide }) {
   const active = roles.findIndex((role) => String(role.account?.id) === String(selectedRoleId));
   const [pending, setPending] = React.useState(null);
   const cursor = pending?.roleId === selectedRoleId ? Math.min(pending.index, roles.length) : Math.max(0, active);
@@ -241,7 +277,18 @@ function Roster({ roles, selectedRoleId, onSelectRole, onAdd, rows, columns, wid
     if (index === roles.length) onAdd();
     else onSelectRole(roles[index].account.id);
   };
+  const openMenu = (index) => {
+    const role = roles[index];
+    if (!role) return;
+    select(index);
+    onSelectRole(role.account.id);
+    onAccountMenu(role.account);
+  };
   const focused = useFocusZone('roster', { order: -1000, onKey: (_input, key) => {
+    if (key.contextMenu || (key.shift && key.f10) || String(_input ?? '').toLowerCase() === 'm') {
+      openMenu(cursor);
+      return true;
+    }
     const next = listMove(cursor, roles.length + 1, key, Math.max(1, rows - 4));
     if (next !== undefined) select(next);
     else if (key.return) activate(cursor);
@@ -258,7 +305,8 @@ function Roster({ roles, selectedRoleId, onSelectRole, onAdd, rows, columns, wid
   const add = { id: 'add-account', index: roles.length, text: '+ 添加账号', color: 'green', hint: '添加账号' };
   const row = ({ id, index, hint, text, color }, width) => html`<${Selectable} key=${id} zone="roster" width=${width}
     selected=${focused && index === cursor} active=${index === active} color=${color} hint=${hint}
-    onClick=${() => activate(index)} flexShrink=${0}>${text}</${Selectable}>`;
+    onClick=${() => activate(index)} onRightClick=${index < roles.length ? () => openMenu(index) : undefined}
+    flexShrink=${0}>${text}</${Selectable}>`;
   const title = `角色${roles.length ? ` ${active + 1}/${roles.length}` : ''}`;
   if (wide) return html`<${Panel} title=${title} zone="roster" columns=${columns} rows=${rows} omitRight>
     <${MouseTarget} flexDirection="column" flexGrow=${1} onWheel=${scroll}>
@@ -341,6 +389,7 @@ export function ClientApp({
   onAction = async () => ({ ok: false, message: '操作不可用' }),
   onCommand = async () => ({ ok: false, message: '指令不可用' }),
   onAddAccount = async () => { throw new Error('添加账号不可用'); },
+  onRemoveAccount = async () => { throw new Error('删除账号不可用'); },
   onQuit = () => {},
   mouse,
 }) {
@@ -504,6 +553,48 @@ export function ClientApp({
       busy: false, error: '', address: '', controller });
   }, [closeOverlay, setOverlay]);
 
+  const openRemoveAccount = React.useCallback((account) => {
+    if (account?.id == null) return;
+    setOverlay({
+      type: 'removeAccount',
+      account: {
+        id: account.id,
+        name: account.name || '',
+        site: account.site || '',
+        username: account.username || '',
+      },
+      purge: false,
+      focus: 'confirm',
+      busy: false,
+      error: '',
+      token: `${Date.now()}-${Math.random()}`,
+    });
+  }, [setOverlay]);
+
+  const openRosterMenu = React.useCallback((account) => {
+    openRowMenu([{ key: 'd', label: '删除账号', run: () => openRemoveAccount(account) }]);
+  }, [openRemoveAccount, openRowMenu]);
+
+  const submitRemoveAccount = React.useCallback(async () => {
+    const active = overlayRef.current;
+    if (active?.type !== 'removeAccount' || active.busy || active.completed) return;
+    setOverlay({ ...active, busy: true, error: '' });
+    try {
+      await onRemoveAccount(active.account.id, { purge: active.purge });
+      if (overlayRef.current?.type !== 'removeAccount' || overlayRef.current.token !== active.token) return;
+      closeOverlay();
+      focus.context.requestFocus('roster');
+      toast(`已删除账号 ${active.account.name || active.account.username || active.account.id}`);
+    } catch (error) {
+      const latest = overlayRef.current;
+      if (latest?.type === 'removeAccount' && latest.token === active.token) {
+        const completed = error?.code === 'ACCOUNT_REMOVED_WITH_BACKUP';
+        if (completed) focus.context.requestFocus('roster');
+        setOverlay({ ...latest, completed, busy: false, error: sanitizeError(error) });
+      }
+    }
+  }, [closeOverlay, focus.context.requestFocus, onRemoveAccount, setOverlay, toast]);
+
   const sendAction = React.useCallback(async (action) => {
     if (!action.keepOverlay) closeOverlay();
     const targetRoleId = action.roleId ?? roleIdRef.current;
@@ -590,8 +681,11 @@ export function ClientApp({
       { id: 'toggle-log', kind: 'button', label: logVisible ? '隐藏日志' : '显示日志', key: 'Ctrl+L' },
       ...pageEntries, ...entries,
       ...(roleId == null ? [] : [{ id: 'import-config', kind: 'button', label: '导入配置', key: '' }]),
+      ...(roleId == null ? [] : [{
+        id: 'remove-account', kind: 'button', label: `删除账号 ${roleLabel(selectedRole)}`, key: '',
+      }]),
     ];
-  }, [buttons, logVisible, roleId]);
+  }, [buttons, logVisible, roleId, selectedRole]);
 
   const openPalette = React.useCallback(() => {
     const allEntries = allPaletteEntries();
@@ -603,8 +697,8 @@ export function ClientApp({
   const openHelp = React.useCallback(() => {
     closeOverlay();
     setOverlay({ type: 'help', screenLabel: SCREEN_TABS.find((tab) => tab.id === activeTab)?.label || '战斗',
-      actions: screenHints });
-  }, [activeTab, closeOverlay, screenHints, setOverlay]);
+      actions: screenHints, rosterFocused: focus.context.focused === 'roster' });
+  }, [activeTab, closeOverlay, focus.context.focused, screenHints, setOverlay]);
 
   const submitInput = React.useCallback(() => {
     const active = overlayRef.current;
@@ -736,6 +830,8 @@ export function ClientApp({
         else toast('目标已变化，请重新选择', 'warning');
       } else if (selected.id === 'import-config') {
         beginConfigImport(active.roleId);
+      } else if (selected.id === 'remove-account') {
+        openRemoveAccount(selectedRole?.account);
       } else {
         closeOverlay();
         const latest = buttons.find((button) => button.binding === selected.id);
@@ -837,6 +933,27 @@ export function ClientApp({
     if (!active) return false;
     if (active.type === 'palette') return handlePaletteKey(input, key);
     if (active.type === 'addAccount') return handleAccountKey(input, key);
+    if (active.type === 'removeAccount') {
+      if (active.busy) return true;
+      if (active.completed) {
+        if (key.return) closeOverlay();
+        return true;
+      }
+      if (key.tab || key.upArrow || key.downArrow || key.leftArrow || key.rightArrow) {
+        const choices = ['purge', 'confirm', 'cancel'];
+        const current = choices.indexOf(active.focus);
+        const direction = key.shift || key.leftArrow || key.upArrow ? -1 : 1;
+        const next = (current + direction + choices.length) % choices.length;
+        setOverlay({ ...active, focus: choices[next] });
+      } else if (input === ' ' || input.toLowerCase() === 'p') {
+        setOverlay({ ...active, purge: !active.purge, focus: 'purge' });
+      } else if (key.return) {
+        if (active.focus === 'purge') setOverlay({ ...active, purge: !active.purge });
+        else if (active.focus === 'cancel') closeOverlay();
+        else void submitRemoveAccount();
+      }
+      return true;
+    }
     if (active.type === 'confirm') {
       if (active.scrollable && (key.upArrow || key.downArrow || key.pageUp || key.pageDown)) {
         const step = key.pageUp || key.pageDown ? 8 : 1;
@@ -857,6 +974,35 @@ export function ClientApp({
       }
       return true;
     }
+    if (active.type === 'configChoices') {
+      if (key.escape) {
+        setOverlay({ type: 'configPreview', action: active.action, preview: active.preview,
+          roleName: active.roleName, choices: active.choices });
+      } else if (active.focus === 'actions') {
+        if (key.tab) setOverlay({ ...active, focus: 'list' });
+        else if (key.leftArrow || key.rightArrow) setOverlay({ ...active, actionSelected: active.actionSelected ? 0 : 1 });
+        else if (key.return) {
+          if (active.actionSelected === 0) setOverlay(configImportConfirmation(active, roles));
+          else setOverlay({ type: 'configPreview', action: active.action, preview: active.preview,
+            roleName: active.roleName, choices: active.choices });
+        }
+      } else if (key.tab) {
+        setOverlay({ ...active, focus: 'actions' });
+      } else if (key.upArrow || key.downArrow || key.pageUp || key.pageDown) {
+        const visibleRows = Math.max(1, rows - 9);
+        const selected = listMove(active.selected, active.items.length, key, visibleRows);
+        if (selected !== undefined) {
+          let offset = active.offset || 0;
+          if (selected < offset) offset = selected;
+          else if (selected >= offset + visibleRows) offset = selected - visibleRows + 1;
+          setOverlay({ ...active, selected, offset });
+        }
+      } else if (key.return || input === ' ') {
+        const choices = toggleConfigImportChoice(active.choices, active.items[active.selected]);
+        setOverlay({ ...active, choices });
+      }
+      return true;
+    }
     if (active.type === 'configPreview') {
       if (key.escape) {
         closeOverlay();
@@ -865,18 +1011,14 @@ export function ClientApp({
         const direction = key.upArrow || key.pageUp ? -1 : 1;
         setOverlay({ ...active, offset: Math.max(0, (active.offset || 0) + direction * step) });
       } else if (key.return) {
-        if (active.preview.scopeMatches === false) return true;
-        const role = roles.find((entry) => String(entry.account?.id) === String(active.action.roleId));
-        const roleName = role ? roleLabel(role) : active.roleName;
-        const disclosure = configImportDisclosure(active.preview, active.preview.fileName, roleName);
-        setOverlay({
-          type: 'confirm', title: '确认导入配置', scrollable: true,
-          text: disclosure.confirmation,
-          action: { ...active.action, args: { ...active.action.args,
-            allowCrossSiteSettings: Boolean(active.preview.crossSite),
-            allowOtherRoles: !active.preview.crossSite,
-            expectedTargetRoleId: active.preview.targetRoleId } },
-        });
+        const items = configImportChoiceItems(active.preview);
+        if (items.length) {
+          setOverlay({ type: 'configChoices', action: active.action, preview: active.preview,
+            roleName: active.roleName, items, choices: active.choices || { settings: [], records: [] },
+            selected: 0, offset: 0, focus: 'list', actionSelected: 0 });
+        } else {
+          setOverlay(configImportConfirmation(active, roles));
+        }
       }
       return true;
     }
@@ -931,6 +1073,7 @@ export function ClientApp({
   };
 
   const handleKey = (input, key) => {
+    if (overlayRef.current?.type === 'removeAccount' && overlayRef.current.busy) return;
     const control = key.ctrl ? input.toLowerCase() : '';
     if (control === 'l') {
       toggleLog();
@@ -957,6 +1100,7 @@ export function ClientApp({
     const activeOverlay = overlayRef.current;
     const editingText = activeOverlay
       ? activeOverlay.type === 'input' || activeOverlay.type === 'addAccount' ||
+        activeOverlay.type === 'removeAccount' ||
         (activeOverlay.type === 'palette' && activeOverlay.focus === 'query')
       : focus.focused?.editing;
     if (!editingText && !key.meta && !key.ctrl) {
@@ -993,6 +1137,11 @@ export function ClientApp({
       return;
     }
     const zoneHandler = focus.focused?.handler.current;
+    if (focus.context.focused === 'roster' &&
+        (key.contextMenu || (key.shift && key.f10) || String(input ?? '').toLowerCase() === 'm')) {
+      zoneHandler?.(input, key);
+      return;
+    }
     if (focus.focused?.editing && !key.ctrl && !key.meta) {
       if (zoneHandler?.(input, key) || !key.escape) return;
     }
@@ -1145,6 +1294,25 @@ export function ClientApp({
     } else if (active?.type === 'confirm') {
       setOverlay({ ...active, selected: index });
       handleOverlayKey('', { return: true });
+    } else if (active?.type === 'removeAccount' && !active.busy) {
+      if (index === 'purge') {
+        setOverlay({ ...active, purge: !active.purge, focus: 'purge' });
+      } else if (index === 'confirm') {
+        setOverlay({ ...active, focus: 'confirm' });
+        void submitRemoveAccount();
+      } else if (index === 'cancel') {
+        closeOverlay();
+      }
+    } else if (active?.type === 'configChoices') {
+      if (typeof index === 'number') {
+        setOverlay({ ...active, selected: index,
+          choices: toggleConfigImportChoice(active.choices, active.items[index]) });
+      } else if (index === 'continue') {
+        setOverlay(configImportConfirmation(active, roles));
+      } else if (index === 'back') {
+        setOverlay({ type: 'configPreview', action: active.action, preview: active.preview,
+          roleName: active.roleName, choices: active.choices });
+      }
     } else if (active?.type === 'configPreview') {
       handleOverlayKey('', index === 0 ? { return: true } : { escape: true });
     }
@@ -1173,7 +1341,8 @@ export function ClientApp({
       <${ToastLine} toast=${toasts.at(-1)} columns=${columns} />
       <${Box} flexDirection=${wide ? 'row' : 'column'} height=${bodyRows} flexShrink=${0}>
         <${Roster} roles=${roles} selectedRoleId=${roleId} rows=${wide ? bodyRows : 2} wide=${wide}
-          columns=${wide ? ROSTER_WIDTH : columns} onSelectRole=${selectRole} onAdd=${showAddAccount} />
+          columns=${wide ? ROSTER_WIDTH : columns} onSelectRole=${selectRole} onAdd=${showAddAccount}
+          onAccountMenu=${openRosterMenu} />
         <${Box} flexDirection="column" width=${screenColumns}>
           <${ScreenTabs} active=${activeTab} columns=${screenColumns} onNavigate=${openTab} joinTop=${!wide} />
           <${Box} flexDirection="column" height=${overlayRows} flexShrink=${0} overflow="hidden">

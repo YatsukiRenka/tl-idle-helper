@@ -571,13 +571,12 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             this.rememberPage();
             this.requestBody();
           } else if (action === 'reset') this.previewTransfer({ kind: 'reset', config: TLPolicy.DEFAULTS });
-          else if (action === 'export') this.download('天龙托管配置.json', this.pending);
+          else if (action === 'export') {
+            try { this.download('天龙托管配置.json', this.controller.exportConfig()); }
+            catch (error) { this.transferError('导出失败：' + error.message); }
+          }
           else if (action === 'exportFull') {
-            try {
-              const file = await this.controller.exportData(TLPolicy.clone(this.controller.prefs));
-              const stamp = TLRuntime.day(new Date(file.exportedAt)).replaceAll('-', '');
-              this.download('天龙托管全量配置-' + file.host.replaceAll(':', '_') + '-' + stamp + '.json', file);
-            } catch (error) { this.transferError('导出失败：' + error.message); }
+            await this.previewFullExport();
           }
           else if (action === 'diagnostics')
             this.download('天龙托管诊断.json', this.controller.status());
@@ -818,6 +817,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         const pages = groups.flatMap(([, , items]) => items.map(([id]) => id));
         this.panelState = { page: pages.includes(saved?.page) ? saved.page : 'status', last: {}, sections: {},
           theme: saved?.theme === 'dark' ? 'dark' : 'light',
+          includeLogs: saved?.includeLogs === true,
           range: ['recent', 'previous', 'today', 'day24'].includes(saved?.range) ? saved.range : 'recent',
           metric: ['exp', 'net', 'kills'].includes(saved?.metric) ? saved.metric : 'exp' };
         for (const [id, , items] of groups)
@@ -1204,47 +1204,72 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         const status = this.controller.status(), prefs = this.controller.prefs;
         if (!this.index || this.indexPending !== this.pending || this.indexRole !== status.role?.id)
           this.buildIndex(status, this.controller.bridge.state());
-        const role = status.role?.id ?? this.controller.roleId ?? this.controller.roleHint ?? 0;
+        const role = TLPolicy.num(status.role?.id || this.controller.roleId || this.controller.roleHint);
         this.transferError('');
         this.hideUpdateDialog();
         this.transfer = file;
         file.role = role;
-        let changes;
-        if (file.kind === 'full') file.local = this.controller.storageSnapshot();
-        else {
+        let detail;
+        if (file.kind === 'full') {
+          file.local = this.controller.storageSnapshot();
+          const plan = TLPolicy.transferMerge(file.local, file, role);
+          const current = plan.roles.find(entry => entry.current);
+          detail = role && !current?.after
+            ? this.infoBar('文件没有角色 ' + role + ' 的设置，当前设置保持不变，不导入默认策略。', 'warn') : '';
+          detail += this.mergeHTML(plan, file);
+        } else {
           file.config = TLPolicy.transferSettings(file, role, prefs.roleConfig);
-          changes = TLPolicy.configChanges(prefs, file.config).map(change => this.transferRow(change));
+          file.blocked = !file.config || file.kind === 'config' && prefs.roleConfig === 'per-role' && !role;
+          if (file.blocked) {
+            detail = this.infoBar(file.config ? '请先加载当前游戏角色再导入按角色保存的配置。' : '文件没有可识别的设置。', 'warn');
+          } else {
+            let before = prefs;
+            if (prefs.roleConfig === 'per-role' && role && role !== this.controller.configRole) {
+              const local = this.controller.storageSnapshot();
+              before = TLPolicy.config(local['config:' + role] ?? local.config);
+            }
+            const changes = TLPolicy.configChanges(before, file.config).map(change => this.transferRow(change));
+            detail = changes.length ? '<h3>设置改动 ' + changes.length + ' 项</h3><div class="transfer-changes">' + changes.join('') + '</div>'
+              : '<div>策略变更：无</div>';
+            if (file.kind === 'config' && TLPolicy.transferSettingsInfo(file, role).defaults)
+              detail = '<div>文件使用默认策略</div>' + detail;
+          }
         }
         const title = file.kind === 'reset' ? '重置配置' : file.kind === 'full' ? '导入全量配置' : '导入配置文件';
-        const body = this.transferDetails(file, modified, status.role?.id) + (changes ?
-          '<h3>设置改动 ' + changes.length + ' 项</h3><div class="transfer-changes">' + (changes.join('') || '设置没有变化') + '</div>' :
-          this.mergeHTML(TLPolicy.transferMerge(file.local, file, role))) +
+        const body = this.transferDetails(file, modified) + detail +
           (this.dirty ? this.infoBar('面板上未保存的修改会被丢弃', 'warn') : '');
-        const html = this.dialogHTML(title, body, ['取消', file.kind === 'reset' ? '重置' : '保存'], 1);
+        const html = this.dialogHTML(title, body, file.blocked ? ['取消'] : ['取消', file.kind === 'reset' ? '重置' : '保存'], 1);
         const close = () => { if (!this.transferSaving) this.hideUpdateDialog(); };
         this.showDialog(html, close, index => index ? this.saveTransfer(file) : close());
         if (file.kind !== 'full') return;
         this.paintScope(file);
         this.modal.addEventListener('input', () => this.paintScope(file));
       }
-      mergeHTML(plan) {
+      mergeHTML(plan, file) {
         const name = entry => '角色 ' + entry.role + (entry.current ? '（当前角色）' : '');
-        const group = (status, text) => {
-          const list = plan.roles.filter(entry => entry.status === status).map(name);
-          return list.length ? '<div>' + esc(text + list.join('、')) + '</div>' : '';
-        };
         const kinds = keys => [...new Set(keys.map(key => TLPolicy.transferKind(key)[1]))].join('、');
         const choice = (kind, role, text) => '<label class="transfer-choice"><input type="checkbox" data-overwrite="' + kind +
           '" value="' + role + '"> ' + esc(text) + '</label>';
-        const conflicts = plan.roles.filter(entry => entry.status === 'conflict').map(entry =>
-          '<div class="transfer-role"><h4>' + esc(name(entry)) + '</h4>' +
-          (entry.settings.length ? choice('settings', entry.role, '设置用文件里的（' + entry.settings.length + ' 项不同，本机 → 文件）') +
-            '<div class="transfer-changes">' + entry.settings.map(change => this.transferRow(change)).join('') + '</div>' : '') +
-          (entry.records.length ? choice('records', entry.role, '记录用文件里的（' + kinds(entry.records) + '，' + entry.records.length + ' 项不同）') : '') +
-          '</div>').join('');
-        return '<h3>合并到本机</h3>' + group('new', '文件新增，直接加入：') + group('local', '只在本机，保留：') + group('same', '两边都有，没有冲突：') +
+        const state = { new: '文件新增，直接加入', local: '文件没有此角色，本机保留',
+          same: '两边都有，没有冲突', conflict: '两边不同，默认保留本机' };
+        const roles = [...plan.roles].sort((a, b) => Number(b.current) - Number(a.current)).map(entry => {
+          const { role, current, before, after, settings, records, addedRecords } = entry;
+          const source = after && TLPolicy.transferSettingsInfo(file, role);
+          const changes = before ? settings : after ? TLPolicy.configChanges(TLPolicy.DEFAULTS, after) : [];
+          const strategy = !after && !current ? '文件没有该角色的设置'
+            : source?.defaults ? '角色 ' + role + ' 使用默认策略' : '';
+          const settingsIntro = settings.length
+            ? choice('settings', role, '设置用文件里的（' + settings.length + ' 项不同，本机 → 文件）')
+            : after && !before ? '<div>新增设置</div>' : '';
+          return '<div class="transfer-role"><h4>' + esc(name(entry)) + '</h4><div>' + esc(state[entry.status]) + '</div>' +
+            (strategy ? '<div>' + esc(strategy) + '</div>' : '') + settingsIntro +
+            (changes.length ? '<div class="transfer-changes">' + changes.map(change => this.transferRow(change)).join('') + '</div>'
+              : current && after ? '<div>策略变更：无</div>' : '') +
+            (addedRecords.length ? '<div>' + esc('新增记录（' + kinds(addedRecords) + '，' + addedRecords.length + ' 项）') + '</div>' : '') +
+            (records.length ? choice('records', role, '记录用文件里的（' + kinds(records) + '，' + records.length + ' 项不同）') : '') + '</div>';
+        }).join('');
+        return '<h3>按角色合并到本机</h3>' + roles +
           (plan.kept ? '<div>' + esc('其他数据 ' + plan.kept + ' 项两边不同，保留本机') + '</div>' : '') +
-          (conflicts ? '<h3>两边不同：勾选的用文件里的，其余保留本机</h3>' + conflicts : '') +
           '<div class="transfer-scope" hidden></div>';
       }
       transferChoices() {
@@ -1258,17 +1283,16 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         const { scope } = TLPolicy.transferMergeData(file.local, file, file.role, this.transferChoices());
         const changed = scope.before !== scope.after;
         line.hidden = !changed;
-        line.textContent = changed ? '配置保存方式：所有角色共用一份 → 每个角色各存一份（合并后各角色的设置不同，原来共用的设置作为默认）' : '';
+        line.textContent = changed ? '配置保存方式：所有角色共用一份 → 每个角色各存一份（原来共用的设置保留为默认）' : '';
       }
-      transferDetails(file, modified, role) {
+      transferDetails(file, modified) {
         if (file.kind === 'reset') return '';
         const date = value => value ? new Date(value).toLocaleString() : '—';
         const lines = ['文件修改时间：' + date(modified)];
         if (file.kind === 'full') {
           const { exportedAt, script, host, roleId } = file.meta;
-          const other = String(roleId) !== String(role ?? this.controller.roleId ?? this.controller.roleHint ?? 0);
           lines.push('导出时间：' + date(exportedAt), '导出版本 v' + (script ?? '—'), '站点：' + (host ?? '—'),
-            '角色 ' + (roleId ?? '—') + (roleId != null && other ? '（不是当前角色）' : ''),
+            '导出角色 ' + (roleId ?? '—') + '（按角色编号合并）',
             ...TLPolicy.transferSummary(file.data, file.logs),
             '合并导入：本机已有的角色设置和记录都保留，文件里多出的直接加入，日志只补缺的；导入后页面会刷新');
         }
@@ -1288,17 +1312,21 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         return '<div>' + esc(label + '：' + format(before) + ' → ' + format(after)) + '</div>';
       }
       async saveTransfer(file) {
-        if (this.transferSaving || this.transfer !== file) return;
+        if (this.transferSaving || this.transfer !== file || file.blocked) return;
         this.transferSaving = true;
         try {
+          const role = TLPolicy.num(this.controller.status().role?.id || this.controller.roleId || this.controller.roleHint);
+          if (role !== file.role) throw new Error('当前角色已变化，请重新预览配置文件');
           if (file.kind === 'full') {
             // Merged against storage as it is now; the choices made in the dialog apply.
-            const { data } = TLPolicy.transferMergeData(this.controller.storageSnapshot(), file, file.role, this.transferChoices());
-            this.dirty = false;
-            await this.controller.importData(data, file.logs);
+            const { data } = TLPolicy.transferMergeData(this.controller.storageSnapshot(), file, role, this.transferChoices());
+            if (Object.keys(data).length || file.logs.length) {
+              await this.controller.importData(data, file.logs);
+              this.dirty = false;
+            }
           } else {
             const config = { ...file.config, roleConfig: this.controller.prefs.roleConfig };
-            this.pending = TLPolicy.clone(this.controller.updateConfig(config, { preserveData: file.kind !== 'config' }));
+            this.pending = TLPolicy.clone(this.controller.updateConfig(config, { roleId: role, preserveData: file.kind !== 'config' }));
             this.dirty = false;
             this.controller.log(file.kind === 'reset' ? '配置已重置为默认' : '已导入配置文件');
           }
@@ -2263,6 +2291,56 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         return this.dialogHTML('重要更新 v' + u.latestVersion, this.infoBar(message) + this.releaseNotesHTML(u.notes),
           u.newer ? ['安装新版本', '稍后'] : ['知道了'], 0);
       }
+      exportFullDialogHTML() {
+        const usage = this.controller.exportLogSummary();
+        const checked = this.uiState().includeLogs ? ' checked' : '';
+        const size = (usage.bytes / 1024).toFixed(1) + ' KB';
+        const body = '<label class="transfer-choice"><input type="checkbox" data-export-include-logs' + checked + '> 包含日志</label>' +
+          '<div>日志条数（含各角色缓存）' + usage.count + ' 条，约 ' + size + '</div>';
+        return this.dialogHTML('导出全量配置', body, ['取消', '导出'], 1);
+      }
+      async previewFullExport() {
+        if (this.fullExportOpening || this.fullExportSaving || this.modal) return;
+        this.fullExportOpening = true;
+        try {
+          await this.controller.logReady;
+          if (this.modal) return;
+          let exportDialog = null;
+          const close = () => {
+            if (this.modal === exportDialog) this.hideUpdateDialog();
+          };
+          this.fullExportModalOpen = true;
+          this.showDialog(this.exportFullDialogHTML(), close, async index => {
+            if (!index) return close();
+            if (this.fullExportSaving) return;
+            this.fullExportSaving = true;
+            const dialog = this.modal, buttons = dialog?.querySelectorAll('button') || [];
+            for (const button of buttons) button.disabled = true;
+            const input = dialog?.querySelector('[data-export-include-logs]');
+            const includeLogs = !!input?.checked;
+            this.uiState().includeLogs = includeLogs;
+            this.savePanelState();
+            try {
+              const file = await this.controller.exportData({ includeLogs });
+              const stamp = TLRuntime.day(new Date(file.exportedAt)).replaceAll('-', '');
+              this.download('天龙托管全量配置-' + file.host.replaceAll(':', '_') + '-' + stamp + '.json', file);
+              close();
+            } catch (error) {
+              close();
+              this.transferError('导出失败：' + error.message);
+            } finally { this.fullExportSaving = false; }
+          });
+          exportDialog = this.modal;
+          const input = this.modal?.querySelector('[data-export-include-logs]');
+          input?.addEventListener('input', () => {
+            this.uiState().includeLogs = !!input.checked;
+            this.savePanelState();
+          });
+        } catch (error) {
+          if (this.fullExportModalOpen) this.hideUpdateDialog();
+          this.transferError('导出失败：' + error.message);
+        } finally { this.fullExportOpening = false; }
+      }
       dialogHTML(title, body, buttons, primaryIndex) {
         const button = (label, index) => '<button type="button" class="btn' +
           (index === primaryIndex ? ' primary' : '') + '">' + esc(label) + '</button>';
@@ -2270,6 +2348,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
           '<div class="actions">' + buttons.map(button).join('') + '</div>';
       }
       hideUpdateDialog() {
+        this.fullExportModalOpen = false;
         if (!this.modal) return;
         this.modal.remove();
         this.modal = null;
@@ -2279,7 +2358,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         this.dialogReturnFocus = null;
       }
       syncUpdateDialog(status) {
-        if (this.transfer) return;
+        if (this.transfer || this.fullExportModalOpen) return;
         const u = !this.cover && this.controller.prefs.updates.remind && (status ?? this.controller.updates?.status());
         if (!u?.dialog) return this.hideUpdateDialog();
         const key = JSON.stringify([u.latestVersion, u.currentVersion, u.notes]);

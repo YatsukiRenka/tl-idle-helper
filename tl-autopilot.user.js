@@ -304,6 +304,20 @@
       return { depositKeys: notes.join('；'), sellKeys: same ? '与“整组存取快捷键”相同，暂不生效，请换一个组合' : '' };
     }
     const transferObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+    function hasConfigSettings(value, defaults = DEFAULTS) {
+      if (!transferObject(value)) return false;
+      return Object.entries(value).some(([key, setting]) => {
+        if (defaults === DEFAULTS && (key === 'version' || key === 'roleConfig')) return false;
+        const field = defaults === DEFAULTS.budget && key === 'expPerDay' ? 'skillExpPerDay' : key;
+        if (!Object.hasOwn(defaults, field)) return false;
+        const current = defaults[field];
+        if (transferObject(current)) return hasConfigSettings(setting, current);
+        if (Array.isArray(current)) return Array.isArray(setting);
+        if (typeof current === 'number') return (typeof setting === 'number' || typeof setting === 'string' && setting.trim()) &&
+          Number.isFinite(Number(setting));
+        return typeof setting === typeof current;
+      });
+    }
     function transferFile(text) {
       let file;
       try { file = JSON.parse(text); }
@@ -331,13 +345,44 @@
     // (shared settings and the role scope) and `config:<role>`.
     const transferKey = key => !/^(?:(?:running|lastPause|reloads)(?::|$)|lease:|(?:updates|panel|role)$|keep-awake)/.test(key);
     const transferRoleKey = key => /^config:\d+$/.test(key);
-    // The settings the current role gets from a file. A full export brings its own role scope; a settings file keeps
-    // the scope of this browser.
+    const transferRoleId = value => {
+      if (typeof value !== 'number' && typeof value !== 'string') return 0;
+      const id = num(value);
+      return Number.isSafeInteger(id) && id > 0 ? id : 0;
+    };
+    function transferScope(file) {
+      const scope = file.data.config?.roleConfig ?? file.config?.roleConfig;
+      if (scope === 'per-role' || scope === 'shared') return scope;
+      return Object.keys(file.data).some(transferRoleKey) ? 'per-role' : 'shared';
+    }
+    function transferSourceSettingsEntry(file, role) {
+      if (file.kind !== 'full') return null;
+      const { data, config: portable } = file, id = transferRoleId(role);
+      const scope = transferScope(file);
+      if (scope === 'shared' && hasConfigSettings(data.config))
+        return { settings: data.config, source: 'shared' };
+      if (!id) return null;
+      if (scope === 'per-role' && hasConfigSettings(data['config:' + id]))
+        return { settings: data['config:' + id], source: 'role' };
+      if (id === transferRoleId(file.meta?.roleId) && hasConfigSettings(portable))
+        return { settings: portable, source: 'exporter' };
+      return null;
+    }
+    function transferSourceSettings(file, role) {
+      return transferSourceSettingsEntry(file, role)?.settings ?? null;
+    }
+    function transferSettingsInfo(file, role) {
+      const entry = file.kind === 'full'
+        ? transferSourceSettingsEntry(file, role)
+        : hasConfigSettings(file.config) ? { settings: file.config, source: 'file' } : null;
+      if (!entry) return { available: false, defaults: false, settings: null, source: null };
+      const settings = file.kind === 'full' ? config({ ...entry.settings, roleConfig: transferScope(file) }) : config(entry.settings);
+      return { available: true, defaults: configChanges(DEFAULTS, settings).length === 0, settings, source: entry.source };
+    }
     function transferSettings(file, role, roleConfig) {
-      const global = file.kind === 'full' && transferObject(file.data.config) ? file.data.config : null;
-      if (!global) return config({ ...file.config, roleConfig });
-      const own = global.roleConfig === 'per-role' && role ? file.data['config:' + role] : null;
-      return config(transferObject(own) ? { ...own, roleConfig: 'per-role' } : global);
+      const settings = file.kind === 'full' ? transferSourceSettings(file, role) : file.config;
+      const scope = file.kind === 'full' ? transferScope(file) : roleConfig;
+      return hasConfigSettings(settings) ? config({ ...settings, roleConfig: scope }) : null;
     }
     function transferRoles(data) {
       const roles = Object.keys(data).filter(transferRoleKey).map(key => key.slice(7));
@@ -364,8 +409,7 @@
         const [, label, unit] = transferKind(key);
         counts.set(label, [(counts.get(label)?.[0] || 0) + 1, unit]);
       }
-      if (logs.length || cached.length || Object.keys(data).some(key => /^log(?:$|:)/.test(key)))
-        counts.set('日志', [logs.length + logMissing(cached, logs.filter(transferObject)).length, '条']);
+      counts.set('日志', [logs.length + logMissing(cached, logs.filter(transferObject)).length, '条']);
       return [...transferRoles(data), ...Array.from(counts, ([label, [count, unit]]) => label + '：' + count + ' ' + unit)];
     }
     // Role a stored key belongs to, 0 for none: `<name>:<role>[:…]`, except `alive:<map>:<role>`.
@@ -373,8 +417,8 @@
       const match = /^alive:[^:]+:(\d+)$/.exec(key) || /^(?!alive:)[A-Za-z]+:(\d+)(?::|$)/.exec(key);
       return match ? Number(match[1]) : 0;
     }
-    // The settings a role uses in a storage snapshot, or null when the snapshot holds none.
-    function storedSettings(data, role) {
+    // Local roles can still be using their browser's template. A source export only establishes settings saved for it.
+    function localSettings(data, role) {
       const global = transferObject(data.config) ? data.config : null;
       const own = global?.roleConfig === 'per-role' && role ? data['config:' + role] : null;
       return transferObject(own) ? config({ ...own, roleConfig: 'per-role' }) : global && config(global);
@@ -384,57 +428,71 @@
     // what only the file holds comes in. Per role on both sides, differing settings and differing records are listed;
     // each replaces the local copy only when chosen. Data of no role that differs stays local.
     function transferMerge(local, file, current) {
-      const data = file.data, exporter = num(file.meta?.roleId);
-      const rolesOf = (source, extra) => new Set([...Object.keys(source).filter(transferKey).map(transferKeyRole), extra]
-        .filter(role => Number.isSafeInteger(role) && role > 0));
+      const { data } = file, target = transferRoleId(current);
+      const rolesOf = (source, extra) => new Set([...Object.keys(source).filter(transferKey).map(transferKeyRole), ...extra]
+        .map(transferRoleId).filter(Boolean));
       // The current role counts as local once this browser has saved settings.
-      const mine = rolesOf(local, transferObject(local.config) ? num(current) : 0), theirs = rolesOf(data, exporter);
-      // A file without stored settings still carries the exporting role's.
-      const fileSettings = role => storedSettings(data, role) || (role === exporter && transferObject(file.config) ? config(file.config) : null);
-      const differs = key => transferKey(key) && !settingsKey(key) && !logCacheKey(key) &&
-        local[key] !== undefined && !sameJSON(local[key], data[key]);
+      const mine = rolesOf(local, transferObject(local.config) ? [target] : []);
+      const theirs = rolesOf(data, [file.meta?.roleId, ...(file.logs || []).map(entry => entry?.role)]);
+      // A shared full export can be saved before the source has loaded any character.
+      const shared = !theirs.size && transferSourceSettings(file, 0);
+      if (shared && target) theirs.add(target);
+      const recordKeys = Object.keys(data).filter(key => transferKey(key) && !settingsKey(key) && !logCacheKey(key));
+      const added = recordKeys.filter(key => !Object.hasOwn(local, key));
+      const differing = recordKeys.filter(key => Object.hasOwn(local, key) && !sameJSON(local[key], data[key]));
       const roles = [...new Set([...mine, ...theirs])].sort((a, b) => a - b).map(role => {
-        const before = mine.has(role) ? storedSettings(local, role) : null, after = theirs.has(role) ? fileSettings(role) : null;
+        const before = mine.has(role) ? localSettings(local, role) : null;
+        const source = theirs.has(role) && transferSourceSettings(file, role);
+        const after = source ? config(source) : null;
         const settings = before && after ? configChanges(before, after) : [];
-        const records = Object.keys(data).filter(key => differs(key) && transferKeyRole(key) === role);
+        const records = differing.filter(key => transferKeyRole(key) === role);
         const status = !mine.has(role) ? 'new' : !theirs.has(role) ? 'local' : settings.length || records.length ? 'conflict' : 'same';
-        return { role, current: role === num(current), status, before, after, settings, records };
+        const addedRecords = added.filter(key => transferKeyRole(key) === role);
+        return { role, current: role === target, status, before, after, settings, records, addedRecords };
       });
-      return { roles, kept: Object.keys(data).filter(key => differs(key) && !transferKeyRole(key)).length };
+      return { roles, kept: differing.filter(key => !transferKeyRole(key)).length, shared };
     }
-    // The storage writes of a merge and the resulting role scope. Roles whose settings end up different need one copy
-    // each, so a browser with shared settings switches to per-role copies; its shared settings stay the default.
+    // A shared destination stores per-role copies when the merged roles end up with different settings.
     function transferMergeData(local, file, current, choices = {}) {
-      const { roles } = transferMerge(local, file, current);
+      const { roles, shared } = transferMerge(local, file, current);
       const pick = new Set(array(choices.settings).map(Number)), take = new Set(array(choices.records).map(Number));
       const out = Object.create(null);
       for (const [key, value] of Object.entries(file.data)) {
         if (!transferKey(key) || settingsKey(key)) continue;
-        const mine = local[key], role = transferKeyRole(key);
+        const mine = Object.hasOwn(local, key) ? local[key] : undefined, role = transferKeyRole(key);
         if (logCacheKey(key) && Array.isArray(value) && Array.isArray(mine)) {
           const missing = logMissing(value.filter(transferObject), mine.filter(transferObject));
           if (missing.length) out[key] = [...missing, ...mine].sort((a, b) => num(b?.at) - num(a?.at)).slice(0, 60);
         } else if (mine === undefined || role && take.has(role) && !sameJSON(mine, value)) out[key] = value;
       }
+      const localGlobal = transferObject(local.config) ? local.config : null;
+      const before = localGlobal?.roleConfig === 'per-role' ? 'per-role' : 'shared';
+      if (!roles.some(role => role.after)) {
+        if (shared && !localGlobal) out.config = config(shared);
+        return { data: out, scope: { before, after: before } };
+      }
       const finals = new Map();
       for (const { role, status, before, after } of roles) {
-        const chosen = status === 'new' || status !== 'local' && pick.has(role) ? after || before : before || after;
+        const chosen = status === 'new' || pick.has(role) ? after || before : before || after;
         if (chosen) finals.set(role, chosen);
       }
-      const localGlobal = transferObject(local.config) ? local.config : null;
-      const base = config(localGlobal || (transferObject(file.data.config) ? file.data.config : file.config));
-      const list = [...finals.values()];
-      const perRole = base.roleConfig === 'per-role' || list.some(prefs => configChanges(list[0], prefs).length);
-      if (!perRole) out.config = { ...(list[0] || base), roleConfig: 'shared' };
+      const sharedSource = Boolean(transferSourceSettings(file, 0));
+      const sharedForCurrent = sharedSource && roles.some(role => role.current && role.after);
+      const list = [...finals.values()], base = config(localGlobal);
+      // Before login the destination's current role may be unlisted. Keep its existing template as the fallback.
+      const preserveTemplate = !sharedForCurrent && list.some(prefs => configChanges(base, prefs).length);
+      const perRole = before === 'per-role' || preserveTemplate || !localGlobal && !sharedSource ||
+        list.some(prefs => configChanges(list[0], prefs).length);
+      if (!perRole) out.config = { ...list[0], roleConfig: 'shared' };
       else {
+        // Keep the destination's template for unlisted or unconfigured roles.
         out.config = { ...base, roleConfig: 'per-role' };
         for (const [role, prefs] of finals) {
           const { roleConfig, ...values } = prefs;
           out['config:' + role] = values;
         }
       }
-      const scope = { before: localGlobal?.roleConfig === 'per-role' ? 'per-role' : 'shared', after: perRole ? 'per-role' : 'shared' };
-      return { data: out, scope };
+      return { data: out, scope: { before, after: perRole ? 'per-role' : 'shared' } };
     }
     const TRADE_CATEGORIES = {
       gem: '宝石', cotton: '棉布', mithril: '秘银', fragment: '残页', book: '技能书',
@@ -5030,7 +5088,8 @@
       tradeRules, tradeNeedsTarget, tradeTarget, tradeSafe, tradeAmount, tradeUnitText, tradeNet, tradeExpiry, tradeClaimText, tradeAssetNames,
       upkeepAction, upkeepRead,
       tradeOwnReads, tradeReads, tradePlans, tradeSells, TRADE_MAX_LISTINGS, tradeLotPrice, tradeBalance, tradeFunds, tradeProgress, tradeBought, tradeDone,
-      transferFile, configChanges, transferKey, transferRoleKey, transferSettings, transferSummary,
+      transferFile, configChanges, hasConfigSettings, transferKey, transferRoleKey, transferSettings, transferSummary,
+      transferSettingsInfo,
       transferKind, transferKeyRole, transferMerge, transferMergeData,
       CRIT_BASE, CRIT_RATE, CRIT_FLOOR, CRIT_DEF_OFFSET, CRIT_DEF_RATE, CRIT_DEF_DIVISOR, critMultiplier,
       CRIT_CHANCE_CAP, CRIT_MULT_CAP, critChance,
@@ -7036,11 +7095,12 @@
     function loadRoleConfig(controller, id) {
       const panel = controller.panel, previous = controller.prefs;
       const dirty = panel?.pending && JSON.stringify(panel.pending) !== JSON.stringify(previous);
-      const own = roleConfig(id);
-      controller.configRole = id;
+      const template = P.config(readStorage(CONFIG, {}));
+      const own = template.roleConfig === 'per-role' && roleConfig(id);
+      controller.configRole = template.roleConfig === 'per-role' ? id : 0;
       if (panel?.pending) panel.dirty = dirty;
-      if (!own && readStorage(CONFIG, {})?.roleConfig === 'per-role') saveConfig(previous, id);
-      applyConfig(controller, own || previous);
+      if (!own && controller.configRole) saveConfig(template, id);
+      applyConfig(controller, own || template);
       if (!panel?.pending || dirty) return;
       panel.pending = P.clone(controller.prefs);
       panel.bodyDirty = true;
@@ -7316,7 +7376,7 @@
       // A click on 装备方案 changes the gear at once, also while 托管 is paused: the stored loadout of the chosen
       // profile first, then the best gains by that profile's score, one item at a time. The tick waits meanwhile.
       async switchProfile() {
-        if (this.profileRun || !this.bridge.connected || !this.bridge.sessionReady) return;
+        if (this.reloading || this.profileRun || !this.bridge.connected || !this.bridge.sessionReady) return;
         const first = this.bridge.state();
         if (!first?.role) return;
         if (P.profileLocked(first)) { this.log('新三环或无相浮屠进行中，暂不换装', 'warning'); return; }
@@ -7328,7 +7388,7 @@
         this.paint();
         try {
           for (let wait = 0; this.busy && wait < 100; wait++) await this.delay(100);
-          while (run.steps < 30) {
+          while (!this.reloading && run.steps < 30) {
             const s = this.bridge.state();
             if (!s || P.profileLocked(s)) break;
             this.updateProfile(s, Date.now());
@@ -7576,13 +7636,50 @@
         this.paint();
         return this.clearLogDatabase(roleTag(this));
       }
-      async exportData(config) {
-        await this.logReady;
-        await Promise.all(Array.from(this.logBatches, batch => batch.write));
-        const queued = this.logQueue.toReversed();
-        const logs = this.logDatabaseOn ? P.logPrune([...queued, ...await this.logStore.read()], this.prefs.logs.keepDays) : [];
+      exportConfig({ requireRole = true } = {}) {
+        const role = P.num(this.bridge.character?.()?.role?.id);
+        observeRole(this, role);
+        if (requireRole && this.prefs.roleConfig === 'per-role' && !this.configRole)
+          throw new Error('请先加载游戏角色再导出按角色保存的配置');
+        return copy(this.prefs);
+      }
+      exportLogSummary() {
+        const summary = { count: 0, bytes: 0 };
+        const add = entries => {
+          const next = P.logSummary(entries);
+          summary.count += next.count;
+          summary.bytes += next.bytes;
+        };
+        const prefix = PREFIX + ':';
+        for (let index = 0; index < host.storage.length; index++) {
+          const key = host.storage.key(index);
+          if (!key?.startsWith(prefix) || !/^log(?::|$)/.test(key.slice(prefix.length))) continue;
+          const entries = readStorage(key, null);
+          if (Array.isArray(entries)) add(entries);
+        }
+        if (this.logDatabaseOn) {
+          const database = this.logDatabaseUsage || P.logSummary([]);
+          summary.count += database.count;
+          summary.bytes += database.bytes;
+          add(this.logQueue);
+          for (const batch of this.logBatches) add(batch.entries);
+        }
+        return summary;
+      }
+      async exportData({ includeLogs = true } = {}) {
+        const config = this.exportConfig({ requireRole: false });
+        const roleId = this.roleHint || this.roleId || 0, data = this.storageSnapshot();
+        let logs = [];
+        if (includeLogs) {
+          await this.logReady;
+          await Promise.all(Array.from(this.logBatches, batch => batch.write));
+          const queued = this.logQueue.toReversed();
+          logs = this.logDatabaseOn ? P.logPrune([...queued, ...await this.logStore.read()], config.logs.keepDays) : [];
+        } else {
+          for (const key of Object.keys(data)) if (/^log(?::|$)/.test(key)) delete data[key];
+        }
         return { format: 'tl-autopilot-full', formatVersion: 1, script: this.status().version,
-          exportedAt: Date.now(), host: host.site, roleId: roleTag(this), config, data: this.storageSnapshot(), logs };
+          exportedAt: Date.now(), host: host.site, roleId, config, data, logs };
       }
       // The stored keys a full export carries, without the prefix.
       storageSnapshot() {
@@ -7608,10 +7705,17 @@
       // Writes the keys of a merged full import (P.transferMergeData), adds missing logs and reloads.
       async importData(data, logs) {
         if (storageBlocked || restoringData) throw new Error('全量配置已在导入');
+        const previousReload = this.reloading, written = [];
         restoringData = true;
+        this.reloading = true;
         try {
           for (const [key, value] of Object.entries(data)) {
-            if (P.transferKey(key)) host.storage.setItem(PREFIX + ':' + key, JSON.stringify(value));
+            if (!P.transferKey(key)) continue;
+            const storageKey = PREFIX + ':' + key, previous = host.storage.getItem(storageKey);
+            const next = JSON.stringify(value);
+            if (previous === next) continue;
+            host.storage.setItem(storageKey, next);
+            written.push({ storageKey, previous, next });
           }
           await this.mergeTransferLogs(logs);
           this.log('已导入全量配置');
@@ -7619,7 +7723,22 @@
           saveRunning(this, this.enabled);
           storageBlocked = true;
           this.reloadPage();
-        } finally { restoringData = false; }
+        } catch (error) {
+          storageBlocked = false;
+          const failures = [];
+          for (const { storageKey, previous, next } of written.reverse()) {
+            try {
+              if (host.storage.getItem(storageKey) !== next) continue;
+              if (previous === null) host.storage.removeItem(storageKey);
+              else host.storage.setItem(storageKey, previous);
+            } catch (failure) { failures.push(failure); }
+          }
+          if (failures.length) throw new AggregateError([error, ...failures], error.message + '，部分导入数据无法恢复');
+          throw error;
+        } finally {
+          restoringData = false;
+          if (!storageBlocked) this.reloading = previousReload;
+        }
       }
       reloadPage() {
         host.reload();
@@ -7961,10 +8080,10 @@
         this.paint();
         return stopped;
       }
-      updateConfig(value, { preserveData = false } = {}) {
+      updateConfig(value, { preserveData = false, roleId = this.roleId || this.roleHint || 0 } = {}) {
         const next = P.config(value), changed = next.roleConfig !== this.prefs.roleConfig;
         if (!changed) next.roleConfig = readStorage(CONFIG, {})?.roleConfig === 'per-role' ? 'per-role' : 'shared';
-        this.configRole = next.roleConfig === 'per-role' ? this.roleId || this.roleHint || 0 : 0;
+        this.configRole = next.roleConfig === 'per-role' ? roleId : 0;
         if (changed && this.configRole) saveConfig(next, 0);
         saveConfig(next, this.configRole);
         if (changed && next.roleConfig === 'shared') clearRoleConfigs();
@@ -7973,6 +8092,7 @@
         return copy(this.prefs);
       }
       preview() {
+        if (this.reloading) return [];
         const s = this.bridge.state();
         if (!s) return [];
         this.setRole(P.num(s.role.id));
@@ -8156,8 +8276,15 @@
       }
       // At most one 预约 a second, while the autopilot runs; the next state shows whether the queue took it.
       queueSkill(data, now = Date.now()) {
-        if (!this.enabled || !this.prefs.battle.queueSkills || now - (this.queuedSkillAt || 0) < 1000) return;
-        const id = P.queueChoice(data, this.bridge.character?.()?.characterSkills);
+        if (this.reloading || !this.enabled || now - (this.queuedSkillAt || 0) < 1000) return;
+        const character = this.bridge.character?.();
+        if (this.prefs.roleConfig === 'per-role') {
+          const role = P.num(character?.role?.id);
+          if (!Number.isSafeInteger(role) || role <= 0) return;
+          if (this.configRole !== role || this.provisionalResume) observeRole(this, role);
+        }
+        if (!this.enabled || !this.prefs.battle.queueSkills) return;
+        const id = P.queueChoice(data, character?.characterSkills);
         if (id && this.bridge.sendManual('COMBAT_QUEUE_SKILL', { skillId: id })) this.queuedSkillAt = now;
       }
       received(type, packet) {
@@ -8423,6 +8550,7 @@
           this.log('查询完成：' + completed.map((a) => a.label).join('、'), 'success');
       }
       async execute(a, queryBatch = null) {
+        if (this.reloading) return;
         if (!this.acquireLease()) {
           this.reason = '此角色已在另一标签页托管';
           return;
@@ -8917,7 +9045,7 @@
           this.paint();
           return;
         }
-        this.tryCloseArenaResult(now);
+        if (id || this.prefs.roleConfig !== 'per-role') this.tryCloseArenaResult(now);
         if (this.bridge.authFailed || reconnectModal || !this.bridge.connected || !this.bridge.sessionReady) {
           this.reason = this.bridge.authFailed
             ? '游戏认证失效，请在原页面重新登录'
@@ -8926,6 +9054,11 @@
             : statsRole?.id ? '未接管到游戏连接（脚本启动晚于游戏，或其他脚本占用了连接），正在尝试接管；不行请刷新页面'
             : '等待游戏连接';
           this.maybeReload(now);
+          this.paint();
+          return;
+        }
+        if (!id && this.prefs.roleConfig === 'per-role') {
+          this.reason = '等待角色数据';
           this.paint();
           return;
         }
@@ -12292,13 +12425,12 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             this.rememberPage();
             this.requestBody();
           } else if (action === 'reset') this.previewTransfer({ kind: 'reset', config: TLPolicy.DEFAULTS });
-          else if (action === 'export') this.download('天龙托管配置.json', this.pending);
+          else if (action === 'export') {
+            try { this.download('天龙托管配置.json', this.controller.exportConfig()); }
+            catch (error) { this.transferError('导出失败：' + error.message); }
+          }
           else if (action === 'exportFull') {
-            try {
-              const file = await this.controller.exportData(TLPolicy.clone(this.controller.prefs));
-              const stamp = TLRuntime.day(new Date(file.exportedAt)).replaceAll('-', '');
-              this.download('天龙托管全量配置-' + file.host.replaceAll(':', '_') + '-' + stamp + '.json', file);
-            } catch (error) { this.transferError('导出失败：' + error.message); }
+            await this.previewFullExport();
           }
           else if (action === 'diagnostics')
             this.download('天龙托管诊断.json', this.controller.status());
@@ -12539,6 +12671,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         const pages = groups.flatMap(([, , items]) => items.map(([id]) => id));
         this.panelState = { page: pages.includes(saved?.page) ? saved.page : 'status', last: {}, sections: {},
           theme: saved?.theme === 'dark' ? 'dark' : 'light',
+          includeLogs: saved?.includeLogs === true,
           range: ['recent', 'previous', 'today', 'day24'].includes(saved?.range) ? saved.range : 'recent',
           metric: ['exp', 'net', 'kills'].includes(saved?.metric) ? saved.metric : 'exp' };
         for (const [id, , items] of groups)
@@ -12925,47 +13058,72 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         const status = this.controller.status(), prefs = this.controller.prefs;
         if (!this.index || this.indexPending !== this.pending || this.indexRole !== status.role?.id)
           this.buildIndex(status, this.controller.bridge.state());
-        const role = status.role?.id ?? this.controller.roleId ?? this.controller.roleHint ?? 0;
+        const role = TLPolicy.num(status.role?.id || this.controller.roleId || this.controller.roleHint);
         this.transferError('');
         this.hideUpdateDialog();
         this.transfer = file;
         file.role = role;
-        let changes;
-        if (file.kind === 'full') file.local = this.controller.storageSnapshot();
-        else {
+        let detail;
+        if (file.kind === 'full') {
+          file.local = this.controller.storageSnapshot();
+          const plan = TLPolicy.transferMerge(file.local, file, role);
+          const current = plan.roles.find(entry => entry.current);
+          detail = role && !current?.after
+            ? this.infoBar('文件没有角色 ' + role + ' 的设置，当前设置保持不变，不导入默认策略。', 'warn') : '';
+          detail += this.mergeHTML(plan, file);
+        } else {
           file.config = TLPolicy.transferSettings(file, role, prefs.roleConfig);
-          changes = TLPolicy.configChanges(prefs, file.config).map(change => this.transferRow(change));
+          file.blocked = !file.config || file.kind === 'config' && prefs.roleConfig === 'per-role' && !role;
+          if (file.blocked) {
+            detail = this.infoBar(file.config ? '请先加载当前游戏角色再导入按角色保存的配置。' : '文件没有可识别的设置。', 'warn');
+          } else {
+            let before = prefs;
+            if (prefs.roleConfig === 'per-role' && role && role !== this.controller.configRole) {
+              const local = this.controller.storageSnapshot();
+              before = TLPolicy.config(local['config:' + role] ?? local.config);
+            }
+            const changes = TLPolicy.configChanges(before, file.config).map(change => this.transferRow(change));
+            detail = changes.length ? '<h3>设置改动 ' + changes.length + ' 项</h3><div class="transfer-changes">' + changes.join('') + '</div>'
+              : '<div>策略变更：无</div>';
+            if (file.kind === 'config' && TLPolicy.transferSettingsInfo(file, role).defaults)
+              detail = '<div>文件使用默认策略</div>' + detail;
+          }
         }
         const title = file.kind === 'reset' ? '重置配置' : file.kind === 'full' ? '导入全量配置' : '导入配置文件';
-        const body = this.transferDetails(file, modified, status.role?.id) + (changes ?
-          '<h3>设置改动 ' + changes.length + ' 项</h3><div class="transfer-changes">' + (changes.join('') || '设置没有变化') + '</div>' :
-          this.mergeHTML(TLPolicy.transferMerge(file.local, file, role))) +
+        const body = this.transferDetails(file, modified) + detail +
           (this.dirty ? this.infoBar('面板上未保存的修改会被丢弃', 'warn') : '');
-        const html = this.dialogHTML(title, body, ['取消', file.kind === 'reset' ? '重置' : '保存'], 1);
+        const html = this.dialogHTML(title, body, file.blocked ? ['取消'] : ['取消', file.kind === 'reset' ? '重置' : '保存'], 1);
         const close = () => { if (!this.transferSaving) this.hideUpdateDialog(); };
         this.showDialog(html, close, index => index ? this.saveTransfer(file) : close());
         if (file.kind !== 'full') return;
         this.paintScope(file);
         this.modal.addEventListener('input', () => this.paintScope(file));
       }
-      mergeHTML(plan) {
+      mergeHTML(plan, file) {
         const name = entry => '角色 ' + entry.role + (entry.current ? '（当前角色）' : '');
-        const group = (status, text) => {
-          const list = plan.roles.filter(entry => entry.status === status).map(name);
-          return list.length ? '<div>' + esc(text + list.join('、')) + '</div>' : '';
-        };
         const kinds = keys => [...new Set(keys.map(key => TLPolicy.transferKind(key)[1]))].join('、');
         const choice = (kind, role, text) => '<label class="transfer-choice"><input type="checkbox" data-overwrite="' + kind +
           '" value="' + role + '"> ' + esc(text) + '</label>';
-        const conflicts = plan.roles.filter(entry => entry.status === 'conflict').map(entry =>
-          '<div class="transfer-role"><h4>' + esc(name(entry)) + '</h4>' +
-          (entry.settings.length ? choice('settings', entry.role, '设置用文件里的（' + entry.settings.length + ' 项不同，本机 → 文件）') +
-            '<div class="transfer-changes">' + entry.settings.map(change => this.transferRow(change)).join('') + '</div>' : '') +
-          (entry.records.length ? choice('records', entry.role, '记录用文件里的（' + kinds(entry.records) + '，' + entry.records.length + ' 项不同）') : '') +
-          '</div>').join('');
-        return '<h3>合并到本机</h3>' + group('new', '文件新增，直接加入：') + group('local', '只在本机，保留：') + group('same', '两边都有，没有冲突：') +
+        const state = { new: '文件新增，直接加入', local: '文件没有此角色，本机保留',
+          same: '两边都有，没有冲突', conflict: '两边不同，默认保留本机' };
+        const roles = [...plan.roles].sort((a, b) => Number(b.current) - Number(a.current)).map(entry => {
+          const { role, current, before, after, settings, records, addedRecords } = entry;
+          const source = after && TLPolicy.transferSettingsInfo(file, role);
+          const changes = before ? settings : after ? TLPolicy.configChanges(TLPolicy.DEFAULTS, after) : [];
+          const strategy = !after && !current ? '文件没有该角色的设置'
+            : source?.defaults ? '角色 ' + role + ' 使用默认策略' : '';
+          const settingsIntro = settings.length
+            ? choice('settings', role, '设置用文件里的（' + settings.length + ' 项不同，本机 → 文件）')
+            : after && !before ? '<div>新增设置</div>' : '';
+          return '<div class="transfer-role"><h4>' + esc(name(entry)) + '</h4><div>' + esc(state[entry.status]) + '</div>' +
+            (strategy ? '<div>' + esc(strategy) + '</div>' : '') + settingsIntro +
+            (changes.length ? '<div class="transfer-changes">' + changes.map(change => this.transferRow(change)).join('') + '</div>'
+              : current && after ? '<div>策略变更：无</div>' : '') +
+            (addedRecords.length ? '<div>' + esc('新增记录（' + kinds(addedRecords) + '，' + addedRecords.length + ' 项）') + '</div>' : '') +
+            (records.length ? choice('records', role, '记录用文件里的（' + kinds(records) + '，' + records.length + ' 项不同）') : '') + '</div>';
+        }).join('');
+        return '<h3>按角色合并到本机</h3>' + roles +
           (plan.kept ? '<div>' + esc('其他数据 ' + plan.kept + ' 项两边不同，保留本机') + '</div>' : '') +
-          (conflicts ? '<h3>两边不同：勾选的用文件里的，其余保留本机</h3>' + conflicts : '') +
           '<div class="transfer-scope" hidden></div>';
       }
       transferChoices() {
@@ -12979,17 +13137,16 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         const { scope } = TLPolicy.transferMergeData(file.local, file, file.role, this.transferChoices());
         const changed = scope.before !== scope.after;
         line.hidden = !changed;
-        line.textContent = changed ? '配置保存方式：所有角色共用一份 → 每个角色各存一份（合并后各角色的设置不同，原来共用的设置作为默认）' : '';
+        line.textContent = changed ? '配置保存方式：所有角色共用一份 → 每个角色各存一份（原来共用的设置保留为默认）' : '';
       }
-      transferDetails(file, modified, role) {
+      transferDetails(file, modified) {
         if (file.kind === 'reset') return '';
         const date = value => value ? new Date(value).toLocaleString() : '—';
         const lines = ['文件修改时间：' + date(modified)];
         if (file.kind === 'full') {
           const { exportedAt, script, host, roleId } = file.meta;
-          const other = String(roleId) !== String(role ?? this.controller.roleId ?? this.controller.roleHint ?? 0);
           lines.push('导出时间：' + date(exportedAt), '导出版本 v' + (script ?? '—'), '站点：' + (host ?? '—'),
-            '角色 ' + (roleId ?? '—') + (roleId != null && other ? '（不是当前角色）' : ''),
+            '导出角色 ' + (roleId ?? '—') + '（按角色编号合并）',
             ...TLPolicy.transferSummary(file.data, file.logs),
             '合并导入：本机已有的角色设置和记录都保留，文件里多出的直接加入，日志只补缺的；导入后页面会刷新');
         }
@@ -13009,17 +13166,21 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         return '<div>' + esc(label + '：' + format(before) + ' → ' + format(after)) + '</div>';
       }
       async saveTransfer(file) {
-        if (this.transferSaving || this.transfer !== file) return;
+        if (this.transferSaving || this.transfer !== file || file.blocked) return;
         this.transferSaving = true;
         try {
+          const role = TLPolicy.num(this.controller.status().role?.id || this.controller.roleId || this.controller.roleHint);
+          if (role !== file.role) throw new Error('当前角色已变化，请重新预览配置文件');
           if (file.kind === 'full') {
             // Merged against storage as it is now; the choices made in the dialog apply.
-            const { data } = TLPolicy.transferMergeData(this.controller.storageSnapshot(), file, file.role, this.transferChoices());
-            this.dirty = false;
-            await this.controller.importData(data, file.logs);
+            const { data } = TLPolicy.transferMergeData(this.controller.storageSnapshot(), file, role, this.transferChoices());
+            if (Object.keys(data).length || file.logs.length) {
+              await this.controller.importData(data, file.logs);
+              this.dirty = false;
+            }
           } else {
             const config = { ...file.config, roleConfig: this.controller.prefs.roleConfig };
-            this.pending = TLPolicy.clone(this.controller.updateConfig(config, { preserveData: file.kind !== 'config' }));
+            this.pending = TLPolicy.clone(this.controller.updateConfig(config, { roleId: role, preserveData: file.kind !== 'config' }));
             this.dirty = false;
             this.controller.log(file.kind === 'reset' ? '配置已重置为默认' : '已导入配置文件');
           }
@@ -13984,6 +14145,56 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         return this.dialogHTML('重要更新 v' + u.latestVersion, this.infoBar(message) + this.releaseNotesHTML(u.notes),
           u.newer ? ['安装新版本', '稍后'] : ['知道了'], 0);
       }
+      exportFullDialogHTML() {
+        const usage = this.controller.exportLogSummary();
+        const checked = this.uiState().includeLogs ? ' checked' : '';
+        const size = (usage.bytes / 1024).toFixed(1) + ' KB';
+        const body = '<label class="transfer-choice"><input type="checkbox" data-export-include-logs' + checked + '> 包含日志</label>' +
+          '<div>日志条数（含各角色缓存）' + usage.count + ' 条，约 ' + size + '</div>';
+        return this.dialogHTML('导出全量配置', body, ['取消', '导出'], 1);
+      }
+      async previewFullExport() {
+        if (this.fullExportOpening || this.fullExportSaving || this.modal) return;
+        this.fullExportOpening = true;
+        try {
+          await this.controller.logReady;
+          if (this.modal) return;
+          let exportDialog = null;
+          const close = () => {
+            if (this.modal === exportDialog) this.hideUpdateDialog();
+          };
+          this.fullExportModalOpen = true;
+          this.showDialog(this.exportFullDialogHTML(), close, async index => {
+            if (!index) return close();
+            if (this.fullExportSaving) return;
+            this.fullExportSaving = true;
+            const dialog = this.modal, buttons = dialog?.querySelectorAll('button') || [];
+            for (const button of buttons) button.disabled = true;
+            const input = dialog?.querySelector('[data-export-include-logs]');
+            const includeLogs = !!input?.checked;
+            this.uiState().includeLogs = includeLogs;
+            this.savePanelState();
+            try {
+              const file = await this.controller.exportData({ includeLogs });
+              const stamp = TLRuntime.day(new Date(file.exportedAt)).replaceAll('-', '');
+              this.download('天龙托管全量配置-' + file.host.replaceAll(':', '_') + '-' + stamp + '.json', file);
+              close();
+            } catch (error) {
+              close();
+              this.transferError('导出失败：' + error.message);
+            } finally { this.fullExportSaving = false; }
+          });
+          exportDialog = this.modal;
+          const input = this.modal?.querySelector('[data-export-include-logs]');
+          input?.addEventListener('input', () => {
+            this.uiState().includeLogs = !!input.checked;
+            this.savePanelState();
+          });
+        } catch (error) {
+          if (this.fullExportModalOpen) this.hideUpdateDialog();
+          this.transferError('导出失败：' + error.message);
+        } finally { this.fullExportOpening = false; }
+      }
       dialogHTML(title, body, buttons, primaryIndex) {
         const button = (label, index) => '<button type="button" class="btn' +
           (index === primaryIndex ? ' primary' : '') + '">' + esc(label) + '</button>';
@@ -13991,6 +14202,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
           '<div class="actions">' + buttons.map(button).join('') + '</div>';
       }
       hideUpdateDialog() {
+        this.fullExportModalOpen = false;
         if (!this.modal) return;
         this.modal.remove();
         this.modal = null;
@@ -14000,7 +14212,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         this.dialogReturnFocus = null;
       }
       syncUpdateDialog(status) {
-        if (this.transfer) return;
+        if (this.transfer || this.fullExportModalOpen) return;
         const u = !this.cover && this.controller.prefs.updates.remind && (status ?? this.controller.updates?.status());
         if (!u?.dialog) return this.hideUpdateDialog();
         const key = JSON.stringify([u.latestVersion, u.currentVersion, u.notes]);

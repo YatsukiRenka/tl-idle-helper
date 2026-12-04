@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { mkdir, open, readFile, realpath, rename, rm } from 'node:fs/promises';
+import { cp, lstat, mkdir, mkdtemp, open, readFile, realpath, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { acquireLocalLock } from './lock.mjs';
 import { renameWithRetry } from './rename-retry.mjs';
@@ -219,20 +219,76 @@ export function setAccount(home, selector, options) {
   });
 }
 
-export async function removeAccount(home, selector, { purge = false } = {}) {
-  let release;
+async function purgeAccountData(home, directory, accounts, remaining) {
   try {
-    return await updateAccounts(home, async (accounts) => {
-      const selected = selectAccount(accounts, selector);
-      if (!selected) return { accounts, value: null };
-      if (purge) {
-        release = await acquireAccountLock(home, selected.id);
-        const { directory } = accountPaths(home, selected.id);
-        await rm(directory, { recursive: true, force: true });
-      }
-      return { accounts: accounts.filter((entry) => entry.id !== selected.id), value: selected };
-    });
+    await lstat(directory);
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    return writeAccounts(home, remaining);
+  }
+
+  const backup = await mkdtemp(path.join(home, '.accounts-purge-'));
+  const backupData = path.join(backup, 'data');
+  const copyOptions = { recursive: true, preserveTimestamps: true, verbatimSymlinks: true };
+  const removeBackup = () => rm(backup, { recursive: true, force: true, maxRetries: 3 });
+  let deleting = false, publishing = false;
+  try {
+    // Recursive removal can fail after deleting some files.
+    await cp(directory, backupData, copyOptions);
+    deleting = true;
+    await rm(directory, { recursive: true, force: true });
+    publishing = true;
+    await writeAccounts(home, remaining);
+  } catch (error) {
+    const rollback = [];
+    if (deleting) {
+      try { await cp(backupData, directory, copyOptions); }
+      catch (failure) { rollback.push(failure); }
+    }
+    if (publishing) {
+      try {
+        if ((await readAccounts(home)).length !== accounts.length) await writeAccounts(home, accounts);
+      } catch (failure) { rollback.push(failure); }
+    }
+    if (rollback.length) {
+      throw Object.assign(new Error(
+        `删除账号失败：${error.message}。恢复失败：${rollback.map((failure) => failure.message).join('，')}。备份：${backup}`,
+        { cause: new AggregateError([error, ...rollback]) },
+      ), { code: 'ACCOUNT_REMOVE_ROLLBACK_FAILED' });
+    }
+    try { await removeBackup(); }
+    catch (failure) {
+      throw Object.assign(new Error(`删除账号失败：${error.message}。清理备份失败：${backup}`,
+        { cause: new AggregateError([error, failure]) }), { code: error.code });
+    }
+    throw error;
+  }
+  try { await removeBackup(); }
+  catch (error) {
+    throw Object.assign(new Error(`账号已删除，清理备份失败：${backup}（${error.message}）`, { cause: error }),
+      { code: 'ACCOUNT_REMOVED_WITH_BACKUP' });
+  }
+}
+
+export async function removeAccount(home, selector, { purge = false, exactId = false } = {}) {
+  const releaseRegistry = await acquireAccountsLock(home);
+  try {
+    const accounts = await readAccounts(home);
+    const selected = exactId
+      ? accounts.find((account) => account.id === selector)
+      : selectAccount(accounts, selector);
+    if (!selected) return null;
+    const { id } = selected;
+    const releaseAccount = await acquireAccountLock(home, id);
+    try {
+      const remaining = accounts.filter((account) => account !== selected);
+      if (purge) await purgeAccountData(home, accountPaths(home, id).directory, accounts, remaining);
+      else await writeAccounts(home, remaining);
+      return selected;
+    } finally {
+      await releaseAccount();
+    }
   } finally {
-    await release?.();
+    await releaseRegistry();
   }
 }
