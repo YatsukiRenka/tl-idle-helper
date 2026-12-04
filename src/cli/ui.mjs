@@ -186,6 +186,42 @@ function matchingEntries(entries, query) {
     .map(({ entry }) => entry);
 }
 
+function configImportChoiceItems(preview) {
+  return (preview.rolePreviews || []).flatMap((entry) => {
+    const items = [];
+    const settingsConflict = entry.settingsConflict ?? (entry.status === 'conflict' && entry.settings?.length > 0);
+    const recordConflict = entry.recordConflict ?? entry.recordConflicts?.length > 0;
+    if (settingsConflict) items.push({ kind: 'settings', role: Number(entry.role), fields: entry.settings || [] });
+    if (recordConflict) items.push({ kind: 'records', role: Number(entry.role), fields: entry.recordConflicts || [] });
+    return items;
+  });
+}
+
+function toggleConfigImportChoice(choices, item) {
+  const selected = choices[item.kind];
+  const roleId = Number(item.role);
+  return {
+    ...choices,
+    [item.kind]: selected.includes(roleId)
+      ? selected.filter((entry) => entry !== roleId)
+      : [...selected, roleId],
+  };
+}
+
+function configImportConfirmation(active, roles) {
+  const role = roles.find((entry) => String(entry.account?.id) === String(active.action.roleId));
+  const roleName = role ? roleLabel(role) : active.roleName;
+  const choices = active.choices || { settings: [], records: [] };
+  const disclosure = configImportDisclosure(active.preview, active.preview.fileName, roleName, choices);
+  const expectedTargetRoleId = active.preview.format === '精简配置' && active.preview.targetRoleId;
+  return {
+    type: 'confirm', title: '确认导入配置', scrollable: true,
+    text: disclosure.confirmation,
+    action: { ...active.action, args: { ...active.action.args, choices,
+      ...(expectedTargetRoleId ? { expectedTargetRoleId } : {}) } },
+  };
+}
+
 function isPrintable(input) {
   return Boolean(input) && !/[\u0000-\u001f\u007f]/u.test(input);
 }
@@ -857,6 +893,35 @@ export function ClientApp({
       }
       return true;
     }
+    if (active.type === 'configChoices') {
+      if (key.escape) {
+        setOverlay({ type: 'configPreview', action: active.action, preview: active.preview,
+          roleName: active.roleName, choices: active.choices });
+      } else if (active.focus === 'actions') {
+        if (key.tab) setOverlay({ ...active, focus: 'list' });
+        else if (key.leftArrow || key.rightArrow) setOverlay({ ...active, actionSelected: active.actionSelected ? 0 : 1 });
+        else if (key.return) {
+          if (active.actionSelected === 0) setOverlay(configImportConfirmation(active, roles));
+          else setOverlay({ type: 'configPreview', action: active.action, preview: active.preview,
+            roleName: active.roleName, choices: active.choices });
+        }
+      } else if (key.tab) {
+        setOverlay({ ...active, focus: 'actions' });
+      } else if (key.upArrow || key.downArrow || key.pageUp || key.pageDown) {
+        const visibleRows = Math.max(1, rows - 9);
+        const selected = listMove(active.selected, active.items.length, key, visibleRows);
+        if (selected !== undefined) {
+          let offset = active.offset || 0;
+          if (selected < offset) offset = selected;
+          else if (selected >= offset + visibleRows) offset = selected - visibleRows + 1;
+          setOverlay({ ...active, selected, offset });
+        }
+      } else if (key.return || input === ' ') {
+        const choices = toggleConfigImportChoice(active.choices, active.items[active.selected]);
+        setOverlay({ ...active, choices });
+      }
+      return true;
+    }
     if (active.type === 'configPreview') {
       if (key.escape) {
         closeOverlay();
@@ -865,18 +930,14 @@ export function ClientApp({
         const direction = key.upArrow || key.pageUp ? -1 : 1;
         setOverlay({ ...active, offset: Math.max(0, (active.offset || 0) + direction * step) });
       } else if (key.return) {
-        if (active.preview.scopeMatches === false) return true;
-        const role = roles.find((entry) => String(entry.account?.id) === String(active.action.roleId));
-        const roleName = role ? roleLabel(role) : active.roleName;
-        const disclosure = configImportDisclosure(active.preview, active.preview.fileName, roleName);
-        setOverlay({
-          type: 'confirm', title: '确认导入配置', scrollable: true,
-          text: disclosure.confirmation,
-          action: { ...active.action, args: { ...active.action.args,
-            allowCrossSiteSettings: Boolean(active.preview.crossSite),
-            allowOtherRoles: !active.preview.crossSite,
-            expectedTargetRoleId: active.preview.targetRoleId } },
-        });
+        const items = configImportChoiceItems(active.preview);
+        if (items.length) {
+          setOverlay({ type: 'configChoices', action: active.action, preview: active.preview,
+            roleName: active.roleName, items, choices: active.choices || { settings: [], records: [] },
+            selected: 0, offset: 0, focus: 'list', actionSelected: 0 });
+        } else {
+          setOverlay(configImportConfirmation(active, roles));
+        }
       }
       return true;
     }
@@ -1145,6 +1206,16 @@ export function ClientApp({
     } else if (active?.type === 'confirm') {
       setOverlay({ ...active, selected: index });
       handleOverlayKey('', { return: true });
+    } else if (active?.type === 'configChoices') {
+      if (typeof index === 'number') {
+        setOverlay({ ...active, selected: index,
+          choices: toggleConfigImportChoice(active.choices, active.items[index]) });
+      } else if (index === 'continue') {
+        setOverlay(configImportConfirmation(active, roles));
+      } else if (index === 'back') {
+        setOverlay({ type: 'configPreview', action: active.action, preview: active.preview,
+          roleName: active.roleName, choices: active.choices });
+      }
     } else if (active?.type === 'configPreview') {
       handleOverlayKey('', index === 0 ? { return: true } : { escape: true });
     }

@@ -96,10 +96,9 @@ export function createConfigImportCommand(sendRequest) {
     if (!args.previewHash || args.previewHash !== hash)
       throw new Error('配置文件在预览后已变化，请重新预览');
     const result = await sendRequest(roleId, { type: 'command', name, args: {
-      file, overwriteSettings: true, sourceFileName: args.sourceFileName || path.basename(filePath),
-      allowCrossSiteSettings: Boolean(args.allowCrossSiteSettings),
-      allowOtherRoles: Boolean(args.allowOtherRoles),
-      expectedTargetRoleId: args.expectedTargetRoleId,
+      file, sourceFileName: args.sourceFileName || path.basename(filePath),
+      ...(args.choices ? { choices: args.choices } : {}),
+      ...(args.expectedTargetRoleId ? { expectedTargetRoleId: args.expectedTargetRoleId } : {}),
     } });
     return { ...result, message: result?.reloading ? '已导入全量配置，正在重启工作线程' : '配置已导入' };
   };

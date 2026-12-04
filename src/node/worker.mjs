@@ -11,7 +11,7 @@ import { ManualActions, ResponseRegistry } from './manual-actions.mjs';
 import { buildGameView, createViewTracker } from './views.mjs';
 import { createAutopilotView } from './autopilot-view.mjs';
 import { createViewPublisher, VIEW_SCREENS } from './view-publisher.mjs';
-import { configImportRecords, configImportSite, parseConfigImport, prepareConfigImport, previewConfigImport,
+import { configImportRecords, parseConfigImport, previewConfigImport,
   readConfigImport } from './config-import.mjs';
 
 const { account, home, requireRegisteredAccount } = workerData;
@@ -126,6 +126,35 @@ function run() {
   return runLocked();
 }
 
+function configImportLocalData(entries) {
+  const prefix = `${TLRuntime.PREFIX}:`, local = Object.create(null);
+  for (const [key, value] of entries) {
+    if (typeof key !== 'string' || !key.startsWith(prefix)) continue;
+    const name = key.slice(prefix.length);
+    if (!TLPolicy.transferKey(name)) continue;
+    const parsed = TLPolicy.parse(value, undefined);
+    if (parsed !== undefined) local[name] = parsed;
+  }
+  return local;
+}
+
+function offlineConfigImportPreview(storagePath, { file }) {
+  let saved = {};
+  try { saved = JSON.parse(fs.readFileSync(storagePath, 'utf8')); }
+  catch (error) { if (error.code !== 'ENOENT') throw new Error('读取存储文件失败', { cause: error }); }
+  if (!saved || typeof saved !== 'object' || Array.isArray(saved)) throw new Error('存储文件内容格式错误');
+  const local = configImportLocalData(Object.entries(saved));
+  return previewConfigImport(file, {
+    local, targetSite: account.site, targetRoleId: saved['tl-cli:gameRoleId'],
+  });
+}
+
+function sendConfigImportResult(value, failure) {
+  parentPort.postMessage({ type: 'configImportResult', ok: !failure,
+    ...(failure ? { error: messageOf(failure) } : { value: publicData(value) }) });
+  parentPort.close();
+}
+
 async function runLocked() {
   const releaseAccountLock = await acquireAccountLock(home, account.id);
   if (requireRegisteredAccount) {
@@ -134,6 +163,14 @@ async function runLocked() {
   }
 
   const paths = accountPaths(home, account.id);
+  if (workerData.importOnly?.previewOnly) {
+    let value, failure;
+    try { value = offlineConfigImportPreview(paths.storage, workerData.importOnly); }
+    catch (error) { failure = error; }
+    finally { await releaseAccountLock(); }
+    sendConfigImportResult(value, failure);
+    return;
+  }
   const hostWarnings = [];
   let controller;
   function warnHost(message) {
@@ -142,6 +179,10 @@ async function runLocked() {
   }
   const storage = fileStorage(paths.storage, { onWarning: warnHost });
   const logStore = fileLogStore(paths.logs, { onWarning: warnHost });
+  const initialConfigImportData = configImportLocalData(Array.from({ length: storage.length }, (_, index) => {
+    const key = storage.key(index);
+    return [key, storage.getItem(key)];
+  }));
   const connectionOptions = { url: workerData.importOnly ? undefined : testServerUrl(process.env.TL_SERVER_URL) };
   if (workerData.connectionTimings) connectionOptions.timings = workerData.connectionTimings;
   const connection = new GameConnection(account, connectionOptions);
@@ -880,55 +921,42 @@ async function runLocked() {
   }
 
   async function importConfig(file, choices, { overwriteSettings = false, sourceFileName,
-    allowCrossSiteSettings = false, allowOtherRoles = false, expectedTargetRoleId } = {}) {
+    expectedTargetRoleId } = {}) {
     if (file === undefined) throw new Error('缺少配置文件');
-    const source = parseConfigImport(file);
-    if (source.kind === 'full' && source.logs.some((entry) => !entry || typeof entry !== 'object' || Array.isArray(entry)))
+    const parsed = parseConfigImport(file);
+    if (parsed.kind === 'full' && parsed.logs.some((entry) => !entry || typeof entry !== 'object' || Array.isArray(entry)))
       throw new Error('全量配置日志格式不对');
     const actualTargetRole = targetGameRoleId();
     const expectedRole = Number(expectedTargetRoleId);
     if (Number.isSafeInteger(expectedRole) && expectedRole > 0 && actualTargetRole !== expectedRole)
       throw new Error('目标游戏角色已变化，请重新预览配置文件');
-    if (source.kind === 'config' && !targetGameRoleId() && controller.prefs.roleConfig === 'per-role')
+    if (parsed.kind === 'config' && !actualTargetRole && controller.prefs.roleConfig === 'per-role')
       throw new Error('目标账号按角色保存策略，请先加载游戏角色后再导入精简配置');
-    const parsed = prepareConfigImport(source, {
-      targetSite: account.site,
-      targetRoleId: actualTargetRole,
-      allowCrossSiteSettings,
-      allowOtherRoles,
-    });
     if (parsed.kind === 'full') {
       const role = actualTargetRole;
-      const local = controller.storageSnapshot();
-      const crossSite = configImportSite(source) !== account.site;
-      const mergeLocal = crossSite
-        ? { ...local, config: { ...(local.config || {}), roleConfig: 'per-role' } }
-        : local;
-      const merge = TLPolicy.transferMerge(mergeLocal, parsed, role);
-      const selectedChoices = choices || (overwriteSettings
-        ? { settings: merge.roles.filter(({ after }) => after)
-          .map(({ role: roleId }) => roleId) }
-        : undefined);
-      const selectedSettings = new Set(Array.isArray(selectedChoices?.settings) ? selectedChoices.settings.map(Number) : []);
-      const importedRoleIds = merge.roles.filter(({ before, after, role: roleId }) =>
-        after && (!before || selectedSettings.has(roleId))).map(({ role: roleId }) => roleId);
-      const mergeResult = TLPolicy.transferMergeData(mergeLocal, parsed, role, selectedChoices);
-      const data = crossSite
-        ? Object.fromEntries(Object.entries(mergeResult.data)
-          .filter(([key]) => key === 'config' || key === `config:${role}`))
-        : mergeResult.data;
-      const sharedSettingsImported = importedRoleIds.length === 0 && local.config === undefined && data.config !== undefined;
-      const importRecords = importedRoleIds.length || sharedSettingsImported
-        ? configImportRecords(parsed, sourceFileName, { roleIds: importedRoleIds, all: sharedSettingsImported })
-        : [];
-      for (const [key, value] of Object.entries(data)) {
-        if (!TLPolicy.transferKey(key)) continue;
-        if (typeof JSON.stringify(value) !== 'string') throw new Error('全量配置数据无法保存');
-      }
-      await verifyPersistence();
       controller.reloading = true;
+      let targetSettingsAvailable;
       try {
+        await verifyPersistence();
         for (const callback of exitCallbacks) callback();
+        const local = workerData.importOnly ? initialConfigImportData : controller.storageSnapshot();
+        const merge = TLPolicy.transferMerge(local, parsed, role || 0);
+        targetSettingsAvailable = role
+          ? merge.roles.some(({ current, after }) => current && after)
+          : undefined;
+        const selectedChoices = choices || (overwriteSettings
+          ? { settings: merge.roles.filter(({ after }) => after)
+            .map(({ role: roleId }) => roleId) }
+          : undefined);
+        const selectedSettings = new Set(Array.isArray(selectedChoices?.settings)
+          ? selectedChoices.settings.map(Number) : []);
+        const importedRoleIds = merge.roles.filter(({ before, after, role: roleId }) =>
+          after && (!before || selectedSettings.has(roleId))).map(({ role: roleId }) => roleId);
+        const { data } = TLPolicy.transferMergeData(local, parsed, role || 0, selectedChoices);
+        const sharedSettingsImported = importedRoleIds.length === 0 && local.config === undefined && data.config !== undefined;
+        const importRecords = importedRoleIds.length || sharedSettingsImported
+          ? configImportRecords(parsed, sourceFileName, { roleIds: importedRoleIds, all: sharedSettingsImported })
+          : [];
         let importedLogs = [];
         if (controller.prefs.storage.indexedDB && logStore.supported) {
           await controller.logReady;
@@ -939,7 +967,7 @@ async function runLocked() {
         await controller.mergeTransferLogs(parsed.logs);
         const before = controller.storageSnapshot();
         const affected = Object.keys(data).filter(TLPolicy.transferKey);
-      const beforeImportRecords = importRecords.map(({ key }) => [key, storage.getItem(key)]);
+        const beforeImportRecords = importRecords.map(({ key }) => [key, storage.getItem(key)]);
         const runningKeys = workerData.importOnly ? [] : [
           ...(controller.roleId || controller.roleHint
             ? [`${TLRuntime.PREFIX}:running:${controller.roleId || controller.roleHint}`] : []),
@@ -985,15 +1013,19 @@ async function runLocked() {
       } finally {
         if (!reloadRequested && !quitting) controller.reloading = false;
       }
-      return { reloading: true };
+      return targetSettingsAvailable === undefined
+        ? { reloading: true }
+        : { reloading: true, targetSettingsAvailable };
     }
-    const currentRoleId = targetGameRoleId() || parsed.meta.roleId;
+    const currentRoleId = actualTargetRole || parsed.meta.roleId;
+    if (actualTargetRole && controller.prefs.roleConfig === 'per-role' && controller.configRole !== actualTargetRole)
+      controller.setRole(actualTargetRole);
     const importRecords = configImportRecords(parsed, sourceFileName,
       { roleIds: currentRoleId ? [currentRoleId] : [], all: !currentRoleId });
     const previousConfig = controller.prefs;
     const beforeImportRecords = importRecords.map(({ key }) => [key, storage.getItem(key)]);
     try {
-      const result = controller.updateConfig({ ...parsed.config, roleConfig: controller.prefs.roleConfig });
+      const result = controller.updateConfig({ ...parsed.config, roleConfig: controller.prefs.roleConfig }, { roleId: currentRoleId || 0 });
       for (const { key, value } of importRecords) storage.setItem(key, JSON.stringify(value));
       storage.flush();
       return result;
@@ -1003,7 +1035,7 @@ async function runLocked() {
         else storage.setItem(key, value);
       }
       try {
-        controller.updateConfig(previousConfig);
+        controller.updateConfig(previousConfig, { roleId: currentRoleId || 0 });
         storage.flush();
       } catch {}
       throw error;
@@ -1091,8 +1123,8 @@ async function runLocked() {
       case 'status': return status();
       case 'statistics': return controller.stats?.summary() ?? null;
       case 'inventory': return inventory();
-      case 'getConfig':
-      case 'exportConfig': return controller.prefs;
+      case 'getConfig': return controller.prefs;
+      case 'exportConfig': return controller.exportConfig();
       case 'setConfig':
         if (!args.config || typeof args.config !== 'object' || Array.isArray(args.config)) throw new Error('配置格式不对');
         return controller.updateConfig(args.config);
@@ -1102,11 +1134,9 @@ async function runLocked() {
         controller.mapRates?.flush();
         controller.pendingMapRates?.forEach((rates) => rates.flush());
         storage.flush();
-        return controller.exportData(controller.prefs);
+        return controller.exportData();
       case 'importConfig': return importConfig(args.file, args.choices, {
         overwriteSettings: Boolean(args.overwriteSettings), sourceFileName: args.sourceFileName,
-        allowCrossSiteSettings: Boolean(args.allowCrossSiteSettings),
-        allowOtherRoles: Boolean(args.allowOtherRoles),
         expectedTargetRoleId: args.expectedTargetRoleId,
       });
       default: throw new Error('未知指令：' + name);
@@ -1176,8 +1206,6 @@ async function runLocked() {
         value = await importConfig(workerData.importOnly.file, workerData.importOnly.choices, {
           overwriteSettings: Boolean(workerData.importOnly.overwriteSettings),
           sourceFileName: workerData.importOnly.sourceFileName,
-          allowCrossSiteSettings: Boolean(workerData.importOnly.allowCrossSiteSettings),
-          allowOtherRoles: Boolean(workerData.importOnly.allowOtherRoles),
           expectedTargetRoleId: workerData.importOnly.expectedTargetRoleId,
         });
       } catch (error) {
@@ -1188,9 +1216,7 @@ async function runLocked() {
       } catch (error) {
         failure ||= error;
       }
-      parentPort.postMessage({ type: 'configImportResult', ok: !failure,
-        ...(failure ? { error: messageOf(failure) } : { value: publicData(value) }) });
-      parentPort.close();
+      sendConfigImportResult(value, failure);
     })().catch(fatal);
   } else if (connection.state !== 'revoked') connection.start();
 }

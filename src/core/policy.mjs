@@ -282,6 +282,20 @@
       return { depositKeys: notes.join('；'), sellKeys: same ? '与“整组存取快捷键”相同，暂不生效，请换一个组合' : '' };
     }
     const transferObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+    function hasConfigSettings(value, defaults = DEFAULTS) {
+      if (!transferObject(value)) return false;
+      return Object.entries(value).some(([key, setting]) => {
+        if (defaults === DEFAULTS && (key === 'version' || key === 'roleConfig')) return false;
+        const field = defaults === DEFAULTS.budget && key === 'expPerDay' ? 'skillExpPerDay' : key;
+        if (!Object.hasOwn(defaults, field)) return false;
+        const current = defaults[field];
+        if (transferObject(current)) return hasConfigSettings(setting, current);
+        if (Array.isArray(current)) return Array.isArray(setting);
+        if (typeof current === 'number') return (typeof setting === 'number' || typeof setting === 'string' && setting.trim()) &&
+          Number.isFinite(Number(setting));
+        return typeof setting === typeof current;
+      });
+    }
     function transferFile(text) {
       let file;
       try { file = JSON.parse(text); }
@@ -309,13 +323,44 @@
     // (shared settings and the role scope) and `config:<role>`.
     const transferKey = key => !/^(?:(?:running|lastPause|reloads)(?::|$)|lease:|(?:updates|panel|role)$|keep-awake)/.test(key);
     const transferRoleKey = key => /^config:\d+$/.test(key);
-    // The settings the current role gets from a file. A full export brings its own role scope; a settings file keeps
-    // the scope of this browser.
+    const transferRoleId = value => {
+      if (typeof value !== 'number' && typeof value !== 'string') return 0;
+      const id = num(value);
+      return Number.isSafeInteger(id) && id > 0 ? id : 0;
+    };
+    function transferScope(file) {
+      const scope = file.data.config?.roleConfig ?? file.config?.roleConfig;
+      if (scope === 'per-role' || scope === 'shared') return scope;
+      return Object.keys(file.data).some(transferRoleKey) ? 'per-role' : 'shared';
+    }
+    function transferSourceSettingsEntry(file, role) {
+      if (file.kind !== 'full') return null;
+      const { data, config: portable } = file, id = transferRoleId(role);
+      const scope = transferScope(file);
+      if (scope === 'shared' && hasConfigSettings(data.config))
+        return { settings: data.config, source: 'shared' };
+      if (!id) return null;
+      if (scope === 'per-role' && hasConfigSettings(data['config:' + id]))
+        return { settings: data['config:' + id], source: 'role' };
+      if (id === transferRoleId(file.meta?.roleId) && hasConfigSettings(portable))
+        return { settings: portable, source: 'exporter' };
+      return null;
+    }
+    function transferSourceSettings(file, role) {
+      return transferSourceSettingsEntry(file, role)?.settings ?? null;
+    }
+    function transferSettingsInfo(file, role) {
+      const entry = file.kind === 'full'
+        ? transferSourceSettingsEntry(file, role)
+        : hasConfigSettings(file.config) ? { settings: file.config, source: 'file' } : null;
+      if (!entry) return { available: false, defaults: false, settings: null, source: null };
+      const settings = file.kind === 'full' ? config({ ...entry.settings, roleConfig: transferScope(file) }) : config(entry.settings);
+      return { available: true, defaults: configChanges(DEFAULTS, settings).length === 0, settings, source: entry.source };
+    }
     function transferSettings(file, role, roleConfig) {
-      const global = file.kind === 'full' && transferObject(file.data.config) ? file.data.config : null;
-      if (!global) return config({ ...file.config, roleConfig });
-      const own = global.roleConfig === 'per-role' && role ? file.data['config:' + role] : null;
-      return config(transferObject(own) ? { ...own, roleConfig: 'per-role' } : global);
+      const settings = file.kind === 'full' ? transferSourceSettings(file, role) : file.config;
+      const scope = file.kind === 'full' ? transferScope(file) : roleConfig;
+      return hasConfigSettings(settings) ? config({ ...settings, roleConfig: scope }) : null;
     }
     function transferRoles(data) {
       const roles = Object.keys(data).filter(transferRoleKey).map(key => key.slice(7));
@@ -342,8 +387,7 @@
         const [, label, unit] = transferKind(key);
         counts.set(label, [(counts.get(label)?.[0] || 0) + 1, unit]);
       }
-      if (logs.length || cached.length || Object.keys(data).some(key => /^log(?:$|:)/.test(key)))
-        counts.set('日志', [logs.length + logMissing(cached, logs.filter(transferObject)).length, '条']);
+      counts.set('日志', [logs.length + logMissing(cached, logs.filter(transferObject)).length, '条']);
       return [...transferRoles(data), ...Array.from(counts, ([label, [count, unit]]) => label + '：' + count + ' ' + unit)];
     }
     // Role a stored key belongs to, 0 for none: `<name>:<role>[:…]`, except `alive:<map>:<role>`.
@@ -351,8 +395,8 @@
       const match = /^alive:[^:]+:(\d+)$/.exec(key) || /^(?!alive:)[A-Za-z]+:(\d+)(?::|$)/.exec(key);
       return match ? Number(match[1]) : 0;
     }
-    // The settings a role uses in a storage snapshot, or null when the snapshot holds none.
-    function storedSettings(data, role) {
+    // Local roles can still be using their browser's template. A source export only establishes settings saved for it.
+    function localSettings(data, role) {
       const global = transferObject(data.config) ? data.config : null;
       const own = global?.roleConfig === 'per-role' && role ? data['config:' + role] : null;
       return transferObject(own) ? config({ ...own, roleConfig: 'per-role' }) : global && config(global);
@@ -362,57 +406,71 @@
     // what only the file holds comes in. Per role on both sides, differing settings and differing records are listed;
     // each replaces the local copy only when chosen. Data of no role that differs stays local.
     function transferMerge(local, file, current) {
-      const data = file.data, exporter = num(file.meta?.roleId);
-      const rolesOf = (source, extra) => new Set([...Object.keys(source).filter(transferKey).map(transferKeyRole), extra]
-        .filter(role => Number.isSafeInteger(role) && role > 0));
+      const { data } = file, target = transferRoleId(current);
+      const rolesOf = (source, extra) => new Set([...Object.keys(source).filter(transferKey).map(transferKeyRole), ...extra]
+        .map(transferRoleId).filter(Boolean));
       // The current role counts as local once this browser has saved settings.
-      const mine = rolesOf(local, transferObject(local.config) ? num(current) : 0), theirs = rolesOf(data, exporter);
-      // A file without stored settings still carries the exporting role's.
-      const fileSettings = role => storedSettings(data, role) || (role === exporter && transferObject(file.config) ? config(file.config) : null);
-      const differs = key => transferKey(key) && !settingsKey(key) && !logCacheKey(key) &&
-        local[key] !== undefined && !sameJSON(local[key], data[key]);
+      const mine = rolesOf(local, transferObject(local.config) ? [target] : []);
+      const theirs = rolesOf(data, [file.meta?.roleId, ...(file.logs || []).map(entry => entry?.role)]);
+      // A shared full export can be saved before the source has loaded any character.
+      const shared = !theirs.size && transferSourceSettings(file, 0);
+      if (shared && target) theirs.add(target);
+      const recordKeys = Object.keys(data).filter(key => transferKey(key) && !settingsKey(key) && !logCacheKey(key));
+      const added = recordKeys.filter(key => !Object.hasOwn(local, key));
+      const differing = recordKeys.filter(key => Object.hasOwn(local, key) && !sameJSON(local[key], data[key]));
       const roles = [...new Set([...mine, ...theirs])].sort((a, b) => a - b).map(role => {
-        const before = mine.has(role) ? storedSettings(local, role) : null, after = theirs.has(role) ? fileSettings(role) : null;
+        const before = mine.has(role) ? localSettings(local, role) : null;
+        const source = theirs.has(role) && transferSourceSettings(file, role);
+        const after = source ? config(source) : null;
         const settings = before && after ? configChanges(before, after) : [];
-        const records = Object.keys(data).filter(key => differs(key) && transferKeyRole(key) === role);
+        const records = differing.filter(key => transferKeyRole(key) === role);
         const status = !mine.has(role) ? 'new' : !theirs.has(role) ? 'local' : settings.length || records.length ? 'conflict' : 'same';
-        return { role, current: role === num(current), status, before, after, settings, records };
+        const addedRecords = added.filter(key => transferKeyRole(key) === role);
+        return { role, current: role === target, status, before, after, settings, records, addedRecords };
       });
-      return { roles, kept: Object.keys(data).filter(key => differs(key) && !transferKeyRole(key)).length };
+      return { roles, kept: differing.filter(key => !transferKeyRole(key)).length, shared };
     }
-    // The storage writes of a merge and the resulting role scope. Roles whose settings end up different need one copy
-    // each, so a browser with shared settings switches to per-role copies; its shared settings stay the default.
+    // A shared destination stores per-role copies when the merged roles end up with different settings.
     function transferMergeData(local, file, current, choices = {}) {
-      const { roles } = transferMerge(local, file, current);
+      const { roles, shared } = transferMerge(local, file, current);
       const pick = new Set(array(choices.settings).map(Number)), take = new Set(array(choices.records).map(Number));
       const out = Object.create(null);
       for (const [key, value] of Object.entries(file.data)) {
         if (!transferKey(key) || settingsKey(key)) continue;
-        const mine = local[key], role = transferKeyRole(key);
+        const mine = Object.hasOwn(local, key) ? local[key] : undefined, role = transferKeyRole(key);
         if (logCacheKey(key) && Array.isArray(value) && Array.isArray(mine)) {
           const missing = logMissing(value.filter(transferObject), mine.filter(transferObject));
           if (missing.length) out[key] = [...missing, ...mine].sort((a, b) => num(b?.at) - num(a?.at)).slice(0, 60);
         } else if (mine === undefined || role && take.has(role) && !sameJSON(mine, value)) out[key] = value;
       }
+      const localGlobal = transferObject(local.config) ? local.config : null;
+      const before = localGlobal?.roleConfig === 'per-role' ? 'per-role' : 'shared';
+      if (!roles.some(role => role.after)) {
+        if (shared && !localGlobal) out.config = config(shared);
+        return { data: out, scope: { before, after: before } };
+      }
       const finals = new Map();
       for (const { role, status, before, after } of roles) {
-        const chosen = status === 'new' || status !== 'local' && pick.has(role) ? after || before : before || after;
+        const chosen = status === 'new' || pick.has(role) ? after || before : before || after;
         if (chosen) finals.set(role, chosen);
       }
-      const localGlobal = transferObject(local.config) ? local.config : null;
-      const base = config(localGlobal || (transferObject(file.data.config) ? file.data.config : file.config));
-      const list = [...finals.values()];
-      const perRole = base.roleConfig === 'per-role' || list.some(prefs => configChanges(list[0], prefs).length);
-      if (!perRole) out.config = { ...(list[0] || base), roleConfig: 'shared' };
+      const sharedSource = Boolean(transferSourceSettings(file, 0));
+      const sharedForCurrent = sharedSource && roles.some(role => role.current && role.after);
+      const list = [...finals.values()], base = config(localGlobal);
+      // Before login the destination's current role may be unlisted. Keep its existing template as the fallback.
+      const preserveTemplate = !sharedForCurrent && list.some(prefs => configChanges(base, prefs).length);
+      const perRole = before === 'per-role' || preserveTemplate || !localGlobal && !sharedSource ||
+        list.some(prefs => configChanges(list[0], prefs).length);
+      if (!perRole) out.config = { ...list[0], roleConfig: 'shared' };
       else {
+        // Keep the destination's template for unlisted or unconfigured roles.
         out.config = { ...base, roleConfig: 'per-role' };
         for (const [role, prefs] of finals) {
           const { roleConfig, ...values } = prefs;
           out['config:' + role] = values;
         }
       }
-      const scope = { before: localGlobal?.roleConfig === 'per-role' ? 'per-role' : 'shared', after: perRole ? 'per-role' : 'shared' };
-      return { data: out, scope };
+      return { data: out, scope: { before, after: perRole ? 'per-role' : 'shared' } };
     }
     const TRADE_CATEGORIES = {
       gem: '宝石', cotton: '棉布', mithril: '秘银', fragment: '残页', book: '技能书',
@@ -5008,7 +5066,8 @@
       tradeRules, tradeNeedsTarget, tradeTarget, tradeSafe, tradeAmount, tradeUnitText, tradeNet, tradeExpiry, tradeClaimText, tradeAssetNames,
       upkeepAction, upkeepRead,
       tradeOwnReads, tradeReads, tradePlans, tradeSells, TRADE_MAX_LISTINGS, tradeLotPrice, tradeBalance, tradeFunds, tradeProgress, tradeBought, tradeDone,
-      transferFile, configChanges, transferKey, transferRoleKey, transferSettings, transferSummary,
+      transferFile, configChanges, hasConfigSettings, transferKey, transferRoleKey, transferSettings, transferSummary,
+      transferSettingsInfo,
       transferKind, transferKeyRole, transferMerge, transferMergeData,
       CRIT_BASE, CRIT_RATE, CRIT_FLOOR, CRIT_DEF_OFFSET, CRIT_DEF_RATE, CRIT_DEF_DIVISOR, critMultiplier,
       CRIT_CHANCE_CAP, CRIT_MULT_CAP, critChance,
