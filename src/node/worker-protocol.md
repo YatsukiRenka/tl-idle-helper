@@ -42,6 +42,8 @@ Send `{ type: 'command', id, name, args }` with a unique `id` for each pending c
 
 When a full import or online core reload needs a fresh controller, the worker flushes and exits with code `75` if enabled or `76` if paused. Supervisors restart those workers immediately and pass the corresponding `autostart` value. Unexpected exits use crash backoff, which resets after ten continuous minutes online. Exit code `77` ends the worker slot. Once the supervisor is quitting, it does not restart workers.
 
+CLI workers always reconnect and resume the saved running state after connection recovery. `reconnect.enabled` and `reconnect.reloadAfterSeconds` are browser-only settings and do not control CLI recovery.
+
 The tl, tl2, and tl3 domains use the same game server and role IDs. Full imports merge every role's settings, records, and logs by role ID, even before the account has loaded a role. The merge uses `transferMerge` and `transferMergeData`, preserving local data on conflicts unless selected in `choices`. When the target role is known, the preview marks that role and reports whether its settings are present. Start the worker with `workerData.importOnly` for offline application. Set `previewOnly: true` inside `importOnly` to return a preview from saved storage without saving configuration. Both offline modes skip connection and saved relogin scheduling.
 
 ## Manual play
@@ -58,7 +60,7 @@ The worker checks guards against its current role, inventory and battle frame, a
 
 Manual and autopilot requests share a response conflict rule. An untagged waiter conflicts with every waiter of its response type. Requests that can receive an untagged snapshot use the same exclusive reservation. The worker applies the packet to state before completing a manual request, matches echoed IDs exactly, and accepts an untagged response only for its sole eligible waiter. An attributable `ERROR` completes the request with the server's message. The worker uses a 15-second wait where the browser has no response deadline. Read results and character updates go to the subscribed view. Confirmations and quantity prompts are part of the UI before an action is sent.
 
-After an untagged read times out, its reservation blocks only another request that could accept the same response. It lasts until the delayed reply, a connection reset, or a two-minute expiry. A sale that can receive an untagged reply keeps its reservation until the reply is drained or the connection resets, including reward-triggered sales. The worker also tracks fire-and-forget commands that can emit a generic `ERROR` and resolves a waiter only when the error has a unique owner.
+After an untagged read or a sale times out, its reservation blocks requests that could accept the same response. The reservation ends when the delayed reply arrives, the connection resets, or two minutes elapse after the timeout. Each reservation also has a hard expiry in case normal cleanup fails. Every sale gets its request ID before response reservation. The same ID goes to the waiter and outbound packet, so a matching late `SHOP_SELL_RESPONSE` releases its reservation. A reward-triggered sale keeps one pending scan while the response is reserved, then rechecks its candidates and logs if it drops the scan. The worker also tracks fire-and-forget commands that can emit a generic `ERROR` and resolves a waiter only when the error has a unique owner.
 
 | Action | Args | Command |
 | --- | --- | --- |

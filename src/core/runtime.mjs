@@ -163,13 +163,12 @@ import { TLPolicy } from './policy.mjs';
       if (id) writeStorage(RUNNING + ':' + id, flag);
       writeStorage(RUNNING, flag);
     }
-    const day = (d = new Date()) => {
-      return [
-        d.getFullYear(),
-        String(d.getMonth() + 1).padStart(2, '0'),
-        String(d.getDate()).padStart(2, '0'),
-      ].join('-');
-    };
+    const gameDay = P.gameDay;
+    const day = (d = new Date()) => [
+      d.getFullYear(),
+      String(d.getMonth() + 1).padStart(2, '0'),
+      String(d.getDate()).padStart(2, '0'),
+    ].join('-');
     const copy = (v) => {
       try {
         return JSON.parse(JSON.stringify(raw(v)));
@@ -439,7 +438,8 @@ import { TLPolicy } from './policy.mjs';
       return ALLOWED.has(action?.type) || (action?.type === 'USE_ITEM' &&
         (action.petHatch === true || action.doubleExp === true || action.ringsPotion === true));
     }
-    const responseHasId = (action) => ['ARENA_COMMAND', 'PET_COMMAND', 'RINGS_COMMAND', 'XIAOXIAO_COMMAND', 'ONLINE_LOTTERY_COMMAND', 'WELFARE_LOTTERY_COMMAND', 'MARKET_COMMAND', 'MATERIAL_FAIR_COMMAND'].includes(action.type) || action.petHatch;
+    const responseHasId = (action) => ['ARENA_COMMAND', 'PET_COMMAND', 'RINGS_COMMAND', 'XIAOXIAO_COMMAND', 'ONLINE_LOTTERY_COMMAND', 'WELFARE_LOTTERY_COMMAND', 'MARKET_COMMAND', 'MATERIAL_FAIR_COMMAND'].includes(action.type) || action.petHatch ||
+      (['SHOP_SELL', 'SHOP_SELL_BATCH'].includes(action.type) && action.payload?.requestId != null);
     const responseType = (action) => action.responseType || action.type + '_RESPONSE';
     const responseKey = (action) => JSON.stringify([responseType(action),
       responseHasId(action) ? action.requestId ?? action.payload?.requestId ?? null : null]);
@@ -453,9 +453,13 @@ import { TLPolicy } from './policy.mjs';
               return (c === 'x' ? r : (r & 3) | 8).toString(16);
             }) };
     }
-    function matchesResponse(waiter, packet) {
+    function matchesResponse(waiter, packet, soleSaleOwner = true) {
       if (waiter.doubleExp && (packet.success ?? packet.code === 200) &&
           !packet.data?.effects?.some((effect) => effect.type === 'DOUBLE_EXP_BUFF')) return false;
+      if (packet.type === waiter.responseType && waiter.responseType === 'SHOP_SELL_RESPONSE' && waiter.requestId != null) {
+        const requestId = packet.data?.requestId ?? packet.requestId;
+        return requestId == null ? soleSaleOwner : String(requestId) === String(waiter.requestId);
+      }
       return packet.type === waiter.responseType && (!responseHasId(waiter) ||
         packet.data?.requestId === waiter.requestId || (waiter.type === 'RINGS_COMMAND' &&
           (packet.requestId ?? packet.ringsRequestId) === waiter.requestId));
@@ -701,8 +705,9 @@ import { TLPolicy } from './policy.mjs';
       }
       record(packet, context) {
         // Some packets carry the role of another player (player info, arena snapshots).
-        const d = packet.data || {}, sent = d.roleInfo?.role || d.role,
-          role = sent && (sent.id == null || sent.id === context.roleId) ? sent : null;
+        const d = packet.data || {}, snapshot = d.roleInfo?.role ? d.roleInfo : d, sent = snapshot.role,
+          stale = snapshot.viewVersion && snapshot.viewVersion < context.viewVersion,
+          role = sent && !stale && (sent.id == null || sent.id === context.roleId) ? sent : null;
         const b = this.bucket(context.mapId), ok = packet.success !== false && d.success !== false;
         if (packet.type === 'COMBAT_REWARD' && ok) {
           const exp = typeof role?.currentExp === 'number' && this.exp !== undefined ? Math.max(0, role.currentExp - this.exp) : 0;
@@ -716,7 +721,9 @@ import { TLPolicy } from './policy.mjs';
           }
         }
         if (packet.type === 'USE_ITEM_RESPONSE' && ok) this.potions(d, context, b);
-        if (packet.type === 'SHOP_SELL_RESPONSE' && ok && this.money !== undefined)
+        const { saleBalance } = context;
+        if (saleBalance) b.sell += Math.max(0, saleBalance.after - saleBalance.before);
+        else if (packet.type === 'SHOP_SELL_RESPONSE' && ok && this.money !== undefined)
           b.sell += Math.max(0, Number(role?.money ?? this.money) - this.money);
         if (this.mapId !== context.mapId) {
           this.lastLowHpAt = this.lastDeathAt = 0;
@@ -731,6 +738,7 @@ import { TLPolicy } from './policy.mjs';
           this.exp = role.currentExp;
           this.money = Number(role.money) || 0;
         }
+        if (saleBalance) this.money = saleBalance.after;
         this.save();
       }
       potions(d, context, b) {
@@ -917,7 +925,7 @@ import { TLPolicy } from './policy.mjs';
         // fragmentWall and fragmentBattle: the time of the buckets that counted fragments, the base of their rates.
         const totals = () => ({ ...statsTotals(), cotton: 0, mithril: 0, fragmentWall: 0, fragmentBattle: 0 });
         const hour = totals(), previous = totals(), today = totals(), day24 = totals(), maps = {};
-        const h = Math.floor(this.now() / 3600000), date = new Date(this.now()).toDateString();
+        const h = Math.floor(this.now() / 3600000), date = gameDay(this.now());
         const add = (target, b) => {
           statsFields.forEach((k) => target[k] += b[k]);
           if (b.cotton === undefined) return;
@@ -931,7 +939,7 @@ import { TLPolicy } from './policy.mjs';
           if (+time >= h - 24 && +time <= h) add(day24, b);
           if (+time === h) add(hour, b);
           if (+time === h - 1) add(previous, b);
-          if (new Date(+time * 3600000).toDateString() === date) add(today, b);
+          if (gameDay(+time * 3600000) === date) add(today, b);
           add(maps[mapId] ||= { ...totals(), mapId: Number(mapId) }, b);
         }
         const recent = hour.wall < 600000 ? Object.fromEntries(Object.keys(hour).map((k) => [k, hour[k] + previous[k]])) : { ...hour };
@@ -952,6 +960,8 @@ import { TLPolicy } from './policy.mjs';
         this.lastClose = 0;
         this.authFailed = false;
         this.manualUntil = 0;
+        this.pendingBattleStarts = new Map();
+        this.partyFrameWait = null;
         this.packetTypes = [];
         this.cache = { potions: [], activityStatus: {}, forgePreviews: {}, market: new Map(), marketVersion: 0, viewedPlayers: new Map(),
           materialFair: {} };
@@ -1100,9 +1110,12 @@ import { TLPolicy } from './policy.mjs';
           if (this.connected) this.receivePacket(packet, this.socket);
         });
       }
-      enterSession() {
+      enterSession(role = this.character()?.role) {
         this.sessionReady = true;
         this.authFailed = false;
+        this.clearBattleStarts();
+        this.lastCombatFrame = null;
+        this.resetPartyFrameWait(role);
         this.cache.activityStatus = {};
         this.cache.forgePreviews = {};
         this.resetPets(this.character()?.role?.id);
@@ -1114,6 +1127,7 @@ import { TLPolicy } from './policy.mjs';
         this.fairRequests.clear();
         this.cache.arena = null;
         this.cache.arenaMatch = null;
+        this.arenaMatchSequence = 0;
         this.cache.trial = null;
         this.cache.rings = null;
         this.ringsCombatState = null;
@@ -1129,6 +1143,62 @@ import { TLPolicy } from './policy.mjs';
         this.cache.pets = null;
         this.cache.petHall = Object.create(null);
         this.petListRequired = false;
+      }
+      clearBattleStarts(roleId, mapId) {
+        const pendingStarts = this.pendingBattleStarts || (this.pendingBattleStarts = new Map());
+        if (roleId == null) {
+          pendingStarts.clear();
+          return;
+        }
+        for (const [key, pending] of pendingStarts)
+          if (pending.roleId === P.num(roleId) && (mapId == null || pending.mapId === P.num(mapId)))
+            pendingStarts.delete(key);
+      }
+      pendingBattleStart(roleId, mapId, now = Date.now()) {
+        const pendingStarts = this.pendingBattleStarts || (this.pendingBattleStarts = new Map());
+        for (const [key, pending] of pendingStarts)
+          if (now >= pending.deadline) pendingStarts.delete(key);
+        return pendingStarts.get(P.num(roleId) + ':' + P.num(mapId)) || null;
+      }
+      sendBattleStart(mapId, send) {
+        const role = this.character()?.role, roleId = P.num(role?.id), targetMapId = P.num(mapId ?? role?.mapId);
+        if (!roleId || !targetMapId) return false;
+        const now = Date.now();
+        if (this.pendingBattleStart(roleId, targetMapId, now)) {
+          this.battleStartReason = '等待进入战斗';
+          return false;
+        }
+        const sent = send();
+        if (sent === false) return false;
+        const pendingStarts = this.pendingBattleStarts || (this.pendingBattleStarts = new Map());
+        pendingStarts.set(roleId + ':' + targetMapId, {
+          roleId, mapId: targetMapId, deadline: now + BATTLE_START_RETRY_MS,
+        });
+        this.battleStartReason = '等待进入战斗';
+        return true;
+      }
+      resetPartyFrameWait(role) {
+        const roleId = P.num(role?.id), mapId = P.num(role?.mapId);
+        if (!roleId || !P.PARTY_MAP_IDS.includes(mapId)) {
+          this.partyFrameWait = null;
+          return;
+        }
+        this.partyFrameWait = {
+          roleId,
+          mapId,
+          startedAt: Date.now(),
+          sawFrame: false,
+          baseline: host.page.battleFrame?.(),
+        };
+      }
+      partyFramePending(roleId, mapId, now = Date.now()) {
+        const wait = this.partyFrameWait;
+        if (!wait || wait.roleId !== P.num(roleId) || wait.mapId !== P.num(mapId) ||
+            wait.sawFrame || now >= wait.startedAt + 5000) return false;
+        const frame = host.page.battleFrame?.(), baseline = wait.baseline;
+        wait.sawFrame = !!frame && (!baseline || frame.sessionId !== baseline.sessionId ||
+          frame.sequence !== baseline.sequence || frame.receivedAt > baseline.receivedAt);
+        return !wait.sawFrame;
       }
       syncRingsCombatRole(roleId) {
         if (this.ringsCombatRole !== roleId) this.ringsCombatState = null;
@@ -1169,6 +1239,20 @@ import { TLPolicy } from './policy.mjs';
         if (!first && (!hall?.hasMore || data.page !== hall.pages + 1)) return;
         this.cache.petHall[waiter.petId] = { at: first ? Date.now() : hall.at, pages: data.page,
           hasMore: data.hasMore, listings: (first ? [] : hall.listings).concat(copy(data.listings)) };
+      }
+      recordArenaMatch(match) {
+        if (!match?.matchId) return;
+        const current = this.cache.arenaMatch;
+        if (!match.active && current?.matchId !== match.matchId) return;
+        if (current?.matchId !== match.matchId) this.arenaMatchSequence = 0;
+        const sequence = this.arenaMatchSequence ?? current?.combat?.sequence ?? 0;
+        if (match.combat && match.combat.sequence <= sequence) return;
+        if (match.combat) this.arenaMatchSequence = match.combat.sequence;
+        this.cache.arenaMatch = {
+          ...copy(match),
+          ...(!match.combat && current?.combat ? { combat: current.combat } : {}),
+          at: Date.now(),
+        };
       }
       clearInvasion(roleId = null) {
         this.cache.invasion = null;
@@ -1211,6 +1295,8 @@ import { TLPolicy } from './policy.mjs';
         }
       }
       attach(socket, adopted = false) {
+        if (this.socket !== socket) this.clearBattleStarts();
+        if (this.socket !== socket) this.partyFrameWait = null;
         if (this.socket !== socket) this.marketPages?.cancelPending();
         this.socket = socket;
         this.adopted = adopted;
@@ -1252,6 +1338,8 @@ import { TLPolicy } from './policy.mjs';
           this.marketPages?.cancelPending();
           this.sessionReady = false;
           this.lastClose = Date.now();
+          this.clearBattleStarts();
+          this.partyFrameWait = null;
           for (const waiter of this.pendingWaiters())
             this.rejectWaiter(waiter, new Error('连接中断，已发动作等待新角色快照核对'));
           this.onDisconnect();
@@ -1267,6 +1355,22 @@ import { TLPolicy } from './policy.mjs';
           if (typeof packet.type === 'string') this.receivePacket(packet, socket);
         });
       }
+      // The host brackets its own compact sale reducer so stats see only a balance change the store accepted.
+      trackCompactSale(packet, apply) {
+        const sale = packet.type === 'SHOP_SELL_RESPONSE' && packet.success && packet.data?.removedEquipment
+          ? packet.data : null;
+        const c = sale && this.character();
+        if (!c?.role || String(c.role.id) !== sale.roleId ||
+            c.viewVersion !== sale.baseVersion || !(sale.viewVersion > c.viewVersion)) return apply();
+
+        const before = Number(c.role.money ?? c.role.moneyCopper);
+        const result = apply();
+        const after = Number(c.role?.money ?? c.role?.moneyCopper);
+        if (c.viewVersion === sale.viewVersion && String(c.role?.id) === sale.roleId &&
+            Number.isFinite(before) && Number.isFinite(after))
+          this.recordStats?.(packet, { before, after });
+        return result;
+      }
       // Every packet of the main socket, and the lanes' packets with battle deltas rebuilt into COMBAT_STATE frames.
       receivePacket(packet, socket) {
         this.lastMessage = Date.now();
@@ -1277,14 +1381,29 @@ import { TLPolicy } from './policy.mjs';
         if (type === 'QINHUANG_RESPONSE' && packet.success && packet.data?.action === 'BROWSE')
           this.cache.qinhuang = { parties: copy(P.array(packet.data.parties)), at: Date.now() };
         if (type === 'COMBAT_STATE') {
-          const roleId = P.num(this.character()?.role?.id);
+          const role = this.character()?.role, roleId = P.num(role?.id),
+            packetRoleId = packet.data?.roleId ?? packet.data?.player?.roleId,
+            members = P.array(packet.data?.partyMembers),
+            ownFrame = (packetRoleId == null || P.num(packetRoleId) === roleId) &&
+              (!members.length || members.some((member) => P.num(member?.roleId) === roleId));
           this.syncTargetRole(roleId);
           const stage = packet.data?.stage, previous = this.lastCombatFrame;
+          const mapId = P.num(packet.data?.mapId ?? role?.mapId);
+          if (packet.success !== false && ownFrame && typeof stage === 'string') {
+            const wait = this.partyFrameWait;
+            if (wait?.roleId === roleId && wait.mapId === mapId) wait.sawFrame = true;
+            if (stage !== 'idle') this.clearBattleStarts(roleId, mapId);
+          }
           if (host.page.battleMenuToggle && packet.success !== false && typeof stage === 'string') {
             if (stage === 'idle' || previous?.roleId !== roleId || this.lastMessage - previous.at >= BATTLE_FRAME_FRESH_MS)
               this.warnedBattleMismatch = false;
             this.lastCombatFrame = { roleId, stage, at: this.lastMessage };
           }
+        }
+        if (type === 'COMBAT_ERROR') {
+          const roleId = packet.data?.roleId ?? packet.roleId ?? this.character()?.role?.id,
+            mapId = packet.data?.mapId ?? packet.mapId ?? this.character()?.role?.mapId;
+          this.clearBattleStarts(roleId, mapId);
         }
         if (type === 'COMBAT_STATE' && (this.cache.rings?.rings?.run ||
             P.RINGS_MAP_IDS.includes(P.num(this.character()?.role?.mapId)))) {
@@ -1320,7 +1439,7 @@ import { TLPolicy } from './policy.mjs';
           this.authFailed = true;
           this.sessionReady = false;
         }
-        if (type === 'ENTER_GAME_RESPONSE' && packet.success && packet.data?.role?.id) this.enterSession();
+        if (type === 'ENTER_GAME_RESPONSE' && packet.success && packet.data?.role?.id) this.enterSession(packet.data.role);
         if (type === 'GET_PLAYER_INFO_RESPONSE' && packet.success && packet.data?.role?.id) {
           const data = packet.data, role = data.role,
             entries = this.cache.viewedPlayers || (this.cache.viewedPlayers = new Map()), id = P.num(role.id);
@@ -1369,6 +1488,13 @@ import { TLPolicy } from './policy.mjs';
           (this.cache.activityStamp || (this.cache.activityStamp = {})).wushuang = Date.now();
         }
         const data = packet.data;
+        if (type === 'SYSTEM_MSG' && data?.notificationId) {
+          this.syncPetRole(this.character()?.role?.id);
+          if (data.state && typeof data.state === 'object' && !Array.isArray(data.state)) {
+            this.cache.pets = { state: copy(data.state), at: Date.now() };
+            this.petListRequired = false;
+          } else this.petListRequired = true;
+        }
         if (type === 'XIAOXIAO_RESPONSE' && packet.success && data?.board?.page === 0) {
           this.syncInvasionRole(this.character()?.role?.id);
           this.cache.invasion = { board: copy(data.board), at: Date.now() };
@@ -1425,9 +1551,9 @@ import { TLPolicy } from './policy.mjs';
           if (data.action === 'open' && data.token)
             Object.assign(arena, { token: data.token, tokenAt: Date.now() });
         }
-        const match = type === 'ARENA_STATE' ? data :
-          type === 'ARENA_RESPONSE' && data?.action === 'challenge' ? data.battle : null;
-        if (match) this.cache.arenaMatch = { ...copy(match), at: Date.now() };
+        const match = type === 'ARENA_STATE' && packet.success ? data :
+          type === 'ARENA_RESPONSE' && packet.success ? data?.battle : null;
+        if (match) this.recordArenaMatch(match);
         if (type === 'TRIAL_RESPONSE' && data?.trial) {
           const trial = data.trial, at = Date.now(), role = this.character()?.role?.id;
           const ended = this.cache.trial?.trial?.run && trial.run === null;
@@ -1444,7 +1570,14 @@ import { TLPolicy } from './policy.mjs';
         }
         this.packetTypes.push({ type, time: this.lastMessage });
         this.packetTypes = this.packetTypes.slice(-40);
-        const pending = this.pendingWaiters(), waiter = pending.find((w) => matchesResponse(w, packet));
+        const pending = this.pendingWaiters();
+        const soleSaleOwner = type === 'SHOP_SELL_RESPONSE' ? () => {
+          const current = [...this.pendingWaiters(), ...(this.lateWaiters || [])]
+            .filter((candidate) => candidate.socket === socket && candidate.responseType === 'SHOP_SELL_RESPONSE' &&
+              (candidate.lateUntil == null || Date.now() < candidate.lateUntil));
+          return current.length === 1;
+        } : () => false;
+        const waiter = pending.find((w) => matchesResponse(w, packet, soleSaleOwner()));
         if (type === 'PET_RESPONSE') this.recordPetResponse(packet, waiter);
         const answered = !!waiter;
         if (answered) waiter.answered = true;
@@ -1452,7 +1585,7 @@ import { TLPolicy } from './policy.mjs';
           if (Date.now() >= late.lateUntil) {
             this.lateWaiters.delete(late);
             clearTimeout(late.lateTimer);
-          } else if (!answered && late.socket === socket && matchesResponse(late, packet)) {
+          } else if (!answered && late.socket === socket && matchesResponse(late, packet, soleSaleOwner())) {
             this.lateWaiters.delete(late);
             clearTimeout(late.lateTimer);
             late.answered = true;
@@ -1469,7 +1602,8 @@ import { TLPolicy } from './policy.mjs';
               unattributed ? '服务器返回错误“' + message + '”，无法确定对应哪个查询' :
                 current.label + '：等待响应时服务器提示“' + message + '”', type), { serverMessage: message }));
           }
-        this.recordStats?.(packet);
+        if (!(type === 'SHOP_SELL_RESPONSE' && packet.data?.removedEquipment))
+          this.recordStats?.(packet);
         this.filler?.response(packet);
         const manual = this.manualResponse;
         if (manual && manual.type === type) {
@@ -1481,7 +1615,7 @@ import { TLPolicy } from './policy.mjs';
             this.syncState(packet);
             this.onMessage(type, packet);
           } catch (error) {
-            if (waiter && this.hasWaiter(waiter) && matchesResponse(waiter, packet))
+            if (waiter && this.hasWaiter(waiter) && matchesResponse(waiter, packet, soleSaleOwner()))
               this.rejectWaiter(
                 waiter,
                 this.requestError(
@@ -1497,7 +1631,7 @@ import { TLPolicy } from './policy.mjs';
             else this.log('页面状态更新异常：' + safeMessage(error.message), 'warning');
             return;
           }
-          if (waiter && this.hasWaiter(waiter) && matchesResponse(waiter, packet)) {
+          if (waiter && this.hasWaiter(waiter) && matchesResponse(waiter, packet, soleSaleOwner())) {
             if (waiter.interference)
               this.rejectWaiter(
                 waiter,
@@ -1551,7 +1685,13 @@ import { TLPolicy } from './policy.mjs';
         return battle;
       }
       setBattle(start) {
-        if (!start || !host.page.battleMenuToggle) return host.page.setBattle(this, start);
+        if (!start) return host.page.setBattle(this, start);
+        if (!host.page.battleMenuToggle) {
+          this.battleStartReason = null;
+          if (this.battle().stage !== 'idle') return true;
+          const role = this.character()?.role;
+          return this.sendBattleStart(role?.mapId, () => host.page.setBattle(this, start));
+        }
         this.battleStartReason = null;
         const battle = this.battle();
         if (battle.stage !== 'idle') {
@@ -1716,7 +1856,8 @@ import { TLPolicy } from './policy.mjs';
           qinhuang: this.cache.qinhuang || null,
           ringsDirty: this.ringsEpoch !== this.ringsConfirmed,
           ringsDirtyAt: this.ringsDirtyAt ?? null,
-          combatPower: c.combatPower,
+          upgradeExp: c.upgradeExp,
+          combatPower: r.combatPower ?? 0,
           warehouseEquipCount: Array.isArray(c.warehouseEquips) ? c.warehouseEquips.length : 0,
           warehouseEquips: copy(c.warehouseEquips) || [],
           warehouseItems: copy(c.warehouseItems) || [],
@@ -1828,8 +1969,17 @@ import { TLPolicy } from './policy.mjs';
         if ((!query && this.waiter) || this.responsePending(action))
           return Promise.reject(new Error('上一个动作尚未完成'));
         if (action.type === 'COMBAT_START') {
-          this.socket.send(JSON.stringify({ type: action.type, payload: {} }));
-          return Promise.resolve({ success: true });
+          if (host.page.battleMenuToggle) {
+            this.socket.send(JSON.stringify({ type: action.type, payload: {} }));
+            return Promise.resolve({ success: true });
+          }
+          return Promise.resolve({
+            success: true,
+            deferred: !this.sendBattleStart(action.payload?.mapId, () => {
+              this.socket.send(JSON.stringify({ type: action.type, payload: action.payload || {} }));
+              return true;
+            }),
+          });
         }
         if (action.type === 'UPDATE_SETTINGS') {
           const c = this.character();
@@ -2043,15 +2193,15 @@ import { TLPolicy } from './policy.mjs';
         this.bridge.onMessage = (type, packet) => this.received(type, packet);
         this.bridge.onTowerEnd = () => this.towerEnded();
         this.bridge.onLateResponse = (waiter, packet, elapsedMs) => this.lateResponse(waiter, packet, elapsedMs);
-        this.bridge.recordStats = (packet) => {
-          const own = this.bridge.character()?.role,
+        this.bridge.recordStats = (packet, saleBalance) => {
+          const character = this.bridge.character(), own = character?.role,
             sent = packet.data?.roleInfo?.role || packet.data?.role,
             role = sent && (!own || sent.id === own.id) ? sent : own;
           this.ensureStats(role?.id);
           if (!role || !this.stats) return;
           let settings = packet.type === 'COMBAT_REWARD' ? role.settings || {} : {};
           try { if (typeof settings === 'string') settings = JSON.parse(settings); } catch { settings = {}; }
-          this.stats.record(packet, { roleId: role.id, mapId: role.mapId,
+          this.stats.record(packet, { roleId: role.id, mapId: role.mapId, saleBalance, viewVersion: character?.viewVersion,
             doubleExp: settings.doubleExp?.buffExpireTime > Date.now(),
             potionPrice: (name) => Number(arraySafe(this.bridge.cache.potions).find((p) => p.name === name)?.price) || 0 });
         };
@@ -2598,7 +2748,7 @@ import { TLPolicy } from './policy.mjs';
         if (role !== roleTag(this)) return this.exportLogs();
         return P.logText(P.logPrune([...pending, ...entries], this.prefs.logs.keepDays));
       }
-      ledgerKey(date = day()) {
+      ledgerKey(date = gameDay()) {
         return PREFIX + ':ledger:' + this.roleId + ':' + date;
       }
       ringsDaily(r, roleId = this.roleId) {
@@ -2610,6 +2760,11 @@ import { TLPolicy } from './policy.mjs';
       }
       // 秦皇地宫 with 自动组队 (P.partyPlan): one party step instead of a lone battle. True when the step took this tick.
       async partyTurn(s, runtime, now) {
+        if (this.prefs.battle?.party && this.bridge.partyFramePending?.(s.role?.id, s.role?.mapId, now)) {
+          this.reason = '等待秦皇地宫战斗状态';
+          this.paint();
+          return true;
+        }
         const a = P.partyPlan(s, this.prefs, now, { stage: runtime.stage, members: P.array(runtime.party).length,
           blocked: (key) => (this.suppressed.get(key) || 0) > now });
         if (!a || (this.suppressed.get(a.key) || 0) > now) return false;
@@ -2647,7 +2802,7 @@ import { TLPolicy } from './policy.mjs';
         this.saveLedger();
       }
       invasionResult(a, before, result) {
-        if (this.ledger.day !== day()) this.setRole(this.roleId);
+        if (this.ledger.day !== gameDay()) this.setRole(this.roleId);
         const { action, runId, teamId } = a.payload, daily = this.invasionDaily();
         const visit = this.invasionVisit, data = result.data || {};
         if (!result.success) {
@@ -2774,18 +2929,17 @@ import { TLPolicy } from './policy.mjs';
       }
       setRole(id) {
         this.ensureGearState(id);
-        if (this.roleId !== id || this.ledger?.day !== day()) {
+        if (this.roleId !== id || this.ledger?.day !== gameDay()) {
           if (this.roleId !== id) {
             this.invasionAwaitPush = false;
             this.invasionVisit = null;
             this.lockedNoticeKeys = new Set();
           }
           this.roleId = id;
-          // Recruiting teams and two-hour rounds can span local midnight.
-          const yesterday = new Date();
-          yesterday.setDate(yesterday.getDate() - 1);
-          this.invasionPriorRefused = readStorage(this.ledgerKey(day(yesterday)), null)?.invasion?.refused;
-          this.ledger = P.normalizeLedger(readStorage(this.ledgerKey(), null), day());
+          // Recruiting teams and two-hour rounds can span game midnight.
+          const yesterday = new Date(Date.now() - 24 * 60 * 60 * 1000);
+          this.invasionPriorRefused = readStorage(this.ledgerKey(gameDay(yesterday)), null)?.invasion?.refused;
+          this.ledger = P.normalizeLedger(readStorage(this.ledgerKey(), null), gameDay());
           this.saveLedger();
           this.activity = null;
           this.suppressed.clear();
@@ -2969,7 +3123,7 @@ import { TLPolicy } from './policy.mjs';
       status() {
         const s = this.bridge.state(),
           battle = this.bridge.battle(),
-          today = day(),
+          today = gameDay(),
           roleId = P.num(s?.role?.id);
         const sourceLedger = roleId
           ? this.roleId === roleId && this.ledger?.day === today
@@ -3199,8 +3353,8 @@ import { TLPolicy } from './policy.mjs';
       }
       tradeData(role) {
         const saved = role ? readTagged('tradeData', role, null) : null;
-        return { progress: saved?.progress || {}, daily: saved?.daily?.day === day() ? saved.daily :
-          { day: day(), income: {}, spent: {} } };
+        return { progress: saved?.progress || {}, daily: saved?.daily?.day === gameDay() ? saved.daily :
+          { day: gameDay(), income: {}, spent: {} } };
       }
       resetTradeProgress(id) {
         const role = P.num(this.bridge.state()?.role?.id);
@@ -3397,6 +3551,14 @@ import { TLPolicy } from './policy.mjs';
       }
       async execute(a, queryBatch = null) {
         if (this.reloading) return;
+        if (a.type === 'COMBAT_START') {
+          const role = this.bridge.state()?.role;
+          if (this.bridge.pendingBattleStart?.(role?.id, a.payload?.mapId ?? role?.mapId)) {
+            this.reason = '等待进入战斗';
+            this.paint();
+            return;
+          }
+        }
         if (!this.acquireLease()) {
           this.reason = '此角色已在另一标签页托管';
           return;
@@ -3505,6 +3667,11 @@ import { TLPolicy } from './policy.mjs';
             }
           }
           const result = await this.bridge.request(a, this.responseTimeout());
+          if (a.type === 'COMBAT_START') {
+            this.reason = '等待进入战斗';
+            this.paint();
+            return;
+          }
           if (trade) { await this.tradeResult(a, before, result, buyFunds); return; }
           if (a.warehouseMove) {
             this.warehouseMoveResult(a, before, result.success ?? result.code === 200, result.message);
@@ -4285,7 +4452,7 @@ import { TLPolicy } from './policy.mjs';
     const arraySafe = (v) => (Array.isArray(v) ? v : []);
     return {
       Stats, MapRates, statsNumber, statsDuration, requestAllowed, matchesResponse, mergeTargets, Controller, Bridge, ALLOWED, PREFIX, readStorage, writeStorage, taggedKey, readTagged, saveConfigField, day, safeMessage, createTicker, createKeepAwake, createLogStore, createPaintScheduler, scoringState, copy,
-      useHost, memoryStorage, raw, storeField, arraySafe,
+      useHost, memoryStorage, raw, storeField, arraySafe, gameDay, day,
     };
   })();
   if (typeof module !== 'undefined' && module.exports) module.exports.TLRuntime = TLRuntime;

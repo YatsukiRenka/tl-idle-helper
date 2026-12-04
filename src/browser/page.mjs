@@ -220,6 +220,12 @@ import { TLRuntime } from '../core/runtime.mjs';
               const deliver = (message) => Reflect.apply(handler, this, [message]);
               let message = event;
               try { message = pages.receive(event, deliver); } catch {}
+              if (typeof message?.data === 'string' && message.data.includes('"SHOP_SELL_RESPONSE"')) {
+                let packet;
+                try { packet = JSON.parse(message.data); } catch {}
+                if (packet?.type === 'SHOP_SELL_RESPONSE')
+                  return pages.bridge.trackCompactSale(packet, () => deliver(message));
+              }
               if (message) return deliver(message);
             } : null;
             native?.set?.call(socket, wrapped);

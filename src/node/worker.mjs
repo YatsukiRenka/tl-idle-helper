@@ -219,9 +219,10 @@ async function runLocked() {
   };
   const lateBridgeReservations = new Map();
   const reducerSaleReservations = new Map();
+  let pendingRewardSaleScan = null;
   const requestIdResponseTypes = new Set([
     'ARENA_COMMAND', 'PET_COMMAND', 'RINGS_COMMAND', 'XIAOXIAO_COMMAND', 'ONLINE_LOTTERY_COMMAND',
-    'WELFARE_LOTTERY_COMMAND', 'MARKET_COMMAND', 'MATERIAL_FAIR_COMMAND',
+    'WELFARE_LOTTERY_COMMAND', 'MARKET_COMMAND', 'MATERIAL_FAIR_COMMAND', 'SHOP_SELL', 'SHOP_SELL_BATCH',
   ]);
   const bridgeRequest = controller.bridge.request.bind(controller.bridge);
   controller.bridge.request = async (action, timeout) => {
@@ -234,7 +235,7 @@ async function runLocked() {
     const responseType = action.responseType || `${action.type}_RESPONSE`;
     const requestId = keyed ? action.payload?.requestId : null;
     const reservation = await responseRegistry.acquire(responseType, requestId, 'autopilot',
-      () => quitting || reloadRequested, 3_000, { commandType: action.type });
+      () => quitting || reloadRequested, 3_000, { commandType: action.type, activeTimeoutMs: timeout });
     let retainedLate = false;
     try {
       if (quitting || reloadRequested) throw new Error('工作线程即将退出');
@@ -373,15 +374,16 @@ async function runLocked() {
   function retainUntaggedTimeout(reservation, error) {
     const waiter = error?.waiter;
     const sale = waiter?.responseType === 'SHOP_SELL_RESPONSE';
-    const lateUntil = sale ? Infinity : Number(waiter?.lateUntil);
-    if (error?.code !== 'RESPONSE_TIMEOUT' || !waiter || (waiter.requestId != null && !sale) ||
-        (!sale && (!Number.isFinite(lateUntil) || lateUntil <= Date.now()))) return false;
+    const lateUntil = Number(waiter?.lateUntil);
+    if (error?.code !== 'RESPONSE_TIMEOUT' || !waiter || (waiter.requestId != null && !sale)) return false;
+    if (!Number.isFinite(lateUntil) || lateUntil <= Date.now()) return false;
     const entry = reservation.entry;
     entry.waiter = waiter;
     entry.lateUntil = lateUntil;
-    const timer = sale ? null : setTimeout(() => releaseLateBridgeReservation(entry), lateUntil - Date.now());
+    const timer = setTimeout(() => releaseLateBridgeReservation(entry), lateUntil - Date.now());
     timer?.unref?.();
     lateBridgeReservations.set(entry, { reservation, timer });
+    responseRegistry.wake();
     return true;
   }
 
@@ -425,8 +427,12 @@ async function runLocked() {
     const held = reducerSaleReservations.get(entry);
     if (!held) return false;
     clearTimeout(held.timer);
-    entry.lateUntil = Infinity;
-    reducerSaleReservations.set(entry, { ...held, timer: null });
+    const lateUntil = Date.now() + 120_000;
+    entry.lateUntil = lateUntil;
+    const timer = setTimeout(() => releaseReducerSaleReservation(entry), lateUntil - Date.now());
+    timer.unref?.();
+    reducerSaleReservations.set(entry, { ...held, timer });
+    responseRegistry.wake();
     return true;
   }
 
@@ -455,27 +461,45 @@ async function runLocked() {
     for (const entry of [...reducerSaleReservations.keys()]) releaseReducerSaleReservation(entry);
   }
 
-  async function sendReducerBatchSale(response) {
-    const cancelled = () => quitting || reloadRequested || connection.state !== 'online';
-    let reservation;
-    try {
-      reservation = await responseRegistry.acquire('SHOP_SELL_RESPONSE', null, 'autopilot', cancelled, 1_000,
-        { commandType: 'SHOP_SELL_BATCH' });
-    } catch {
-      return false;
+  function sendReducerBatchSale(response) {
+    const roleEquipIds = Array.isArray(response.payload?.roleEquipIds) ? response.payload.roleEquipIds : [];
+    if (pendingRewardSaleScan?.cancelled) pendingRewardSaleScan = null;
+    if (pendingRewardSaleScan) {
+      for (const id of roleEquipIds) pendingRewardSaleScan.roleEquipIds.set(String(id), id);
+      return true;
     }
-    let sent = false;
+    const scan = { payload: response.payload, roleEquipIds: new Map(roleEquipIds.map((id) => [String(id), id])),
+      requestId: randomUUID(), cancelled: false };
+    pendingRewardSaleScan = scan;
+    void runReducerBatchSale(scan);
+    return true;
+  }
+
+  async function runReducerBatchSale(scan) {
+    const cancelled = () => scan.cancelled || quitting || reloadRequested || connection.state !== 'online';
+    let reservation, sent = false;
     try {
-      if (cancelled() || monitorPersistence()) return false;
-      const originalIds = Array.isArray(response.payload?.roleEquipIds) ? response.payload.roleEquipIds : [];
-      const currentCandidates = new Set(state.rewardSaleCandidates().map((item) => String(item.id)));
-      const roleEquipIds = originalIds.filter((id) => currentCandidates.has(String(id)));
-      if (!roleEquipIds.length) return false;
-      const requestId = connection.channels.size ? randomUUID() : null;
+      reservation = await responseRegistry.acquire('SHOP_SELL_RESPONSE', scan.requestId, 'autopilot', cancelled, 0,
+        { commandType: 'SHOP_SELL_BATCH', activeTimeoutMs: connection.timings?.stageResponseTimeout });
+      if (cancelled()) {
+        controller.log('连接已断开，奖励出售已跳过', 'warning');
+        return false;
+      }
+      if (monitorPersistence()) {
+        controller.log('数据保存尚未恢复，奖励出售已跳过', 'warning');
+        return false;
+      }
+      const currentCandidates = new Set(state.rewardSaleCandidates()
+        .filter((item) => !item.isLocked).map((item) => String(item.id)));
+      const roleEquipIds = [...scan.roleEquipIds]
+        .filter(([key]) => currentCandidates.has(key)).map(([, id]) => id);
+      if (!roleEquipIds.length) {
+        controller.log('奖励出售等待期间装备已变化，跳过出售', 'warning');
+        return false;
+      }
       const entry = reservation.entry;
-      entry.requestId = requestId;
-      connection.send('SHOP_SELL_BATCH', { ...response.payload, roleEquipIds,
-        ...(requestId == null ? {} : { requestId }) });
+      entry.requestId = scan.requestId;
+      connection.send('SHOP_SELL_BATCH', { ...scan.payload, roleEquipIds, requestId: scan.requestId });
       entry.reducerAutoSale = true;
       const timeoutMs = Math.max(1, Number(connection.timings?.stageResponseTimeout) || 15_000);
       const timer = setTimeout(() => retainReducerSaleReservation(entry), timeoutMs);
@@ -484,10 +508,14 @@ async function runLocked() {
       sent = true;
       return true;
     } catch (error) {
-      try { controller.log(`Native sale send failed: ${messageOf(error)}`, 'warning'); } catch {}
+      try {
+        if (cancelled()) controller.log('连接已断开，奖励出售已跳过', 'warning');
+        else controller.log(`奖励出售失败：${messageOf(error)}`, 'warning');
+      } catch {}
       return false;
     } finally {
-      if (!sent) reservation.release();
+      if (!sent) reservation?.release();
+      if (pendingRewardSaleScan === scan) pendingRewardSaleScan = null;
     }
   }
 
@@ -721,7 +749,7 @@ async function runLocked() {
     responseRegistry.genericErrorDecision = '';
     let response;
     try {
-      response = state.receive(detail);
+      response = controller.bridge.trackCompactSale(detail, () => state.receive(detail));
       if (['ENTER_GAME_RESPONSE', 'ROLE_SYNC_RESPONSE'].includes(detail.type) && detail.success) reducerFailures = 0;
     } catch (error) {
       reducerFailures++;
@@ -743,6 +771,7 @@ async function runLocked() {
   connection.addEventListener('state', ({ detail }) => {
     const { state: next, message, level } = detail;
     if (next !== 'online') {
+      if (pendingRewardSaleScan) pendingRewardSaleScan.cancelled = true;
       releaseLateBridgeReservations();
       releaseReducerSaleReservations();
       responseRegistry.clearGenericCommands();
@@ -1089,6 +1118,7 @@ async function runLocked() {
   function requestReload() {
     if (reloadRequested || quitting) return;
     reloadRequested = true;
+    responseRegistry.wake();
     commands = commands.then(async () => {
       await shutdown();
       process.exit(controller.enabled ? 75 : 76);
@@ -1179,7 +1209,10 @@ async function runLocked() {
       manualTasks.add(task);
       return;
     }
-    if (name === 'quit') quitting = true;
+    if (name === 'quit') {
+      quitting = true;
+      responseRegistry.wake();
+    }
     commands = commands.then(async () => {
       try {
         if (name === 'quit') {
