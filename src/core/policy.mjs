@@ -1,5 +1,6 @@
   const TLPolicy = (() => {
     const GAME_DAY_OFFSET = 8 * 60 * 60 * 1000;
+    const MAX_TIMER_MS = 2147483647;
     function gameDay(time = Date.now()) {
       // Daily budgets follow the game's UTC+8 clock, regardless of host timezone.
       return new Date(new Date(time).getTime() + GAME_DAY_OFFSET).toISOString().slice(0, 10);
@@ -342,7 +343,17 @@
     function transferScope(file) {
       const scope = file.data.config?.roleConfig ?? file.config?.roleConfig;
       if (scope === 'per-role' || scope === 'shared') return scope;
-      return Object.keys(file.data).some(transferRoleKey) ? 'per-role' : 'shared';
+      if (Object.keys(file.data).some(transferRoleKey)) return 'per-role';
+      return hasConfigSettings(file.data.config) ? 'shared' : hasConfigSettings(file.config) ? 'per-role' : 'shared';
+    }
+    function localTransferScope(data) {
+      if (data.config?.roleConfig === 'per-role') return 'per-role';
+      if (data.config?.roleConfig === 'shared') return 'shared';
+      if (Object.keys(data).some(transferRoleKey)) return 'per-role';
+      return 'shared';
+    }
+    function pristineSettings(settings) {
+      return !settings || configChanges(DEFAULTS, config(settings)).length === 0;
     }
     function transferSourceSettingsEntry(file, role) {
       if (file.kind !== 'full') return null;
@@ -350,6 +361,8 @@
       const scope = transferScope(file);
       if (scope === 'shared' && hasConfigSettings(data.config))
         return { settings: data.config, source: 'shared' };
+      if (scope === 'shared' && portable?.roleConfig === 'shared' && hasConfigSettings(portable))
+        return { settings: portable, source: 'shared' };
       if (!id) return null;
       if (scope === 'per-role' && hasConfigSettings(data['config:' + id]))
         return { settings: data['config:' + id], source: 'role' };
@@ -414,69 +427,205 @@
     }
     const sameJSON = (a, b) => JSON.stringify(a) === JSON.stringify(b);
     // A full import merges into this browser's storage (`local`, keys without the prefix): nothing local is removed and
-    // what only the file holds comes in. Per role on both sides, differing settings and differing records are listed;
-    // each replaces the local copy only when chosen. Data of no role that differs stays local.
-    function transferMerge(local, file, current) {
+    // what only the file holds comes in. Pristine local settings yield to file settings; customized settings and
+    // differing records replace the local copy only when chosen.
+    function transferMerge(local, file, current, choices = {}) {
       const { data } = file, target = transferRoleId(current);
       const rolesOf = (source, extra) => new Set([...Object.keys(source).filter(transferKey).map(transferKeyRole), ...extra]
         .map(transferRoleId).filter(Boolean));
-      // The current role counts as local once this browser has saved settings.
-      const mine = rolesOf(local, transferObject(local.config) ? [target] : []);
+      const sourceScope = transferScope(file), destinationScope = localTransferScope(local);
+      const selectedRoles = [...array(choices.settings), ...array(choices.roleSettings)];
+      const selectedRoleIds = new Set(selectedRoles.map(transferRoleId).filter(Boolean));
+      const localRoles = rolesOf(local, [target]);
+      const mine = rolesOf(local, [target, ...selectedRoles]);
       const theirs = rolesOf(data, [file.meta?.roleId, ...(file.logs || []).map(entry => entry?.role)]);
-      // A shared full export can be saved before the source has loaded any character.
-      const shared = !theirs.size && transferSourceSettings(file, 0);
-      if (shared && target) theirs.add(target);
+      const sourceShared = sourceScope === 'shared' ? transferSourceSettings(file, 0) : null;
+      const shared = Boolean(sourceShared && !theirs.size);
+      if (sourceShared && target) theirs.add(target);
       const recordKeys = Object.keys(data).filter(key => transferKey(key) && !settingsKey(key) && !logCacheKey(key));
       const added = recordKeys.filter(key => !Object.hasOwn(local, key));
       const differing = recordKeys.filter(key => Object.hasOwn(local, key) && !sameJSON(local[key], data[key]));
       const roles = [...new Set([...mine, ...theirs])].sort((a, b) => a - b).map(role => {
-        const before = mine.has(role) ? localSettings(local, role) : null;
-        const source = theirs.has(role) && transferSourceSettings(file, role);
+        const localRoleExists = localRoles.has(role);
+        // Compare new per-role rows with their inherited template while keeping them new for choice handling.
+        const effectiveBefore = localRoleExists || selectedRoleIds.has(role) ||
+          sourceScope === 'per-role' || destinationScope === 'per-role'
+          ? localSettings(local, role) : null;
+        const before = localRoleExists ? effectiveBefore : null;
+        const source = sourceScope === 'shared' && sourceShared
+          ? sourceShared
+          : theirs.has(role) && transferSourceSettings(file, role);
         const after = source ? config(source) : null;
-        const settings = before && after ? configChanges(before, after) : [];
+        const localEffectiveDefaults = pristineSettings(effectiveBefore);
+        const localDefaults = !localRoleExists || localEffectiveDefaults;
+        const settings = after
+          ? configChanges(effectiveBefore || DEFAULTS, after)
+          : [];
         const records = differing.filter(key => transferKeyRole(key) === role);
-        const status = !mine.has(role) ? 'new' : !theirs.has(role) ? 'local' : settings.length || records.length ? 'conflict' : 'same';
+        const status = !after ? localRoleExists ? 'local' : 'new'
+          : records.length ? 'conflict'
+            : settings.length ? localDefaults ? 'default' : 'conflict'
+              : localRoleExists ? 'same' : 'new';
         const addedRecords = added.filter(key => transferKeyRole(key) === role);
-        return { role, current: role === target, status, before, after, settings, records, addedRecords };
+        return { role, current: role === target, status, before, effectiveBefore, after,
+          settings,
+          settingsConflict: Boolean(after && localRoleExists && settings.length && !localDefaults &&
+            !(sourceScope === 'shared' && destinationScope === 'shared')),
+          localDefaults,
+          localEffectiveDefaults,
+          sourceScope, source: source ? (sourceScope === 'shared' ? 'shared' : transferSourceSettingsEntry(file, role)?.source) : null,
+          records, addedRecords };
       });
-      return { roles, kept: differing.filter(key => !transferKeyRole(key)).length, shared };
+      const localGlobal = transferObject(local.config) ? local.config : null;
+      const sharedSettings = sourceShared && destinationScope === 'shared'
+        ? transferSettingsDecision(localGlobal, sourceShared, 'shared') : null;
+      const template = sourceShared && destinationScope === 'per-role'
+        ? transferSettingsDecision(localGlobal, sourceShared, 'per-role') : null;
+      return { roles, kept: differing.filter(key => !transferKeyRole(key)).length, shared,
+        settingsScope: sourceScope, localScope: destinationScope, sharedSettings, template };
+    }
+    function transferSettingsDecision(before, source, scope) {
+      const local = before ? config({ ...before, roleConfig: scope }) : config({ roleConfig: scope });
+      const after = config({ ...source, roleConfig: scope });
+      const localDefaults = pristineSettings(before ? config(before) : null);
+      const settings = configChanges(local, after);
+      const status = !settings.length ? 'same' : localDefaults ? 'default' : 'conflict';
+      return { before: local, after, settings, localDefaults, status };
     }
     // A shared destination stores per-role copies when the merged roles end up with different settings.
-    function transferMergeData(local, file, current, choices = {}) {
-      const { roles, shared } = transferMerge(local, file, current);
+    function transferMergeData(local, file, current, choices = {}, { durableLogs } = {}) {
+      const plan = transferMerge(local, file, current, choices);
+      const { roles, shared } = plan;
+      const cacheDurableLogs = Array.isArray(durableLogs) ? [...durableLogs, ...array(file.logs)] : null;
       const pick = new Set(array(choices.settings).map(Number)), take = new Set(array(choices.records).map(Number));
+      const explicitRoleSettings = Array.isArray(choices.roleSettings);
+      const rolePick = new Set(explicitRoleSettings ? choices.roleSettings.map(transferRoleId).filter(Boolean) : []);
       const out = Object.create(null);
       for (const [key, value] of Object.entries(file.data)) {
         if (!transferKey(key) || settingsKey(key)) continue;
         const mine = Object.hasOwn(local, key) ? local[key] : undefined, role = transferKeyRole(key);
-        if (logCacheKey(key) && Array.isArray(value) && Array.isArray(mine)) {
-          const missing = logMissing(value.filter(transferObject), mine.filter(transferObject));
-          if (missing.length) out[key] = [...missing, ...mine].sort((a, b) => num(b?.at) - num(a?.at)).slice(0, 60);
+        if (logCacheKey(key)) {
+          if (!Array.isArray(value)) continue;
+          if (mine === undefined) {
+            const incoming = value.filter(transferObject).slice(0, 60);
+            if (incoming.length) out[key] = incoming;
+            continue;
+          }
+          if (!Array.isArray(mine)) continue;
+          const saved = mine.filter(transferObject);
+          const malformedLocal = mine.filter(entry => !transferObject(entry));
+          const incoming = value.filter(transferObject);
+          const missing = logMissing(incoming, saved);
+          if (!missing.length) continue;
+          const cacheAdditions = missing;
+          const retainedObjects = Array.isArray(cacheDurableLogs) ? logMissing(saved, cacheDurableLogs) : saved;
+          const retained = [...malformedLocal, ...retainedObjects];
+          const combined = [...cacheAdditions, ...saved].sort((a, b) => num(b?.at) - num(a?.at));
+          const additions = logMissing(combined, retainedObjects).slice(0, Math.max(0, 60 - retained.length));
+          const merged = [...retained, ...additions].sort((a, b) => num(b?.at) - num(a?.at));
+          if (additions.length && !sameJSON(merged, mine)) out[key] = merged;
         } else if (mine === undefined || role && take.has(role) && !sameJSON(mine, value)) out[key] = value;
       }
-      const localGlobal = transferObject(local.config) ? local.config : null;
-      const before = localGlobal?.roleConfig === 'per-role' ? 'per-role' : 'shared';
-      if (!roles.some(role => role.after)) {
-        if (shared && !localGlobal) out.config = config(shared);
-        return { data: out, scope: { before, after: before } };
+      const localGlobal = transferObject(local.config) ? config(local.config) : null;
+      const before = plan.localScope;
+      const fileScope = plan.settingsScope;
+      const sourceShared = fileScope === 'shared' ? transferSourceSettings(file, 0) : null;
+      const importedSettings = (settings, scope) => {
+        if (!settings) return null;
+        const { roleConfig, ...values } = config({ ...settings, roleConfig: scope });
+        return values;
+      };
+      const changed = (left, right) => configChanges(left || DEFAULTS, right || DEFAULTS).length > 0;
+
+      if (sourceShared && before === 'shared') {
+        if (Array.isArray(choices.roleSettings)) {
+          const selected = rolePick;
+          const template = localGlobal || config({ roleConfig: 'per-role' });
+          const source = config({ ...sourceShared, roleConfig: 'per-role' });
+          const roleIds = new Set([...roles.map(entry => entry.role), ...selected]);
+          const selectedChanged = [...selected].some(role => {
+            const currentSettings = localSettings(local, role) || localGlobal || config({ roleConfig: 'shared' });
+            return changed(currentSettings, source);
+          });
+          if (!selectedChanged) return { data: out, scope: { before, after: before } };
+          out.config = { ...template, roleConfig: 'per-role' };
+          for (const role of roleIds) {
+            const existingRole = local['config:' + role];
+            const currentSettings = localSettings(local, role) || localGlobal || config({ roleConfig: 'shared' });
+            if (selected.has(role) && changed(currentSettings, source))
+              out['config:' + role] = importedSettings(source, 'per-role');
+            else if (existingRole && changed(config({ ...existingRole, roleConfig: 'per-role' }), currentSettings))
+              out['config:' + role] = importedSettings(currentSettings, 'per-role');
+          }
+          return { data: out, scope: { before, after: 'per-role' } };
+        }
+        const localSettingsValue = localGlobal || config({ roleConfig: 'shared' });
+        const source = config({ ...sourceShared, roleConfig: 'shared' });
+        const legacyChoice = choices.shared === undefined && roles.some(({ role }) => pick.has(role));
+        const takeShared = pristineSettings(localGlobal) || choices.shared === true || legacyChoice;
+        if (takeShared && changed(localSettingsValue, source)) out.config = source;
+        return { data: out, scope: { before, after: 'shared' } };
       }
+
+      if (sourceShared && before === 'per-role') {
+        const template = localGlobal || config({ roleConfig: 'per-role' });
+        const source = config({ ...sourceShared, roleConfig: 'per-role' });
+        const takeTemplate = choices.template === true || !explicitRoleSettings && pristineSettings(localGlobal);
+        if (takeTemplate && changed(template, source)) out.config = { ...source, roleConfig: 'per-role' };
+        const selected = new Set([...pick, ...rolePick]);
+        for (const entry of roles) {
+          if (!entry.after || !entry.role) continue;
+          const own = Object.hasOwn(local, 'config:' + entry.role);
+          const beforeRole = entry.before || template;
+          const roleSelected = explicitRoleSettings ? rolePick.has(entry.role) : selected.has(entry.role);
+          const keepCustomLocal = choices.keepSettings === true && !entry.localEffectiveDefaults;
+          const useFile = explicitRoleSettings ? roleSelected :
+            (!keepCustomLocal && entry.localDefaults) || roleSelected;
+          const currentRole = own
+            ? config({ ...local['config:' + entry.role], roleConfig: 'per-role' }) : beforeRole;
+          if (useFile) {
+            if ((!own && takeTemplate) || !changed(currentRole, source)) continue;
+            out['config:' + entry.role] = importedSettings(source, 'per-role');
+          } else if (!explicitRoleSettings && takeTemplate && !own && entry.before &&
+              !entry.localDefaults && changed(beforeRole, source)) {
+            out['config:' + entry.role] = importedSettings(beforeRole, 'per-role');
+          }
+        }
+        return { data: out, scope: { before, after: 'per-role' } };
+      }
+
+      if (!roles.some(role => role.after)) return { data: out, scope: { before, after: before } };
       const finals = new Map();
-      for (const { role, status, before, after } of roles) {
-        const chosen = status === 'new' || pick.has(role) ? after || before : before || after;
+      for (const entry of roles) {
+        const { role, after } = entry;
+        const localSettingsValue = entry.before || entry.effectiveBefore;
+        const keepCustomLocal = choices.keepSettings === true && !entry.localEffectiveDefaults;
+        const useFile = explicitRoleSettings ? rolePick.has(role) :
+          (!keepCustomLocal && entry.localDefaults) || pick.has(role);
+        const chosen = after && useFile ? after
+          : localSettingsValue || (!explicitRoleSettings ? after : null);
         if (chosen) finals.set(role, chosen);
       }
-      const sharedSource = Boolean(transferSourceSettings(file, 0));
-      const sharedForCurrent = sharedSource && roles.some(role => role.current && role.after);
       const list = [...finals.values()], base = config(localGlobal);
       // Before login the destination's current role may be unlisted. Keep its existing template as the fallback.
-      const preserveTemplate = !sharedForCurrent && list.some(prefs => configChanges(base, prefs).length);
-      const perRole = before === 'per-role' || preserveTemplate || !localGlobal && !sharedSource ||
+      const preserveTemplate = list.some(prefs => configChanges(base, prefs).length);
+      const perRole = before === 'per-role' || preserveTemplate || !localGlobal ||
         list.some(prefs => configChanges(list[0], prefs).length);
-      if (!perRole) out.config = { ...list[0], roleConfig: 'shared' };
+      if (!perRole) {
+        const result = { ...list[0], roleConfig: 'shared' };
+        if (!localGlobal || changed(localGlobal, result)) out.config = result;
+      }
       else {
         // Keep the destination's template for unlisted or unconfigured roles.
-        out.config = { ...base, roleConfig: 'per-role' };
+        const template = { ...base, roleConfig: 'per-role' };
+        if (!localGlobal || before !== 'per-role' || changed(localGlobal, template)) out.config = template;
         for (const [role, prefs] of finals) {
+          const existing = local['config:' + role];
+          const previous = before === 'per-role' && existing
+            ? config({ ...existing, roleConfig: 'per-role' }) : config(template);
+          const staleOverrideDiffers = before === 'shared' && existing &&
+            changed(config({ ...existing, roleConfig: 'per-role' }), prefs);
+          if (!changed(previous, prefs) && !staleOverrideDiffers) continue;
           const { roleConfig, ...values } = prefs;
           out['config:' + role] = values;
         }
@@ -604,8 +753,8 @@
       p.hidden.maxLevel = Math.max(1, Math.min(100, integer(p.hidden.maxLevel)));
       if (!['auto', 'ice', 'fire', 'poison', 'holy'].includes(p.hidden.claimElement))
         p.hidden.claimElement = 'auto';
-      p.tickMs = Math.max(700, integer(p.tickMs, 1000));
-      p.requestTimeoutMs = Math.max(6000, integer(p.requestTimeoutMs, 10000));
+      p.tickMs = Math.max(700, Math.min(MAX_TIMER_MS, integer(p.tickMs, 1000)));
+      p.requestTimeoutMs = Math.max(6000, Math.min(MAX_TIMER_MS, integer(p.requestTimeoutMs, 10000)));
       p.warehouse.minQuality = Math.min(5, Math.max(1, integer(p.warehouse.minQuality, 3)));
       p.gems.maxLevel = Math.min(6, Math.max(1, integer(p.gems.maxLevel, 3)));
       const lockMinQuality = Number(p.lock.minQuality);
@@ -5264,6 +5413,115 @@
       if (mode === 'TAILOR_ADD_MATERIAL') return bags.filter((b) => id(b) >= 5008 && id(b) <= 5015 || id(b) >= 5017 && id(b) <= 5024).sort((a, b) => (id(b) >= 5017 ? id(b) - 5017 : id(b) - 5008) - (id(a) >= 5017 ? id(a) - 5017 : id(a) - 5008) || bound(a, b));
       return [];
     }
+    function settingsCandidates(s, prefs) {
+      const p = config(prefs), result = {
+        'battle.mapId': mapChoices([]).map(([id, name]) => ({ id: num(id), name })),
+        'gear.profile': [
+          { id: 'auto', name: '自动' },
+          { id: 'farm', name: profileLabel('farm') },
+        ],
+      };
+      if (!num(s?.role?.id)) return result;
+      const rows = (values) => {
+        const candidates = new Map();
+        for (const value of values) {
+          const id = num(value?.id), name = String(value?.name || '').trim();
+          if (Number.isSafeInteger(id) && id > 0 && name && !candidates.has(id))
+            candidates.set(id, { id, name });
+        }
+        return [...candidates.values()].sort((a, b) => a.id - b.id);
+      };
+      const equipmentRows = () => [...array(s.equipments), ...array(s.warehouseEquips)].filter(Boolean).map((equipment) => {
+        const id = equipmentTemplateId(equipment), item = equipment?.equipTmpl || lookup(s.allEquipTemplates, id) || template(equipment);
+        return { id, name: item?.name };
+      });
+      const materialRows = () => [...array(s.bagItems), ...array(s.warehouseItems)]
+        .filter((item) => MATERIAL_TYPES.includes(num(item?.itemTmpl?.type, 3)))
+        .map((item) => ({ id: materialId(item), name: item?.itemTmpl?.name }));
+      const forgeRows = () => {
+        const sectionIds = new Set([
+          ...array(s.bagItems).map(materialId),
+          ...(p.smithy.fromWarehouse ? array(s.warehouseItems).map(materialId) : []),
+        ].filter((id) => id >= 5044 && id <= 5049));
+        const candidates = [];
+        for (const id of sectionIds) {
+          const section = materialBag(s, id);
+          let preview = section
+            ? s.forgePreviews?.[num(section.id)] ?? s.forgePreviews?.['item:' + id]
+            : null;
+          if (!section && p.smithy.fromWarehouse && array(s.warehouseItems).some((item) =>
+            materialId(item) === id && materialUsable(s, item)))
+            preview = s.forgePreviews?.['item:' + id];
+          for (const entry of array(preview)) {
+            const item = entry?.tmpl || entry?.equipTmpl || lookup(s.allEquipTemplates, entry?.id);
+            if (item && num(item.id) === num(entry?.id) && num(item.reqLevel) > 0 &&
+                num(item.slotType) >= 1 && num(item.slotType) <= 11)
+              candidates.push({ id: item.id, name: item.name });
+          }
+        }
+        return candidates;
+      };
+      const craftRows = () => {
+        const ids = new Set(TAILOR_DEFENSE.concat(TAILOR_JEWELRY));
+        for (const set of array(s.equipSets)) {
+          if (EXCHANGE_SETS.includes(set?.name))
+            for (const id of array(parse(set.equipTmplIds, []))) ids.add(num(id));
+        }
+        return [...ids].map((id) => {
+          const item = lookup(s.allEquipTemplates, id);
+          return item && num(item.id) === id && num(item.reqLevel) > 0 && num(item.reqLevel) <= num(s.role.level)
+            ? { id, name: item.name } : null;
+        }).filter(Boolean);
+      };
+
+      if (Array.isArray(s.maps))
+        result['battle.mapId'] = mapChoices(s.maps).map(([id, name]) => ({ id: num(id), name }));
+      result['gear.profile'] = [
+        ...result['gear.profile'],
+        ...ASSAULT_IDS.filter((id) => assaultAvailable(s, p, id))
+          .map((id) => ({ id, name: profileLabel(id) })),
+      ];
+      if (Array.isArray(s.bagItems) && (array(s.potionTemplates).length || array(s.bagItems).some((item) =>
+        item?.itemTmpl && ['HP', 'MP'].some((attr) => potionEffect(item.itemTmpl, attr) > 0)))) {
+        result['potions.hpPriority'] = rows(potionChoices(s, 'HP'));
+        result['potions.mpPriority'] = rows(potionChoices(s, 'MP'));
+      }
+      const loadedSkillBook = Array.isArray(s.characterSkills?.hearts);
+      const loadedLegacySkills = array(s.skills).some((skill) => skill?.skillDetail);
+      if (loadedSkillBook || loadedLegacySkills) {
+        const skillNames = new Map(array(s.characterSkills?.skills)
+          .map((entry) => [num(entry?.definition?.id), entry?.definition?.name]));
+        result['growth.skillPriority'] = rows(upgradeEntries(s).flatMap((entry) => {
+          const ranks = array(entry.ranks);
+          return ranks.map((id, index) => ({ id, name: num(id) === num(entry.id) || ranks.length === 1 && index === 0
+            ? entry.name : skillNames.get(num(id)) }));
+        }));
+      }
+      if (Array.isArray(s.equipments) && Array.isArray(s.warehouseEquips))
+        result['sell.keepTemplateIds'] = rows(equipmentRows());
+      if (Array.isArray(s.bagItems) && Array.isArray(s.warehouseItems))
+        result['sell.materialIds'] = rows(materialRows());
+      if (Array.isArray(s.bagItems) && Array.isArray(s.warehouseItems) && s.forgePreviews && typeof s.forgePreviews === 'object') {
+        const sections = [...new Set([
+          ...array(s.bagItems).filter((item) => materialId(item) >= 5044 && materialId(item) <= 5049 && materialUsable(s, item))
+            .map(materialId),
+          ...(p.smithy.fromWarehouse ? array(s.warehouseItems)
+            .filter((item) => materialId(item) >= 5044 && materialId(item) <= 5049 && materialUsable(s, item))
+            .map(materialId) : []),
+        ])];
+        const previewsLoaded = sections.every((id) => {
+          const section = materialBag(s, id);
+          return Array.isArray(section
+            ? s.forgePreviews[num(section.id)] ?? s.forgePreviews['item:' + id]
+            : s.forgePreviews['item:' + id]);
+        });
+        if (previewsLoaded) result['smithy.artifactIds'] = rows(forgeRows());
+      }
+      if ((s.allEquipTemplates instanceof Map && s.allEquipTemplates.size > 0 ||
+          Array.isArray(s.allEquipTemplates) && s.allEquipTemplates.length > 0) && Array.isArray(s.equipSets))
+        result['craft.targetIds'] = rows(craftRows());
+      return result;
+    }
     return {
       gameDay,
       logFilter, logPrune, logSize, logText, logCutoff, logSummary, logCombine, logMissing, logTime,
@@ -5271,6 +5529,7 @@
       WAREHOUSE_CAPACITY,
       mapChoices,
       DEFAULTS,
+      MAX_TIMER_MS,
       eventHotkey,
       WEIGHTS,
       GEM_ATTR,
@@ -5294,7 +5553,7 @@
       upkeepAction, upkeepRead,
       tradeOwnReads, tradeReads, tradePlans, tradeSells, TRADE_MAX_LISTINGS, tradeLotPrice, tradeBalance, tradeFunds, tradeProgress, tradeBought, tradeDone,
       transferFile, configChanges, hasConfigSettings, transferKey, transferRoleKey, transferSettings, transferSummary,
-      transferSettingsInfo,
+      transferSettingsInfo, transferScope,
       transferKind, transferKeyRole, transferMerge, transferMergeData,
       CRIT_BASE, CRIT_RATE, CRIT_FLOOR, CRIT_DEF_OFFSET, CRIT_DEF_RATE, CRIT_DEF_DIVISOR, critMultiplier,
       CRIT_CHANCE_CAP, CRIT_MULT_CAP, critChance,
@@ -5338,6 +5597,7 @@
       potionPick,
       potionThreshold,
       potionOrder,
+      settingsCandidates,
       skillCost, upgradeEntries, skillCandidates, skillAction,
       synthRate, synthUnits,
       petScreenable, claimedLocked, petRoomBlocked, PET_FULL_TEXT,

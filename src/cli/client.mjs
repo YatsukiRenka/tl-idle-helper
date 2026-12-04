@@ -76,6 +76,17 @@ function mergeLogEntries(account, previous, incoming) {
   return sortRecentLogs(entries);
 }
 
+function configImportResultMessage(result) {
+  const { settings, records, logs, scopeChanged } = result?.writeSummary || {};
+  const writes = [settings > 0 && `设置 ${settings} 份`, records > 0 && `记录 ${records} 项`,
+    logs > 0 && `日志 ${logs} 条`, scopeChanged && '保存方式已变更'].filter(Boolean);
+  if (result?.changed && writes.length) return `配置已导入：${writes.join(' · ')}`;
+  if (result?.message) return result.message;
+  if (result?.identical) return '文件与本地一致，没有改动';
+  if (result?.changed === false) return '本地设置已保留';
+  return result?.reloading ? '已导入全量配置，正在重启工作线程' : '配置已导入';
+}
+
 export function createConfigImportCommand(sendRequest) {
   return async (roleId, name, args = {}) => {
     if (!['previewConfigImport', 'importConfig'].includes(name) || typeof args.path !== 'string')
@@ -89,18 +100,20 @@ export function createConfigImportCommand(sendRequest) {
     }
     const hash = createHash('sha256').update(bytes).digest('hex');
     const file = bytes.toString('utf8');
+    if ((args.previewHash || name === 'importConfig') && args.previewHash !== hash)
+      throw new Error('配置文件在预览后已变化，请重新预览');
     if (name === 'previewConfigImport') {
-      const preview = await sendRequest(roleId, { type: 'command', name, args: { file } });
+      const preview = await sendRequest(roleId, { type: 'command', name, args: {
+        file, ...(args.choices ? { choices: args.choices } : {}),
+      } });
       return { ...preview, fileName: path.basename(filePath), previewHash: hash };
     }
-    if (!args.previewHash || args.previewHash !== hash)
-      throw new Error('配置文件在预览后已变化，请重新预览');
     const result = await sendRequest(roleId, { type: 'command', name, args: {
       file, sourceFileName: args.sourceFileName || path.basename(filePath),
       ...(args.choices ? { choices: args.choices } : {}),
       ...(args.expectedTargetRoleId ? { expectedTargetRoleId: args.expectedTargetRoleId } : {}),
     } });
-    return { ...result, message: result?.reloading ? '已导入全量配置，正在重启工作线程' : '配置已导入' };
+    return { ...result, message: configImportResultMessage(result) };
   };
 }
 

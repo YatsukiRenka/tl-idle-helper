@@ -1,4 +1,5 @@
 import { TLPolicy } from '../core/policy.mjs';
+import { SETTING_CHOICES, SETTING_FIELDS, TRADE_RULE_CHOICES, qualityChoices, settingChoicesFor, tradeCategoryChoices, warehouseKeyChoices } from '../core/settings.mjs';
 import { TLRuntime } from '../core/runtime.mjs';
 import { TLUpdates } from './updates.mjs';
 
@@ -16,16 +17,6 @@ import { TLUpdates } from './updates.mjs';
       ['system', '系统', [['settings', '设置'], ['updates', '更新']]],
     ];
     const PANEL_KEY = 'tl-autopilot-v1:panel';
-    const warehouseKeyChoices = TLPolicy.warehouseKeys.map(keys => [keys, keys.split('+')
-      .map(key => key[0].toUpperCase() + key.slice(1)).concat('右键').join(' + ')]);
-    const qualityChoices = [
-      [1, '白色（1）'],
-      [2, '蓝色（2）'],
-      [3, '紫色（3）'],
-      [4, '橙色（4）'],
-      [5, '红色（5）'],
-    ];
-    const tradeCategoryChoices = Object.entries(TLPolicy.TRADE_CATEGORIES).map(([key, name]) => [key, name + '（大类）']);
     const tradeKindLabels = { sell: '上架', buy: '采购' };
     const pathGet = (o, path) => path.split('.').reduce((v, k) => v?.[k], o);
     const pathSet = (o, path, value) => {
@@ -1015,12 +1006,16 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         if (this.tooltip && !this.tooltip.hidden) this.tooltip.hidden = true;
       }
       field(label, path, options = {}, result = null) {
+        const sharedField = SETTING_FIELDS[path];
+        options = { ...sharedField, ...options };
+        if (sharedField) options.dependsOn = sharedField.dependsOn;
         const value = pathGet(this.pending, path), id = 'tl-field-' + path.replaceAll('.', '-'),
           dependency = typeof options.dependsOn === 'string' ? { path: options.dependsOn, value: true } : options.dependsOn,
           disabled = dependency && pathGet(this.pending, dependency.path) !== dependency.value,
           message = disabled ? '' : this.validationMessage(path, value, options),
           described = id + '-error',
           attrs = `data-path="${path}" id="${id}"${disabled ? ' disabled' : ''}${dependency ? ` data-depends-on="${dependency.path}" data-depends-value="${esc(JSON.stringify(dependency.value))}"` : ''}`;
+        if (!options.choices && settingChoicesFor(path, value)) options.choices = settingChoicesFor(path, value);
         let control;
         if (typeof value === 'boolean')
           control = `<input type="checkbox" role="switch" ${attrs} ${value ? 'checked' : ''}${path.endsWith('.enabled') || label.includes('总开关') ? ' data-master="true"' : ''} aria-label="${esc(label)}" aria-describedby="${described}">`;
@@ -1052,7 +1047,11 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
           if (page === 'status') add('section', '当前状态', '');
           let fields = [];
           builder.field = (label, path, options = {}) => {
-            fields.push({ label, path, options });
+            const common = SETTING_FIELDS[path] || {};
+            const merged = { ...common, ...options };
+            if (SETTING_FIELDS[path]) merged.dependsOn = common.dependsOn;
+            if (!merged.choices && settingChoicesFor(path, pathGet(this.pending, path))) merged.choices = settingChoicesFor(path, pathGet(this.pending, path));
+            fields.push({ label, path, options: merged });
             return '';
           };
           builder.sectionHTML = (title, content, first, options = {}) => {
@@ -1224,10 +1223,15 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         file.role = role;
         let detail;
         if (file.kind === 'full') {
+          file.logs = TLRuntime.redactImportedLogs(file.logs);
+          for (const [key, entries] of Object.entries(file.data)) {
+            if (/^log(?::|$)/.test(key) && Array.isArray(entries))
+              file.data[key] = TLRuntime.redactImportedLogs(entries);
+          }
           file.local = this.controller.storageSnapshot();
           const plan = TLPolicy.transferMerge(file.local, file, role);
           const current = plan.roles.find(entry => entry.current);
-          detail = role && !current?.after
+          detail = role && plan.settingsScope !== 'shared' && !current?.after
             ? this.infoBar('文件没有角色 ' + role + ' 的设置，当前设置保持不变，不导入默认策略。', 'warn') : '';
           detail += this.mergeHTML(plan, file);
         } else {
@@ -1261,34 +1265,65 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
       mergeHTML(plan, file) {
         const name = entry => '角色 ' + entry.role + (entry.current ? '（当前角色）' : '');
         const kinds = keys => [...new Set(keys.map(key => TLPolicy.transferKind(key)[1]))].join('、');
-        const choice = (kind, role, text) => '<label class="transfer-choice"><input type="checkbox" data-overwrite="' + kind +
-          '" value="' + role + '"> ' + esc(text) + '</label>';
+        const choice = (kind, role, text, checked = false) => '<label class="transfer-choice"><input type="checkbox" data-overwrite="' + kind +
+          '" value="' + role + '"' + (checked ? ' checked' : '') + '> ' + esc(text) + '</label>';
         const state = { new: '文件新增，直接加入', local: '文件没有此角色，本机保留',
           same: '两边都有，没有冲突', conflict: '两边不同，默认保留本机' };
+        const sharedCardCoversSettings = Boolean(plan.sharedSettings);
         const roles = [...plan.roles].sort((a, b) => Number(b.current) - Number(a.current)).map(entry => {
-          const { role, current, before, after, settings, records, addedRecords } = entry;
+          const { role, current, before, after, settings, records, addedRecords, localDefaults,
+            settingsConflict, sourceScope } = entry;
           const source = after && TLPolicy.transferSettingsInfo(file, role);
-          const changes = before ? settings : after ? TLPolicy.configChanges(TLPolicy.DEFAULTS, after) : [];
-          const strategy = !after && !current ? '文件没有该角色的设置'
-            : source?.defaults ? '角色 ' + role + ' 使用默认策略' : '';
-          const settingsIntro = settings.length
-            ? choice('settings', role, '设置用文件里的（' + settings.length + ' 项不同，本机 → 文件）')
-            : after && !before ? '<div>新增设置</div>' : '';
-          return '<div class="transfer-role"><h4>' + esc(name(entry)) + '</h4><div>' + esc(state[entry.status]) + '</div>' +
+          const changes = sharedCardCoversSettings ? []
+            : before ? settings : after ? TLPolicy.configChanges(TLPolicy.DEFAULTS, after) : [];
+          const sharedSource = sourceScope === 'shared' || plan.settingsScope === 'shared';
+          const stateText = sharedCardCoversSettings ? ''
+            : localDefaults && after && settings.length
+              ? '本机还是默认设置，使用文件里的（' + settings.length + ' 项不同）' : state[entry.status];
+          const strategy = sharedSource && after ? '文件提供所有角色共用的设置'
+            : !after && !current ? '文件没有该角色的设置'
+              : source?.defaults ? '角色 ' + role + ' 使用默认策略' : '';
+          const settingsIntro = sharedCardCoversSettings ? ''
+            : settings.length && localDefaults && after
+            ? ''
+            : settings.length && settingsConflict
+              ? choice('settings', role, '设置用文件里的（' + settings.length + ' 项不同，本机 → 文件）')
+              : after && !before ? '<div>新增设置</div>'
+                : after && !settings.length ? '<div>本机设置与文件相同</div>' : '';
+          return '<div class="transfer-role"><h4>' + esc(name(entry)) + '</h4>' +
+            (stateText ? '<div>' + esc(stateText) + '</div>' : '') +
             (strategy ? '<div>' + esc(strategy) + '</div>' : '') + settingsIntro +
             (changes.length ? '<div class="transfer-changes">' + changes.map(change => this.transferRow(change)).join('') + '</div>'
-              : current && after ? '<div>策略变更：无</div>' : '') +
+              : current && after && !sharedCardCoversSettings ? '<div>策略变更：无</div>' : '') +
             (addedRecords.length ? '<div>' + esc('新增记录（' + kinds(addedRecords) + '，' + addedRecords.length + ' 项）') + '</div>' : '') +
             (records.length ? choice('records', role, '记录用文件里的（' + kinds(records) + '，' + records.length + ' 项不同）') : '') + '</div>';
         }).join('');
-        return '<h3>按角色合并到本机</h3>' + roles +
+        const settingsCard = (title, item, kind, useFileByDefault = false) => {
+          if (!item) return '';
+          const { before, after, settings, localDefaults } = item;
+          const changes = settings || (before && after ? TLPolicy.configChanges(before, after)
+            : after ? TLPolicy.configChanges(TLPolicy.DEFAULTS, after) : []);
+          let intro = '';
+          if (changes.length && localDefaults) intro = '<div>本机还是默认设置，使用文件里的（' + changes.length + ' 项不同）</div>';
+          else if (changes.length && item.status === 'conflict')
+            intro = choice(kind, kind, '设置用文件里的（' + changes.length + ' 项不同，本机 → 文件）', useFileByDefault);
+          else if (!changes.length && before && after) intro = '<div>本机设置与文件相同</div>';
+          else if (!before && after) intro = '<div>新增设置</div>';
+          return '<div class="transfer-role"><h4>' + esc(title) + '</h4>' + intro +
+            (changes.length ? '<div class="transfer-changes">' + changes.map(change => this.transferRow(change)).join('') + '</div>'
+              : '<div>策略变更：无</div>') + '</div>';
+        };
+        const sharedCard = settingsCard('所有角色共用的设置', plan.sharedSettings, 'shared');
+        const templateCard = settingsCard('所有角色共用的设置 → 本机按角色保存的模板', plan.template, 'template');
+        return '<h3>按角色合并到本机</h3>' + sharedCard + templateCard + roles +
           (plan.kept ? '<div>' + esc('其他数据 ' + plan.kept + ' 项两边不同，保留本机') + '</div>' : '') +
           '<div class="transfer-scope" hidden></div>';
       }
       transferChoices() {
         const picked = kind => [...(this.modal?.querySelectorAll('input[data-overwrite="' + kind + '"]') || [])]
           .filter(input => input.checked).map(input => Number(input.value));
-        return { settings: picked('settings'), records: picked('records') };
+        const selected = kind => !!this.modal?.querySelector('input[data-overwrite="' + kind + '"]')?.checked;
+        return { settings: picked('settings'), records: picked('records'), shared: selected('shared'), template: selected('template') };
       }
       paintScope(file) {
         const line = this.modal?.querySelector('.transfer-scope');
@@ -1307,7 +1342,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
           lines.push('导出时间：' + date(exportedAt), '导出版本 v' + (script ?? '—'), '站点：' + (host ?? '—'),
             '导出角色 ' + (roleId ?? '—') + '（按角色编号合并）',
             ...TLPolicy.transferSummary(file.data, file.logs),
-            '合并导入：本机已有的角色设置和记录都保留，文件里多出的直接加入，日志只补缺的；导入后页面会刷新');
+            '合并导入：默认设置使用文件内容，自定义设置可选择；不同记录默认保留本机，缺少记录加入，日志只补缺；导入后页面会刷新');
         }
         return lines.map(line => '<div>' + esc(line) + '</div>').join('');
       }
@@ -1436,7 +1471,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             f('秦皇地宫自动组队', 'battle.party', { dependsOn: { path: 'battle.mapId', value: 20054 }, help: '挂机地图选“秦皇地宫一层”时生效：先查看队伍列表，加入一层正在战斗、人数最多、还没满的队伍（队伍里每人都拿到每只怪的全部经验；二层和待命的预组队不加入）；没有就自己建队，让别的角色来加入。队里只有自己时每 30 秒查看一次，有人数更多的队伍（或另一支也只有一人的队伍）就停战并过去；单人战斗也会停下来组队。全员阵亡后自动离队重新组队。关闭后不建队，单人挂机' }) +
             f('选图等级差', 'battle.levelOffset', { unit: '级', help: '比角色低多少级选图', dependsOn: { path: 'battle.mapId', value: 0 } }) +
             f('智能选图', 'battle.smart', { dependsOn: { path: 'battle.mapId', value: 0 }, help: '在能进入的最高几张野外挂机地图中各试打一段时间，按实测收益选图，并定时复查。只在“挂机地图”为自动时生效；没有可用候选时按选图等级差选图' }) +
-            f('智能选图目标', 'battle.smartGoal', { dependsOn: 'battle.smart', choices: [['exp', '经验最高（按单倍经验比较）'], ['gold', '净金币最高（击杀金币 + 出售 − 药费）']] }) +
+            f('智能选图目标', 'battle.smartGoal', { dependsOn: 'battle.smart' }) +
             f('候选地图数', 'battle.smartMaps', { unit: '张', dependsOn: 'battle.smart', min: 2, max: 8 }) +
             f('每图试打', 'battle.smartMinutes', { unit: '分钟', dependsOn: 'battle.smart', min: 5, max: 60 }) +
             f('复查间隔', 'battle.smartHours', { unit: '小时', dependsOn: 'battle.smart', min: 1, max: 48, help: '实测数据超过这个时间就重新试打；明显较差的地图按 4 倍间隔复查' }) +
@@ -1461,11 +1496,11 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             '', false, { help: HELP.activities }) +
             g('快活叁福彩',
             f('自动投注', 'welfare.enabled', { help: '需回苏州' }) +
-            f('币种', 'welfare.currency', { dependsOn: 'welfare.enabled', choices: [['GOLD', '金币 · 10金/倍'], ['YUANBAO', '元宝 · 100/倍（奖金为赠送元宝）']] }) +
+            f('币种', 'welfare.currency', { dependsOn: 'welfare.enabled' }) +
             f('倍数', 'welfare.multiplier', { min: 1, max: 5, step: 1, help: '1～5', dependsOn: 'welfare.enabled' }) +
             f('每期投注', 'welfare.betsPerDraw', { min: 1, max: 10, step: 1, unit: '注', dependsOn: 'welfare.enabled' }) +
             f('每日投注上限', 'welfare.dailyCost', { step: 1, help: '所选币种，0 为不限', dependsOn: 'welfare.enabled' }) +
-            f('选号', 'welfare.pick', { dependsOn: 'welfare.enabled', choices: [['random', '每注随机'], ['fixed', '固定号码']] }) +
+            f('选号', 'welfare.pick', { dependsOn: 'welfare.enabled' }) +
             f('固定号码', 'welfare.numbers', { type: 'text', help: '3 个 1～25 的不同数字，如 3,8,15', dependsOn: { path: 'welfare.pick', value: 'fixed' } }) +
             '<div class="welfare-status">' + this.welfareHTML(s, status.ledger) + '</div>') +
             g('比武天梯',
@@ -1488,7 +1523,6 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
               help: '每一环开打前先吃药把气血和真气补满，再等所有技能冷却好、出战珍兽复活后才开打，最多等 2 分钟。三环里血量和真气会带进下一环，两环之间吃的药有效；打到一半停下会算作放弃本轮，所以只在两环之间补。' }) +
             f('自动领取暂存的神兵符', 'rings.claimInbox', { dependsOn: 'rings.enabled' }) +
             f('攒够 300 枚自动兑换', 'rings.exchange', { dependsOn: 'rings.enabled',
-              choices: [['off', '不兑换'], ['ring', '只换重楼戒'], ['jade', '只换重楼玉'], ['ringFirst', '先戒后玉'], ['jadeFirst', '先玉后戒']],
               help: '已有的那件不会重复兑换；兑换的装备获得即绑定' }) +
             f('状态刷新间隔', 'rings.refreshMinutes', { unit: '分钟', min: 1, max: 120, dependsOn: 'rings.enabled' }) +
             '<div class="rings-status">' + this.ringsHTML(status.rings) + '</div>', false, {
@@ -1532,10 +1566,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             g('暗器养成',
             f('暗器养成', 'hidden.enabled', { help: '总开关' }) +
             f('自动领取暗器', 'hidden.claim', { help: '50 级，回洛阳找薛飞', dependsOn: 'hidden.enabled' }) +
-            f('初始属攻', 'hidden.claimElement', { dependsOn: 'hidden.claim', help: ['领取时使用', HELP.hiddenClaim], choices: [
-              ['auto', '自动（当前最高的属性攻击）'], ['ice', '冰攻'], ['fire', '火攻'],
-              ['poison', '毒攻'], ['holy', '玄攻'],
-            ] }) +
+            f('初始属攻', 'hidden.claimElement', { dependsOn: 'hidden.claim', help: ['领取时使用', HELP.hiddenClaim] }) +
             f('自动洗炼属性', 'hidden.wash', { help: '5 砂/次', dependsOn: 'hidden.enabled' }) +
             f('自动洗炼品质', 'hidden.washQuality', { help: '1 玉/次', dependsOn: 'hidden.enabled' }) +
             f('领取暂存奖励', 'hidden.inbox', { dependsOn: 'hidden.enabled' }) +
@@ -1558,7 +1589,6 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             f('自动放生', 'pets.release', { help: '放生后无法恢复。出战中、繁殖中、刚孵出等待筛选的珍兽不放' }) +
             f('自动放生已繁殖的一代珍兽', 'pets.breedRelease', { dependsOn: 'pets.release', help: '一代宝宝一生只能繁殖一次，繁殖过的只占栏位。开启后放生所有繁殖过的一代宝宝' }) +
             f('自动放生最高品级', 'pets.releaseQuality', { dependsOn: 'pets.release',
-              choices: [['off', '不按品级放生'], ['普通', '普通'], ['优秀', '优秀'], ['杰出', '杰出']],
               help: '放生鉴定后品级 ≤ 此品级的珍兽（从低到高：普通、优秀、杰出、完美）。没鉴定过的不按品级放生；一代、二代、变异的品级标准不同，以游戏鉴定结果为准' }) +
             f('排除变异珍兽', 'pets.releaseKeepMutant', { dependsOn: 'pets.release', help: '开启时变异珍兽一律不放生' }) +
             f('排除已锁定珍兽', 'pets.releaseKeepLocked', { dependsOn: 'pets.release', help: '开启时锁定的珍兽一律不放生，包括自动孵蛋锁定的；关闭时锁定的会先解锁再放生' }) +
@@ -1577,7 +1607,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         if (this.section === 'bagTools')
           html = g('显示',
             f('背包和仓库图标显示评分', 'market.bagScore') +
-            f('背包仓库评分类型', 'market.bagScoreType', { dependsOn: 'market.bagScore', choices: [['combat', '实战评分'], ['power', '游戏内战力']] }) +
+            f('背包仓库评分类型', 'market.bagScoreType', { dependsOn: 'market.bagScore' }) +
             f('背包和仓库显示部位筛选条', 'market.bagFilter', { help: '筛选条在背包和仓库窗口旁。「未」只看未绑定，「绑」只看已绑定，再点一次取消。仓库的道具和材料页也能用这两个按钮。筛选只调暗不匹配的格子，不会移动或隐藏。角标是套装名的第一个字，集齐为金色。套装列表里绿点是已穿戴，金点是在背包或仓库，空心是还缺。' }) +
             f('套装装备显示角标', 'market.setTag'), true) +
           g('存取',
@@ -1593,8 +1623,8 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             f('物品详情显示套装收集情况', 'market.tipSet'), true) +
           g('逛商会',
             f('逛商会显示装备评分', 'market.showScore') +
-            f('逛商会评分类型', 'market.scoreType', { dependsOn: 'market.showScore', choices: [['combat', '实战评分'], ['power', '游戏内战力']] }) +
-            f('逛商会按脚本排序', 'market.sort', { immediate: true, help: '脚本读取全部页（最多 30 页，每分钟刷新）后整体排序再按页显示：装备在前，其余按游戏顺序。超过 30 页或读取失败时只排当前这一页。商会窗口排序框右边的“脚本排序”是同一个设置', choices: [['off', '关'], ['power', '战斗力从高到低'], ['combat', '实战评分从高到低'], ['gain', '实战提升从高到低']] }) +
+            f('逛商会评分类型', 'market.scoreType', { dependsOn: 'market.showScore' }) +
+            f('逛商会按脚本排序', 'market.sort', { immediate: true, help: '脚本读取全部页（最多 30 页，每分钟刷新）后整体排序再按页显示：装备在前，其余按游戏顺序。超过 30 页或读取失败时只排当前这一页。商会窗口排序框右边的“脚本排序”是同一个设置' }) +
             f('逛商会隐藏无法购买的商品', 'market.hideUnbuyable', { immediate: true, help: '所有页都不显示自己上架的和指定卖给他人的商品，页数按剩下的重新计算。商会窗口里“适合我的等级”左边的“隐藏无法购买”是同一个开关' })) +
           g('商会出售',
             f('数量框旁显示“最大”', 'convenience.marketMax', { help: '九州商会“我要出售”选中道具或材料后，数量框后面多一个“最大”，点一下填入这件物品能卖的最大数量' }) +
@@ -1640,12 +1670,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
           html =
             g('装备回收',
             f('自动出售普通装备', 'sell.enabled') +
-            f('出售最高品质', 'sell.maxQuality', {
-              help: '≤此品质',
-              choices: this.pending.sell.maxQuality === 0
-                ? [[0, '不按品质出售（0）'], ...qualityChoices]
-                : qualityChoices,
-            }) +
+            f('出售最高品质', 'sell.maxQuality', { help: '≤此品质' }) +
             f('出售时排除套装装备', 'sell.keepSets') +
             f('保留尚未达到等级的装备', 'sell.keepFuture') +
             f('保留各部位最佳备用装', 'sell.keepBestBackup') +
@@ -1659,9 +1684,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             '', true, { help: HELP.sell }) +
             g('自动存入仓库',
             f('自动将装备存入仓库', 'warehouse.enabled') +
-            f('存仓最低品质', 'warehouse.minQuality', {
-              choices: qualityChoices, help: '≥此品质', dependsOn: 'warehouse.enabled',
-            }) +
+            f('存仓最低品质', 'warehouse.minQuality', { help: '≥此品质', dependsOn: 'warehouse.enabled' }) +
             f('套装装备一律存仓', 'warehouse.sets', { help: '无视品质', dependsOn: 'warehouse.enabled' }) +
             f('自动存入双完美资质装备', 'warehouse.perfect', { dependsOn: 'warehouse.enabled' }) +
             f('自动存入仓库已有的道具和材料', 'warehouse.items', { help: HELP.warehouseItems }) +
@@ -1674,9 +1697,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             f('套装部件', 'lock.sets') +
             f('强化、镶嵌宝石或刻铭过的装备', 'lock.invested') +
             f('打造的装备和神器', 'lock.crafted') +
-            f('达到此品质的装备', 'lock.minQuality', {
-              choices: [['off', '不按品质锁定'], ...qualityChoices], help: '锁定达到此品质及以上的装备',
-            }) +
+            f('达到此品质的装备', 'lock.minQuality', { help: '锁定达到此品质及以上的装备' }) +
             '<div class="actions"><button class="btn subtle" type="button" data-action="clearAutoLocks">解除脚本加的锁</button></div>',
             false, { help: HELP.lock }) +
             g('金币补药',
@@ -1690,15 +1711,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             f('内力回复阈值', 'potions.mpThreshold', { min: 10, max: 80, unit: '%' }) +
             f('按实测掉血抬高生命阈值', 'potions.autoThreshold') +
             f('自动按药效选择优先级', 'potions.autoChoose') +
-            f('用药顺序', 'potions.order', {
-              dependsOn: 'potions.autoChoose',
-              choices: [
-                ['fit', '按缺口智能选择（推荐）'],
-                ['weak', '低级药优先（先清库存）'],
-                ['strong', '药效优先'],
-                ['smart', '智能（实测消耗下最省金币的药）'],
-              ],
-            }) +
+            f('用药顺序', 'potions.order', { dependsOn: 'potions.autoChoose' }) +
             f('指定生命药模板ID', 'potions.hpPriority') +
             f('指定内力药模板ID', 'potions.mpPriority') +
             '', false, { help: [HELP.potions, HELP.potionOrder] });
@@ -1732,7 +1745,6 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             f('策略检查间隔', 'tickMs', { min: 700, unit: '毫秒' }) +
             f('动作响应超时', 'requestTimeoutMs', { min: 6000, unit: '毫秒' }), true) +
             g('配置保存', f('配置保存方式', 'roleConfig', {
-              choices: [['shared', '所有角色共用一份'], ['per-role', '每个角色各存一份']],
               help: '同一个站点多开角色时，选“每个角色各存一份”后，保存只影响当前角色；改回共用时以这次保存的内容为准，并删除各角色单独的配置。其他已打开的页签刷新后生效',
             })) +
             g('配置', this.help(HELP.json) + '<input class="config-file" type="file" accept=".json" hidden>' +
@@ -1744,7 +1756,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             '<div class="database-data">' + this.databaseHTML() + '</div><button type="button" class="btn" data-action="clearDatabase">清理数据库</button>') +
             g('伪装', f('开启伪装', 'disguise.enabled') +
             f('快捷键', 'disguise.hotkey', { dependsOn: 'disguise.enabled' }) +
-            f('伪装成', 'disguise.style', { choices: [['baidu', '百度'], ['google', '谷歌'], ['blank', '空白页']] }) +
+            f('伪装成', 'disguise.style') +
             f('伪装时静音', 'disguise.mute') +
             '<button type="button" class="btn" data-action="tryDisguise"' + (this.pending.disguise.enabled ? '' : ' disabled') +
             '>试一下</button>' + this.help('再按一次快捷键恢复'), false, {
@@ -1752,7 +1764,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             });
         if (this.section === 'logs') {
           this.logKey = null;
-          html = g('日志', f('显示等级', 'logs.level', { immediate: true, choices: [['all', '全部'], ['notice', '成功和警告'], ['warning', '仅警告']] }) +
+          html = g('日志', f('显示等级', 'logs.level', { immediate: true }) +
             '<div class="actions"><button type="button" class="btn" data-action="exportLogs">导出日志</button><button type="button" class="btn" data-action="clearLogs">清空日志</button></div>' +
             f('保存日志天数', 'logs.keepDays', { min: 1, max: 90, step: 1, unit: '天' }) +
             f('面板显示条数', 'logs.showCount', { min: 20, max: 500, step: 1, unit: '条' }) +
@@ -1890,7 +1902,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         return '<label class="field"><span class="field-label"><span>' + esc(label) + '</span>' + this.help(opts.help) +
           '</span><span class="field-control">' + control + (opts.unit ? '<span class="unit">' + esc(opts.unit) + '</span>' : '') +
           (opts.currency ? '<select class="control-select" data-trade-field="currency" aria-label="币种">' +
-            this.tradeOptions(TLPolicy.TRADE_CURRENCIES, opts.currency) + '</select>' : '') +
+            this.tradeOptions(TRADE_RULE_CHOICES.currency, opts.currency) + '</select>' : '') +
           '</span></label>';
       }
       tradeOptions(choices, value) {
@@ -1947,7 +1959,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
           field('最大个数', 'maxMode') +
           field(rule.maxMode ? '每单最大个数' : '每单个数', 'count', { min: 1, max: 9999999 }) +
           '<div class="trade-min">' + this.tradeMinHTML(rule) + '</div>' +
-          field('计价方式', 'priceMode', { choices: [['lot', '每单价格'], ['unit', '物品单价']] }) +
+          field('计价方式', 'priceMode', { choices: TRADE_RULE_CHOICES.sellPriceMode }) +
           '<div class="trade-price">' + this.tradeSellPriceHTML(rule) + '</div>' +
           '<div class="trade-preview">' + this.tradeSellPreview(rule) + '</div>' +
           field('指定角色ID', 'targetId', { text: true, placeholder: '可空；与名称二选一' }) +
@@ -1962,7 +1974,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         const label = tradeCategoryChoices.find(([key]) => key === rule.item)?.[1] || rule.item;
         const forced = TLPolicy.tradeNeedsTarget(rule.item);
         return this.tradeField('物品', 'item', label, { text: true, list: 'tl-trade-buy-items' }) +
-          field('模式', 'mode', { choices: [['continuous', '持续采购'], ['count', '指定数量']] }) +
+          field('模式', 'mode', { choices: TRADE_RULE_CHOICES.buyMode }) +
           '<div class="trade-count-options"' + (rule.mode === 'count' ? '' : ' hidden') + '>' +
           field('数量', 'count', { min: 1, unit: '件' }) +
           field('允许多买', 'overbuy', { help: '一单的数量比还差的多时也买下整单' }) + '</div>' +
@@ -2321,8 +2333,25 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         const checked = this.uiState().includeLogs ? ' checked' : '';
         const size = (usage.bytes / 1024).toFixed(1) + ' KB';
         const body = '<label class="transfer-choice"><input type="checkbox" data-export-include-logs' + checked + '> 包含日志</label>' +
-          '<div>日志条数（含各角色缓存）' + usage.count + ' 条，约 ' + size + '</div>';
+          '<div>日志条数（含各角色缓存）' + usage.count + ' 条，约 ' + size + '</div>' +
+          this.exportFullRoleSummary(this.uiState().includeLogs) +
+          '<div>数据按域名分开保存：在其他域名（tl / tl2 / tl3）登录过的角色需在那个域名下另行导出</div>';
         return this.dialogHTML('导出全量配置', body, ['取消', '导出'], 1);
+      }
+      exportFullRoleSummary(includeLogs) {
+        const data = this.controller.storageSnapshot();
+        const current = TLPolicy.num(this.controller.status().role?.id || this.controller.roleId || this.controller.roleHint);
+        const exportedKeys = Object.keys(data).filter(key => includeLogs || !/^log(?::|$)/.test(key));
+        const storedRoles = [...new Set(exportedKeys.map(TLPolicy.transferKeyRole).filter(Boolean))].sort((a, b) => a - b);
+        const roles = [...new Set([...storedRoles, ...(current ? [current] : [])])].sort((a, b) => a - b);
+        const formatRoles = values => values.map(role => '角色 ' + role + (role === current ? '（当前角色）' : '')).join('、') || '无';
+        const settingsRoles = Object.keys(data).filter(TLPolicy.transferRoleKey).map(key => Number(key.slice(7)));
+        if (current && !settingsRoles.includes(current)) settingsRoles.push(current);
+        settingsRoles.sort((a, b) => a - b);
+        const settingsLine = this.controller.prefs.roleConfig === 'per-role'
+          ? '设置：每个角色各存一份（' + formatRoles(settingsRoles) + '）'
+          : '设置：所有角色共用一份';
+        return '<div data-export-role-summary>数据角色：' + esc(formatRoles(roles)) + '。' + esc(settingsLine) + '</div>';
       }
       async previewFullExport() {
         if (this.fullExportOpening || this.fullExportSaving || this.modal) return;
@@ -2360,6 +2389,8 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
           input?.addEventListener('input', () => {
             this.uiState().includeLogs = !!input.checked;
             this.savePanelState();
+            const roleSummary = exportDialog?.querySelector('[data-export-role-summary]');
+            if (roleSummary) roleSummary.innerHTML = this.exportFullRoleSummary(input.checked);
           });
         } catch (error) {
           if (this.fullExportModalOpen) this.hideUpdateDialog();
@@ -2489,8 +2520,8 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         if (this.section === 'scoreFormula') return this.scoreFormulaHTML(status);
         const f = (l, p, o) => this.field(l, p, o);
         return this.sectionHTML('评分设置',
-          f('评分方式', 'gear.scoring', { choices: [['combat', '实战评分（按伤害公式，推荐）'], ['linear', '固定权重（同游戏战力）']] }) +
-          f('评分参照怪物', 'gear.targets', { choices: [['pool', '可进入的最高 6 张挂机地图（推荐）'], ['map', '只看最近挂机的地图']] }) +
+          f('评分方式', 'gear.scoring') +
+          f('评分参照怪物', 'gear.targets') +
           f('自动调整生存权重', 'gear.autoDefense', { help: '按实测战况调整' }) +
           f('生存权重', 'gear.defenseWeight', { min: 0, max: 1, step: 0.1, help: '自动关闭或数据不足时使用；0 只看输出，1 输出与生存并重' }) +
           f('攻坚：自动调整生存权重', 'gear.assault.autoDefense', { dependsOn: 'gear.assault.enabled' }) +

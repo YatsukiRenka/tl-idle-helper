@@ -4,16 +4,26 @@ import htm from 'htm';
 import { MouseTarget, Panel, Selectable } from './ui-layout.mjs';
 import { wrapDisplay } from './ui-format.mjs';
 import { linuxDoCodeAddress } from './linuxdo.mjs';
+import { configImportReport, formatSettingPaths } from '../node/config-import.mjs';
 
 const html = htm.bind(React.createElement);
 const USERSCRIPT_PAGE = 'https://greasyfork.org/zh-CN/scripts/606230';
+const BROWSER_EXPORT_HELP = '浏览器面板 → 系统 → 设置 → 导出全量配置或精简配置。';
 
 export function helpRows(overlay) {
+  const lastImport = overlay.configImport;
+  const importedAt = lastImport?.at ?? lastImport?.exportedAt;
   return [
     ...(overlay.rosterFocused ? ['角色栏焦点：右键 / M / Shift+F10 删除账号'] : []),
     'Tab / Shift+Tab 切焦点　[ / ] 切屏　, / . 切角色',
     'Ctrl+T 托管　Ctrl+P 命令　Ctrl+L 日志　? 帮助　Esc 返回',
     'Ctrl+C 关闭窗口或双按退出　Ctrl+Q 双按退出',
+    ...(overlay.configImport === undefined ? [] : [
+      BROWSER_EXPORT_HELP,
+      '托管的状态或设置页按 i 导入，输入文件路径；支持引号、~ 和拖入路径。',
+      ...(lastImport?.fileName ? [`上次导入：${lastImport.fileName}${Number.isFinite(importedAt)
+        ? ` · ${new Date(importedAt).toLocaleString('zh-CN', { hour12: false })}` : ''}${lastImport.site ? ` · ${lastImport.site}` : ''}`] : []),
+    ]),
     '↑/↓ 移动列表或切焦点。PgUp/PgDn 翻页。',
     '页签 → 子页签 → 内容 → 操作。Esc 回上一级。',
     '←/→ 直接切页签；在列表或静态面板切同级子页签。',
@@ -30,102 +40,25 @@ export function helpPageSize(rows, joinBottom) {
 }
 
 export function configImportDisclosure(preview, fileName, targetName, choices = { settings: [], records: [] }) {
-  const list = (values, format) => values.map(format).join('、') || '无';
   const roles = preview.roles?.length ? preview.roles.join('、') : '未记录';
+  const targetPreview = (preview.rolePreviews || []).find((entry) => entry.current);
   const sourceSite = `来源 ${preview.sourceSite || '无法识别'}（${preview.site || '未记录'}）`;
   const targetSite = `目标 ${preview.targetSite || '未记录'}`;
-  const rolePreviews = [...(preview.rolePreviews || [])].sort((left, right) =>
-    Number(Boolean(right.current)) - Number(Boolean(left.current)));
-  const statusLabels = { new: '新增', same: '相同', conflict: '冲突', local: '本地已有' };
-  const choiceSelected = (kind, role) => (choices[kind] || []).map(Number).includes(Number(role));
-  const roleLines = rolePreviews.map((entry) => {
-    const roleName = entry.current ? `当前角色 ${entry.role}` : `角色 ${entry.role}`;
-    const details = [];
-    const settingsConflict = Boolean(entry.settingsConflict);
-    if (entry.settingsKind === 'missing' || entry.settingsAvailable === false) {
-      details.push('文件未包含角色设置，保留本地设置');
-    } else if (settingsConflict) {
-      const source = entry.settingsKind === 'default' ? '（文件保存的是默认策略）' : '';
-      details.push(`设置冲突${source}${choiceSelected('settings', entry.role) ? '，采用文件' : '，保留本地'}：${entry.settings.join('、')}`);
-    } else if (entry.settingsKind === 'default') {
-      details.push(`文件保存的是默认策略${entry.settings?.length ? `：${entry.settings.join('、')}` : ''}`);
-    } else if (entry.settings?.length) {
-      details.push(`策略：${entry.settings.join('、')}`);
-    } else {
-      details.push('策略无变更');
-    }
-    if (entry.records?.length) details.push(`记录：${entry.records.join('、')}`);
-    if (entry.recordConflicts?.length) {
-      details.push(`记录冲突${choiceSelected('records', entry.role) ? '，采用文件' : '，保留本地'}：${entry.recordConflicts.join('、')}`);
-    }
-    if (entry.logCount) details.push(`日志：${entry.logCount} 条`);
-    const status = statusLabels[entry.status] || entry.status || '未记录';
-    return `${roleName}（${status}）：${details.join('；')}`;
-  });
-  const targetPreview = rolePreviews.find((entry) => entry.current ||
-    preview.targetRoleId != null && String(entry.role) === String(preview.targetRoleId));
-  const roleSettings = rolePreviews.length
-    ? roleLines
-    : (preview.importedSettings || []).map(({ role, status, fields }) =>
-      status === 'new' ? `新增角色 ${role} 设置` : `覆盖角色 ${role} 设置：${fields.join('、') || '已确认设置'}`);
-  const sharedFields = [...new Set((preview.importedSettings || []).flatMap(({ fields }) => fields || []))];
-  const importedSettings = preview.settingsScope?.after === 'shared' && roleSettings.length
-    ? [`导入共享策略（所有角色）${sharedFields.length ? `：${sharedFields.join('、')}` : ''}`]
-    : roleSettings;
-  const scopeLabels = { shared: '所有角色共用一份', 'per-role': '每个角色各存一份' };
-  const scopeChange = !choices.settings?.length && preview.settingsScope &&
-    preview.settingsScope.before !== preview.settingsScope.after
-    ? `策略范围：${scopeLabels[preview.settingsScope.before] || preview.settingsScope.before} → ${scopeLabels[preview.settingsScope.after] || preview.settingsScope.after}`
-    : '';
-  const compactSettings = preview.compactSettings?.length
-    ? [preview.compactScope === 'role' && preview.targetRoleId
-      ? `覆盖角色 ${preview.targetRoleId} 设置：${preview.compactSettings.join('、')}`
-      : `覆盖共享策略（当前账号所有角色）：${preview.compactSettings.join('、')}`] : [];
-  const targetRoleKnown = preview.targetRoleId != null;
-  const targetSettingsSelected = targetPreview?.settingsConflict && choiceSelected('settings', targetPreview.role);
-  const sharedSettings = preview.sharedSettings;
-  const sharedSettingsAction = sharedSettings?.status === 'new' ? '新增'
-    : sharedSettings?.status === 'conflict' ? '冲突，保留本地'
-      : sharedSettings?.status === 'same' ? '相同' : '本地已有';
-  const sharedSettingsLine = !rolePreviews.length && sharedSettings?.available
-    ? `共享策略（${sharedSettingsAction}${sharedSettings.kind === 'default' ? '，文件保存默认策略' : ''}）：${sharedSettings.changes?.join('、') || '无'}`
-    : '';
-  const sharedSettingsChanges = !rolePreviews.length && sharedSettings?.status === 'new' && sharedSettings.changes?.length
-    ? [`共享策略：${sharedSettings.changes.join('、')}`] : [];
-  const policyChanges = targetPreview
-    ? targetPreview.settings?.length && (!targetPreview.settingsConflict || targetSettingsSelected)
-      ? [`角色 ${targetPreview.role}：${targetPreview.settings.join('、')}`]
-      : []
-    : targetRoleKnown ? [] : rolePreviews.length ? importedSettings : [...sharedSettingsChanges, ...importedSettings];
-  const records = rolePreviews.length ? [] : (preview.importedRecords || []).map((key) => `导入记录 ${key}`);
-  const globalRecords = (preview.importedGlobalRecords || []).map((key) => `导入共享记录 ${key}`);
-  const conflicts = rolePreviews.length ? [] : (preview.preservedConflicts || []).map(({ role, key }) => `保留冲突记录 角色 ${role} ${key}`);
-  const globalConflicts = (preview.preservedGlobalRecords || []).map((key) => `保留共享记录冲突 ${key}`);
-  const logRoles = preview.importedLogRoles?.length ? `（角色 ${preview.importedLogRoles.join('、')}）` : '';
   const exportedAt = Number.isFinite(preview.exportedAt)
     ? new Date(preview.exportedAt).toLocaleString('zh-CN', { hour12: false }) : '未记录';
-  const targetSettingsMissing = preview.targetSettingsMissing === true || preview.targetSettingsAvailable === false;
+  const targetSettingsMissing = preview.targetSettingsMissing === true;
   const targetSettingsMessage = targetSettingsMissing && preview.targetRoleId
     ? preview.targetSettingsMessage || `文件未包含目标角色 ${preview.targetRoleId} 的设置，将保留该角色当前设置，不导入默认设置。`
     : '';
+  const report = configImportReport(preview, choices, { future: true, settingsMode: 'ui' });
   const lines = [
     `文件：${fileName || '未知文件'} (${preview.format || '未知格式'})`,
     `导出时间：${exportedAt}`,
     `站点：${sourceSite} → ${targetSite}`,
     `文件角色：${roles}`,
     `目标角色：${preview.targetRoleId || '未记录'}${targetPreview ? '（当前角色）' : ''}`,
-    `策略变更：${targetRoleKnown
-      ? list([...policyChanges, ...compactSettings], (entry) => entry)
-      : rolePreviews.length ? '按角色列出' : list([...policyChanges, ...compactSettings], (entry) => entry)}`,
     ...(targetSettingsMessage ? [targetSettingsMessage] : []),
-    ...(sharedSettingsLine ? [sharedSettingsLine] : []),
-    ...roleLines,
-    ...(scopeChange ? [scopeChange] : []),
-    ...records,
-    ...globalRecords,
-    ...conflicts,
-    ...globalConflicts,
-    `文件日志：${preview.fileLogCount || 0} 条，导入时与本地去重${logRoles}`,
+    ...report,
   ];
   const confirmation = [`确认导入「${fileName || '未知文件'}」到 ${targetName || '当前账号'}。`, ...lines].join('\n');
   return { lines, confirmation };
@@ -226,7 +159,7 @@ export function UiOverlay({ overlay, columns, rows, joinBottom, wide, onRow, onW
 
   if (overlay.type === 'configPreview') {
     const preview = overlay.preview || {};
-    const disclosure = configImportDisclosure(preview, preview.fileName, overlay.roleName, overlay.choices);
+    const disclosure = configImportDisclosure(preview, preview.fileName, overlay.roleName);
     const lines = disclosure.lines.flatMap((line) => wrapDisplay(line, width));
     const available = Math.max(1, rows - (joinBottom ? 5 : 4));
     const offset = Math.max(0, Math.min(lines.length - available, overlay.offset || 0));
@@ -251,31 +184,38 @@ export function UiOverlay({ overlay, columns, rows, joinBottom, wide, onRow, onW
       <${Text} wrap="truncate-end">选中后采用文件中的冲突项；未选中的冲突保留本地数据。</${Text}>
       <${Box} flexDirection="column">
         ${visible.map((item, index) => {
-          const selected = (overlay.choices[item.kind] || []).includes(item.role);
-          const label = item.kind === 'settings' ? '设置' : '记录';
-          const values = item.fields?.length ? `：${item.fields.join('、')}` : '';
+          const selected = item.kind === 'shared' || item.kind === 'template'
+            ? overlay.choices[item.kind] === true
+            : (overlay.choices[item.kind] || []).includes(item.role);
+          const label = item.label || `角色 ${item.role} ${item.kind === 'settings' ? '设置' : '记录'}冲突`;
+          const fields = item.kind === 'records' ? item.fields.join('、') : formatSettingPaths(item.fields);
+          const values = fields ? `：${fields}` : '';
           const decision = selected ? '采用文件' : '保留本地';
           return html`<${Selectable} key=${`${item.kind}-${item.role}`} selected=${overlay.focus === 'list' && offset + index === overlay.selected}
-            onClick=${() => onRow(offset + index)}>
-            ${`[${selected ? '✓' : ' '}] 角色 ${item.role} ${label}冲突${values}（${decision}）`}
+            onClick=${overlay.busy ? undefined : () => onRow(offset + index)}>
+            ${`[${selected ? '✓' : ' '}] ${label}${values}（${decision}）`}
           </${Selectable}>`;
         })}
       </${Box}>
       <${Box} gap=${1}>
         <${Selectable} selected=${overlay.focus === 'actions' && overlay.actionSelected === 0}
-          onClick=${() => onRow('continue')}>继续确认</${Selectable}>
+          onClick=${overlay.busy ? undefined : () => onRow('continue')}>继续确认</${Selectable}>
         <${Selectable} selected=${overlay.focus === 'actions' && overlay.actionSelected === 1}
-          onClick=${() => onRow('back')}>返回预览</${Selectable}>
+          onClick=${overlay.busy ? undefined : () => onRow('back')}>返回预览</${Selectable}>
       </${Box}>
-      ${hints('↑/↓ 选择冲突　Enter/Space 切换　Tab 操作　Esc 返回')}
+      ${overlay.error ? html`<${Text} color="yellow" wrap="truncate-end">${overlay.error}</${Text}>` : null}
+      ${hints(overlay.busy ? '正在按所选项目重新预览…　Esc 返回'
+        : '↑/↓ 选择冲突　Enter/Space 切换　Tab 操作　Esc 返回')}
       ${overlay.items.length > available ? hints(`${offset ? '↑' : ''}　${offset + available < overlay.items.length ? '↓' : 'End'} 滚动冲突`) : null}
     </${React.Fragment}>`);
   }
 
   if (overlay.type === 'input') {
     return card(overlay.input.title || '输入', html`<${React.Fragment}>
+      ${overlay.input.configPreview ? hints(BROWSER_EXPORT_HELP) : null}
       <${Text}>${overlay.input.label || '内容'}</${Text}>
       <${Selectable} selected width=${width}>${overlay.value || '▏'}</${Selectable}>
+      ${overlay.input.configPreview ? hints('支持引号、~ 和拖入路径。') : null}
       ${overlay.busy ? html`<${Text} color="yellow">正在读取并预览配置文件…</${Text}>` : null}
       ${overlay.error ? html`<${Text} color="yellow">${overlay.error}</${Text}>` : null}
       ${hints('Enter 确认　Esc 取消')}

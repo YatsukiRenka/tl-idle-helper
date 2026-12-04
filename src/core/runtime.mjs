@@ -173,14 +173,24 @@ import { TLPolicy } from './policy.mjs';
         return null;
       }
     };
-    const safeMessage = (value) =>
-      String(value || '')
+    const redactCredentialText = (text) =>
+      text
         .replace(
           /((?:password|passwd|digest|ticket|token|authorization|密码|票据|令牌|摘要)\s*[:=：])\s*[^\s,;；]+/gi,
           '$1[redacted]',
         )
-        .replace(/\bBearer\s+[A-Za-z0-9_.\/+\-=]+/gi, 'Bearer [redacted]')
-        .slice(0, 260);
+        .replace(/\bBearer\s+[A-Za-z0-9_.\/+\-=]+/gi, 'Bearer [redacted]');
+    const safeMessage = (value) => redactCredentialText(String(value || '')).slice(0, 260);
+    const redactImportedLogValue = (value, redactText) => {
+      if (typeof value === 'string') return redactText(redactCredentialText(value));
+      if (Array.isArray(value)) return value.map((child) => redactImportedLogValue(child, redactText));
+      if (!value || Object.prototype.toString.call(value) !== '[object Object]') return value;
+      return Object.fromEntries(Object.entries(value)
+        .filter(([key]) => !/(?:password|passwd|digest|ticket|token|authorization|secret|credential|密码|票据|令牌|摘要)/i.test(key))
+        .map(([key, child]) => [key, redactImportedLogValue(child, redactText)]));
+    };
+    const redactImportedLogs = (entries, redactText = (value) => value) =>
+      Array.isArray(entries) ? entries.map((entry) => redactImportedLogValue(entry, redactText)) : [];
     function createLogStore(factory = host.indexedDB, KeyRange = host.IDBKeyRange) {
       let database = null, opening = null;
       const transaction = (mode, run) => new Promise((resolve, reject) => {
@@ -2116,8 +2126,12 @@ import { TLPolicy } from './policy.mjs';
           Object.assign(new Error(message), { code: 'SEND_FAILED' });
       }
     }
-    function applyConfig(controller, next, preserveData = false) {
+    function logStorageEnabled(controller, prefs = controller.prefs) {
+      return controller.logStore?.usesStoragePreference === false || prefs?.storage?.indexedDB === true;
+    }
+    function applyConfig(controller, next, preserveData = false, deferLogPrune = false) {
       const previous = controller.prefs;
+      const logStorageWasEnabled = logStorageEnabled(controller, previous);
       controller.prefs = next;
       if (!next.battle.smart || next.battle.mapId || !next.battle.enabled) {
         controller.smartDecision = null;
@@ -2125,8 +2139,9 @@ import { TLPolicy } from './policy.mjs';
       }
       if (!next.disguise.enabled && controller.panel?.cover) controller.panel.toggleDisguise();
       controller.panel?.paintDisguiseButton?.();
-      if (previous.storage.indexedDB !== next.storage.indexedDB) controller.logReady = controller.syncLogStorage(controller.logs, preserveData);
-      if (!preserveData && previous.logs.keepDays !== next.logs.keepDays) controller.pruneLogs();
+      if (logStorageWasEnabled !== logStorageEnabled(controller, next))
+        controller.logReady = controller.syncLogStorage(controller.logs, preserveData);
+      if (!preserveData && !deferLogPrune && previous.logs.keepDays !== next.logs.keepDays) controller.pruneLogs();
       controller.filler?.schedule();
       controller.timer.set(next.tickMs);
       controller.lastSettings = 0;
@@ -2186,7 +2201,7 @@ import { TLPolicy } from './policy.mjs';
         const visible = this.logs.filter((line) => visibleLog(line, role));
         const cached = quickLogs(role, this.prefs.logs.keepDays, previous ? undefined : visible);
         this.logs = mergedLogs(visible, cached);
-        if (this.prefs.storage.indexedDB && this.logStore.supported) this.logReady = this.syncLogStorage(cached);
+        if (logStorageEnabled(this) && this.logStore.supported) this.logReady = this.syncLogStorage(cached);
       }
       resetScoring() {
         this.stats?.resetPressure();
@@ -2691,7 +2706,7 @@ import { TLPolicy } from './policy.mjs';
         };
         this.logs.unshift(entry);
         this.logs = this.logs.slice(0, 500);
-        if (this.prefs?.storage.indexedDB && this.logStore?.supported && !this.logError) this.logQueue.push(entry);
+        if (logStorageEnabled(this) && this.logStore?.supported && !this.logError) this.logQueue.push(entry);
         if (Date.now() - (this.logWriteAt || 0) >= 5000) this.flushLogs();
         else if (!this.logTimer) this.logTimer = setTimeout(() => { this.logTimer = null; this.flushLogs(); }, 5000 - (Date.now() - this.logWriteAt));
         this.paint();
@@ -2703,7 +2718,7 @@ import { TLPolicy } from './policy.mjs';
         this.logs = P.logPrune(this.logs, this.prefs.logs.keepDays);
         writeStorage(taggedKey('log', roleTag(this)), this.logs.slice(0, 60));
         this.logWriteAt = Date.now();
-        if (!this.logDatabaseOn || !this.prefs.storage.indexedDB || this.logClearing || !this.logQueue.length) return Promise.resolve();
+        if (!this.logDatabaseOn || !logStorageEnabled(this) || this.logClearing || !this.logQueue.length) return Promise.resolve();
         const batch = P.logPrune(this.logQueue, this.prefs.logs.keepDays);
         this.logQueue = [];
         const write = this.logStore.append(batch).then(() => {
@@ -2725,7 +2740,7 @@ import { TLPolicy } from './policy.mjs';
         const epoch = ++this.logEpoch, role = roleTag(this);
         this.logDatabaseOn = false;
         this.logError = '';
-        if (!this.prefs.storage.indexedDB || !this.logStore.supported) {
+        if (!logStorageEnabled(this) || !this.logStore.supported) {
           this.logQueue = [];
           return;
         }
@@ -2735,11 +2750,11 @@ import { TLPolicy } from './policy.mjs';
             cached = this.logs;
           }
           await this.logStore.open();
-          if (epoch !== this.logEpoch || !this.prefs.storage.indexedDB) return;
+          if (epoch !== this.logEpoch || !logStorageEnabled(this)) return;
           if (!preserveData) await this.logStore.prune(P.logCutoff(this.prefs.logs.keepDays, Date.now()));
           await Promise.all(Array.from(this.logBatches, (batch) => batch.write));
           const saved = await this.logStore.read(500, role), usage = await this.logStore.summary();
-          if (epoch !== this.logEpoch || !this.prefs.storage.indexedDB) return;
+          if (epoch !== this.logEpoch || !logStorageEnabled(this)) return;
           const imported = cached.filter((entry) => !entry.databaseCleared).reverse();
           this.logQueue = P.logMissing([...P.logMissing(imported, this.logQueue), ...this.logQueue], saved);
           this.logs = mergedLogs(this.logs, saved);
@@ -2752,7 +2767,7 @@ import { TLPolicy } from './policy.mjs';
         }
       }
       logStorageStatus() {
-        return !this.prefs.storage.indexedDB ? '未启用' : !this.logStore.supported ? '浏览器不支持'
+        return !logStorageEnabled(this) ? '未启用' : !this.logStore.supported ? '浏览器不支持'
           : this.logError ? '打开失败：' + this.logError : this.logDatabaseOn ? '可用' : '未启用';
       }
       logUsage() {
@@ -2779,7 +2794,7 @@ import { TLPolicy } from './policy.mjs';
         this.logs = P.logPrune(this.logs, this.prefs.logs.keepDays);
         this.logQueue = P.logPrune(this.logQueue, this.prefs.logs.keepDays);
         writeStorage(taggedKey('log', roleTag(this)), this.logs.slice(0, 60));
-        if (this.logDatabaseOn && this.prefs.storage.indexedDB && !this.logClearing) {
+        if (this.logDatabaseOn && logStorageEnabled(this) && !this.logClearing) {
           try {
             await this.logStore.prune(P.logCutoff(this.prefs.logs.keepDays, Date.now()));
             await this.queryLogUsage();
@@ -2799,7 +2814,7 @@ import { TLPolicy } from './policy.mjs';
             await this.logStore.open();
             await this.logStore.clear(role);
             this.logError = '';
-            this.logDatabaseOn = this.prefs.storage.indexedDB;
+            this.logDatabaseOn = logStorageEnabled(this);
           }
           // Cleared cache entries remain visible but are not imported into the database again.
           this.logs = this.logs.map((entry) => !visibleLog(entry, role) || this.logQueue.includes(entry) ? entry : { ...entry, databaseCleared: true });
@@ -2887,14 +2902,28 @@ import { TLPolicy } from './policy.mjs';
           if (missing.length) await this.logStore.append(missing);
         }
       }
+      beginTransferImport() {
+        if (storageBlocked || restoringData) throw new Error('全量配置已在导入');
+        restoringData = true;
+      }
+      commitTransferImport() {
+        restoringData = false;
+        storageBlocked = true;
+      }
+      cancelTransferImport() {
+        restoringData = false;
+      }
       // Writes the keys of a merged full import (P.transferMergeData), adds missing logs and reloads.
       async importData(data, logs) {
         if (storageBlocked || restoringData) throw new Error('全量配置已在导入');
         const previousReload = this.reloading, written = [];
+        const importedData = Object.fromEntries(Object.entries(data).map(([key, value]) =>
+          [key, /^log(?::|$)/.test(key) ? redactImportedLogs(value) : value]));
+        const importedLogs = redactImportedLogs(logs);
         restoringData = true;
         this.reloading = true;
         try {
-          for (const [key, value] of Object.entries(data)) {
+          for (const [key, value] of Object.entries(importedData)) {
             if (!P.transferKey(key)) continue;
             const storageKey = PREFIX + ':' + key, previous = host.storage.getItem(storageKey);
             const next = JSON.stringify(value);
@@ -2902,7 +2931,7 @@ import { TLPolicy } from './policy.mjs';
             host.storage.setItem(storageKey, next);
             written.push({ storageKey, previous, next });
           }
-          await this.mergeTransferLogs(logs);
+          await this.mergeTransferLogs(importedLogs);
           this.log('已导入全量配置');
           await this.flushLogs();
           saveRunning(this, this.enabled);
@@ -3253,7 +3282,8 @@ import { TLPolicy } from './policy.mjs';
       }
       responseTimeout(now = Date.now()) {
         const role = this.bridge?.sessionRoleId || roleTag(this),
-          base = Math.max(this.prefs.requestTimeoutMs, now < this.bridge?.sessionGraceUntil ? GRACE_TIMEOUT_MS : 0);
+          base = Math.min(P.MAX_TIMER_MS, Math.max(this.prefs.requestTimeoutMs,
+            now < this.bridge?.sessionGraceUntil ? GRACE_TIMEOUT_MS : 0));
         if ((this.adaptiveTimeoutRole || 0) !== role) this.loadAdaptiveTimeout(role, now);
         if (this.adaptiveTimeout && now >= this.adaptiveTimeout.until) {
           const previous = this.adaptiveTimeout.ms;
@@ -3261,7 +3291,7 @@ import { TLPolicy } from './policy.mjs';
           if (previous > base && !this.adaptiveTimeout)
             this.log('服务器回应恢复正常，等待时间恢复为 ' + base / 1000 + ' 秒');
         }
-        return Math.max(base, this.adaptiveTimeout?.ms || 0);
+        return Math.min(P.MAX_TIMER_MS, Math.max(base, this.adaptiveTimeout?.ms || 0));
       }
       responseTimeoutEvents() {
         // Keep each waiter so a late reply clears only its own timeout. Count bursts by send time, even if deadlines differ.
@@ -3319,14 +3349,14 @@ import { TLPolicy } from './policy.mjs';
         this.paint();
         return stopped;
       }
-      updateConfig(value, { preserveData = false, roleId = this.roleId || this.roleHint || 0 } = {}) {
+      updateConfig(value, { preserveData = false, deferLogPrune = false, roleId = this.roleId || this.roleHint || 0 } = {}) {
         const next = P.config(value), changed = next.roleConfig !== this.prefs.roleConfig;
         if (!changed) next.roleConfig = readStorage(CONFIG, {})?.roleConfig === 'per-role' ? 'per-role' : 'shared';
         this.configRole = next.roleConfig === 'per-role' ? roleId : 0;
         if (changed && this.configRole) saveConfig(next, 0);
         saveConfig(next, this.configRole);
         if (changed && next.roleConfig === 'shared') clearRoleConfigs();
-        applyConfig(this, next, preserveData);
+        applyConfig(this, next, preserveData, deferLogPrune);
         this.log('策略配置已保存');
         return copy(this.prefs);
       }
@@ -4975,7 +5005,7 @@ import { TLPolicy } from './policy.mjs';
     }
     const arraySafe = (v) => (Array.isArray(v) ? v : []);
     return {
-      Stats, MapRates, statsNumber, statsDuration, requestAllowed, matchesResponse, mergeTargets, Controller, Bridge, ALLOWED, PREFIX, readStorage, writeStorage, taggedKey, readTagged, saveConfigField, day, safeMessage, createTicker, createKeepAwake, createLogStore, createPaintScheduler, scoringState, copy,
+      Stats, MapRates, statsNumber, statsDuration, requestAllowed, matchesResponse, mergeTargets, Controller, Bridge, ALLOWED, PREFIX, readStorage, writeStorage, taggedKey, readTagged, saveConfigField, day, safeMessage, redactImportedLogs, createTicker, createKeepAwake, createLogStore, createPaintScheduler, scoringState, copy,
       useHost, memoryStorage, raw, storeField, arraySafe, gameDay, day,
     };
   })();

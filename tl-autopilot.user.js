@@ -22,6 +22,7 @@
   'use strict';
   const TLPolicy = (() => {
     const GAME_DAY_OFFSET = 8 * 60 * 60 * 1000;
+    const MAX_TIMER_MS = 2147483647;
     function gameDay(time = Date.now()) {
       // Daily budgets follow the game's UTC+8 clock, regardless of host timezone.
       return new Date(new Date(time).getTime() + GAME_DAY_OFFSET).toISOString().slice(0, 10);
@@ -364,7 +365,17 @@
     function transferScope(file) {
       const scope = file.data.config?.roleConfig ?? file.config?.roleConfig;
       if (scope === 'per-role' || scope === 'shared') return scope;
-      return Object.keys(file.data).some(transferRoleKey) ? 'per-role' : 'shared';
+      if (Object.keys(file.data).some(transferRoleKey)) return 'per-role';
+      return hasConfigSettings(file.data.config) ? 'shared' : hasConfigSettings(file.config) ? 'per-role' : 'shared';
+    }
+    function localTransferScope(data) {
+      if (data.config?.roleConfig === 'per-role') return 'per-role';
+      if (data.config?.roleConfig === 'shared') return 'shared';
+      if (Object.keys(data).some(transferRoleKey)) return 'per-role';
+      return 'shared';
+    }
+    function pristineSettings(settings) {
+      return !settings || configChanges(DEFAULTS, config(settings)).length === 0;
     }
     function transferSourceSettingsEntry(file, role) {
       if (file.kind !== 'full') return null;
@@ -372,6 +383,8 @@
       const scope = transferScope(file);
       if (scope === 'shared' && hasConfigSettings(data.config))
         return { settings: data.config, source: 'shared' };
+      if (scope === 'shared' && portable?.roleConfig === 'shared' && hasConfigSettings(portable))
+        return { settings: portable, source: 'shared' };
       if (!id) return null;
       if (scope === 'per-role' && hasConfigSettings(data['config:' + id]))
         return { settings: data['config:' + id], source: 'role' };
@@ -436,69 +449,205 @@
     }
     const sameJSON = (a, b) => JSON.stringify(a) === JSON.stringify(b);
     // A full import merges into this browser's storage (`local`, keys without the prefix): nothing local is removed and
-    // what only the file holds comes in. Per role on both sides, differing settings and differing records are listed;
-    // each replaces the local copy only when chosen. Data of no role that differs stays local.
-    function transferMerge(local, file, current) {
+    // what only the file holds comes in. Pristine local settings yield to file settings; customized settings and
+    // differing records replace the local copy only when chosen.
+    function transferMerge(local, file, current, choices = {}) {
       const { data } = file, target = transferRoleId(current);
       const rolesOf = (source, extra) => new Set([...Object.keys(source).filter(transferKey).map(transferKeyRole), ...extra]
         .map(transferRoleId).filter(Boolean));
-      // The current role counts as local once this browser has saved settings.
-      const mine = rolesOf(local, transferObject(local.config) ? [target] : []);
+      const sourceScope = transferScope(file), destinationScope = localTransferScope(local);
+      const selectedRoles = [...array(choices.settings), ...array(choices.roleSettings)];
+      const selectedRoleIds = new Set(selectedRoles.map(transferRoleId).filter(Boolean));
+      const localRoles = rolesOf(local, [target]);
+      const mine = rolesOf(local, [target, ...selectedRoles]);
       const theirs = rolesOf(data, [file.meta?.roleId, ...(file.logs || []).map(entry => entry?.role)]);
-      // A shared full export can be saved before the source has loaded any character.
-      const shared = !theirs.size && transferSourceSettings(file, 0);
-      if (shared && target) theirs.add(target);
+      const sourceShared = sourceScope === 'shared' ? transferSourceSettings(file, 0) : null;
+      const shared = Boolean(sourceShared && !theirs.size);
+      if (sourceShared && target) theirs.add(target);
       const recordKeys = Object.keys(data).filter(key => transferKey(key) && !settingsKey(key) && !logCacheKey(key));
       const added = recordKeys.filter(key => !Object.hasOwn(local, key));
       const differing = recordKeys.filter(key => Object.hasOwn(local, key) && !sameJSON(local[key], data[key]));
       const roles = [...new Set([...mine, ...theirs])].sort((a, b) => a - b).map(role => {
-        const before = mine.has(role) ? localSettings(local, role) : null;
-        const source = theirs.has(role) && transferSourceSettings(file, role);
+        const localRoleExists = localRoles.has(role);
+        // Compare new per-role rows with their inherited template while keeping them new for choice handling.
+        const effectiveBefore = localRoleExists || selectedRoleIds.has(role) ||
+          sourceScope === 'per-role' || destinationScope === 'per-role'
+          ? localSettings(local, role) : null;
+        const before = localRoleExists ? effectiveBefore : null;
+        const source = sourceScope === 'shared' && sourceShared
+          ? sourceShared
+          : theirs.has(role) && transferSourceSettings(file, role);
         const after = source ? config(source) : null;
-        const settings = before && after ? configChanges(before, after) : [];
+        const localEffectiveDefaults = pristineSettings(effectiveBefore);
+        const localDefaults = !localRoleExists || localEffectiveDefaults;
+        const settings = after
+          ? configChanges(effectiveBefore || DEFAULTS, after)
+          : [];
         const records = differing.filter(key => transferKeyRole(key) === role);
-        const status = !mine.has(role) ? 'new' : !theirs.has(role) ? 'local' : settings.length || records.length ? 'conflict' : 'same';
+        const status = !after ? localRoleExists ? 'local' : 'new'
+          : records.length ? 'conflict'
+            : settings.length ? localDefaults ? 'default' : 'conflict'
+              : localRoleExists ? 'same' : 'new';
         const addedRecords = added.filter(key => transferKeyRole(key) === role);
-        return { role, current: role === target, status, before, after, settings, records, addedRecords };
+        return { role, current: role === target, status, before, effectiveBefore, after,
+          settings,
+          settingsConflict: Boolean(after && localRoleExists && settings.length && !localDefaults &&
+            !(sourceScope === 'shared' && destinationScope === 'shared')),
+          localDefaults,
+          localEffectiveDefaults,
+          sourceScope, source: source ? (sourceScope === 'shared' ? 'shared' : transferSourceSettingsEntry(file, role)?.source) : null,
+          records, addedRecords };
       });
-      return { roles, kept: differing.filter(key => !transferKeyRole(key)).length, shared };
+      const localGlobal = transferObject(local.config) ? local.config : null;
+      const sharedSettings = sourceShared && destinationScope === 'shared'
+        ? transferSettingsDecision(localGlobal, sourceShared, 'shared') : null;
+      const template = sourceShared && destinationScope === 'per-role'
+        ? transferSettingsDecision(localGlobal, sourceShared, 'per-role') : null;
+      return { roles, kept: differing.filter(key => !transferKeyRole(key)).length, shared,
+        settingsScope: sourceScope, localScope: destinationScope, sharedSettings, template };
+    }
+    function transferSettingsDecision(before, source, scope) {
+      const local = before ? config({ ...before, roleConfig: scope }) : config({ roleConfig: scope });
+      const after = config({ ...source, roleConfig: scope });
+      const localDefaults = pristineSettings(before ? config(before) : null);
+      const settings = configChanges(local, after);
+      const status = !settings.length ? 'same' : localDefaults ? 'default' : 'conflict';
+      return { before: local, after, settings, localDefaults, status };
     }
     // A shared destination stores per-role copies when the merged roles end up with different settings.
-    function transferMergeData(local, file, current, choices = {}) {
-      const { roles, shared } = transferMerge(local, file, current);
+    function transferMergeData(local, file, current, choices = {}, { durableLogs } = {}) {
+      const plan = transferMerge(local, file, current, choices);
+      const { roles, shared } = plan;
+      const cacheDurableLogs = Array.isArray(durableLogs) ? [...durableLogs, ...array(file.logs)] : null;
       const pick = new Set(array(choices.settings).map(Number)), take = new Set(array(choices.records).map(Number));
+      const explicitRoleSettings = Array.isArray(choices.roleSettings);
+      const rolePick = new Set(explicitRoleSettings ? choices.roleSettings.map(transferRoleId).filter(Boolean) : []);
       const out = Object.create(null);
       for (const [key, value] of Object.entries(file.data)) {
         if (!transferKey(key) || settingsKey(key)) continue;
         const mine = Object.hasOwn(local, key) ? local[key] : undefined, role = transferKeyRole(key);
-        if (logCacheKey(key) && Array.isArray(value) && Array.isArray(mine)) {
-          const missing = logMissing(value.filter(transferObject), mine.filter(transferObject));
-          if (missing.length) out[key] = [...missing, ...mine].sort((a, b) => num(b?.at) - num(a?.at)).slice(0, 60);
+        if (logCacheKey(key)) {
+          if (!Array.isArray(value)) continue;
+          if (mine === undefined) {
+            const incoming = value.filter(transferObject).slice(0, 60);
+            if (incoming.length) out[key] = incoming;
+            continue;
+          }
+          if (!Array.isArray(mine)) continue;
+          const saved = mine.filter(transferObject);
+          const malformedLocal = mine.filter(entry => !transferObject(entry));
+          const incoming = value.filter(transferObject);
+          const missing = logMissing(incoming, saved);
+          if (!missing.length) continue;
+          const cacheAdditions = missing;
+          const retainedObjects = Array.isArray(cacheDurableLogs) ? logMissing(saved, cacheDurableLogs) : saved;
+          const retained = [...malformedLocal, ...retainedObjects];
+          const combined = [...cacheAdditions, ...saved].sort((a, b) => num(b?.at) - num(a?.at));
+          const additions = logMissing(combined, retainedObjects).slice(0, Math.max(0, 60 - retained.length));
+          const merged = [...retained, ...additions].sort((a, b) => num(b?.at) - num(a?.at));
+          if (additions.length && !sameJSON(merged, mine)) out[key] = merged;
         } else if (mine === undefined || role && take.has(role) && !sameJSON(mine, value)) out[key] = value;
       }
-      const localGlobal = transferObject(local.config) ? local.config : null;
-      const before = localGlobal?.roleConfig === 'per-role' ? 'per-role' : 'shared';
-      if (!roles.some(role => role.after)) {
-        if (shared && !localGlobal) out.config = config(shared);
-        return { data: out, scope: { before, after: before } };
+      const localGlobal = transferObject(local.config) ? config(local.config) : null;
+      const before = plan.localScope;
+      const fileScope = plan.settingsScope;
+      const sourceShared = fileScope === 'shared' ? transferSourceSettings(file, 0) : null;
+      const importedSettings = (settings, scope) => {
+        if (!settings) return null;
+        const { roleConfig, ...values } = config({ ...settings, roleConfig: scope });
+        return values;
+      };
+      const changed = (left, right) => configChanges(left || DEFAULTS, right || DEFAULTS).length > 0;
+
+      if (sourceShared && before === 'shared') {
+        if (Array.isArray(choices.roleSettings)) {
+          const selected = rolePick;
+          const template = localGlobal || config({ roleConfig: 'per-role' });
+          const source = config({ ...sourceShared, roleConfig: 'per-role' });
+          const roleIds = new Set([...roles.map(entry => entry.role), ...selected]);
+          const selectedChanged = [...selected].some(role => {
+            const currentSettings = localSettings(local, role) || localGlobal || config({ roleConfig: 'shared' });
+            return changed(currentSettings, source);
+          });
+          if (!selectedChanged) return { data: out, scope: { before, after: before } };
+          out.config = { ...template, roleConfig: 'per-role' };
+          for (const role of roleIds) {
+            const existingRole = local['config:' + role];
+            const currentSettings = localSettings(local, role) || localGlobal || config({ roleConfig: 'shared' });
+            if (selected.has(role) && changed(currentSettings, source))
+              out['config:' + role] = importedSettings(source, 'per-role');
+            else if (existingRole && changed(config({ ...existingRole, roleConfig: 'per-role' }), currentSettings))
+              out['config:' + role] = importedSettings(currentSettings, 'per-role');
+          }
+          return { data: out, scope: { before, after: 'per-role' } };
+        }
+        const localSettingsValue = localGlobal || config({ roleConfig: 'shared' });
+        const source = config({ ...sourceShared, roleConfig: 'shared' });
+        const legacyChoice = choices.shared === undefined && roles.some(({ role }) => pick.has(role));
+        const takeShared = pristineSettings(localGlobal) || choices.shared === true || legacyChoice;
+        if (takeShared && changed(localSettingsValue, source)) out.config = source;
+        return { data: out, scope: { before, after: 'shared' } };
       }
+
+      if (sourceShared && before === 'per-role') {
+        const template = localGlobal || config({ roleConfig: 'per-role' });
+        const source = config({ ...sourceShared, roleConfig: 'per-role' });
+        const takeTemplate = choices.template === true || !explicitRoleSettings && pristineSettings(localGlobal);
+        if (takeTemplate && changed(template, source)) out.config = { ...source, roleConfig: 'per-role' };
+        const selected = new Set([...pick, ...rolePick]);
+        for (const entry of roles) {
+          if (!entry.after || !entry.role) continue;
+          const own = Object.hasOwn(local, 'config:' + entry.role);
+          const beforeRole = entry.before || template;
+          const roleSelected = explicitRoleSettings ? rolePick.has(entry.role) : selected.has(entry.role);
+          const keepCustomLocal = choices.keepSettings === true && !entry.localEffectiveDefaults;
+          const useFile = explicitRoleSettings ? roleSelected :
+            (!keepCustomLocal && entry.localDefaults) || roleSelected;
+          const currentRole = own
+            ? config({ ...local['config:' + entry.role], roleConfig: 'per-role' }) : beforeRole;
+          if (useFile) {
+            if ((!own && takeTemplate) || !changed(currentRole, source)) continue;
+            out['config:' + entry.role] = importedSettings(source, 'per-role');
+          } else if (!explicitRoleSettings && takeTemplate && !own && entry.before &&
+              !entry.localDefaults && changed(beforeRole, source)) {
+            out['config:' + entry.role] = importedSettings(beforeRole, 'per-role');
+          }
+        }
+        return { data: out, scope: { before, after: 'per-role' } };
+      }
+
+      if (!roles.some(role => role.after)) return { data: out, scope: { before, after: before } };
       const finals = new Map();
-      for (const { role, status, before, after } of roles) {
-        const chosen = status === 'new' || pick.has(role) ? after || before : before || after;
+      for (const entry of roles) {
+        const { role, after } = entry;
+        const localSettingsValue = entry.before || entry.effectiveBefore;
+        const keepCustomLocal = choices.keepSettings === true && !entry.localEffectiveDefaults;
+        const useFile = explicitRoleSettings ? rolePick.has(role) :
+          (!keepCustomLocal && entry.localDefaults) || pick.has(role);
+        const chosen = after && useFile ? after
+          : localSettingsValue || (!explicitRoleSettings ? after : null);
         if (chosen) finals.set(role, chosen);
       }
-      const sharedSource = Boolean(transferSourceSettings(file, 0));
-      const sharedForCurrent = sharedSource && roles.some(role => role.current && role.after);
       const list = [...finals.values()], base = config(localGlobal);
       // Before login the destination's current role may be unlisted. Keep its existing template as the fallback.
-      const preserveTemplate = !sharedForCurrent && list.some(prefs => configChanges(base, prefs).length);
-      const perRole = before === 'per-role' || preserveTemplate || !localGlobal && !sharedSource ||
+      const preserveTemplate = list.some(prefs => configChanges(base, prefs).length);
+      const perRole = before === 'per-role' || preserveTemplate || !localGlobal ||
         list.some(prefs => configChanges(list[0], prefs).length);
-      if (!perRole) out.config = { ...list[0], roleConfig: 'shared' };
+      if (!perRole) {
+        const result = { ...list[0], roleConfig: 'shared' };
+        if (!localGlobal || changed(localGlobal, result)) out.config = result;
+      }
       else {
         // Keep the destination's template for unlisted or unconfigured roles.
-        out.config = { ...base, roleConfig: 'per-role' };
+        const template = { ...base, roleConfig: 'per-role' };
+        if (!localGlobal || before !== 'per-role' || changed(localGlobal, template)) out.config = template;
         for (const [role, prefs] of finals) {
+          const existing = local['config:' + role];
+          const previous = before === 'per-role' && existing
+            ? config({ ...existing, roleConfig: 'per-role' }) : config(template);
+          const staleOverrideDiffers = before === 'shared' && existing &&
+            changed(config({ ...existing, roleConfig: 'per-role' }), prefs);
+          if (!changed(previous, prefs) && !staleOverrideDiffers) continue;
           const { roleConfig, ...values } = prefs;
           out['config:' + role] = values;
         }
@@ -626,8 +775,8 @@
       p.hidden.maxLevel = Math.max(1, Math.min(100, integer(p.hidden.maxLevel)));
       if (!['auto', 'ice', 'fire', 'poison', 'holy'].includes(p.hidden.claimElement))
         p.hidden.claimElement = 'auto';
-      p.tickMs = Math.max(700, integer(p.tickMs, 1000));
-      p.requestTimeoutMs = Math.max(6000, integer(p.requestTimeoutMs, 10000));
+      p.tickMs = Math.max(700, Math.min(MAX_TIMER_MS, integer(p.tickMs, 1000)));
+      p.requestTimeoutMs = Math.max(6000, Math.min(MAX_TIMER_MS, integer(p.requestTimeoutMs, 10000)));
       p.warehouse.minQuality = Math.min(5, Math.max(1, integer(p.warehouse.minQuality, 3)));
       p.gems.maxLevel = Math.min(6, Math.max(1, integer(p.gems.maxLevel, 3)));
       const lockMinQuality = Number(p.lock.minQuality);
@@ -5286,6 +5435,115 @@
       if (mode === 'TAILOR_ADD_MATERIAL') return bags.filter((b) => id(b) >= 5008 && id(b) <= 5015 || id(b) >= 5017 && id(b) <= 5024).sort((a, b) => (id(b) >= 5017 ? id(b) - 5017 : id(b) - 5008) - (id(a) >= 5017 ? id(a) - 5017 : id(a) - 5008) || bound(a, b));
       return [];
     }
+    function settingsCandidates(s, prefs) {
+      const p = config(prefs), result = {
+        'battle.mapId': mapChoices([]).map(([id, name]) => ({ id: num(id), name })),
+        'gear.profile': [
+          { id: 'auto', name: '自动' },
+          { id: 'farm', name: profileLabel('farm') },
+        ],
+      };
+      if (!num(s?.role?.id)) return result;
+      const rows = (values) => {
+        const candidates = new Map();
+        for (const value of values) {
+          const id = num(value?.id), name = String(value?.name || '').trim();
+          if (Number.isSafeInteger(id) && id > 0 && name && !candidates.has(id))
+            candidates.set(id, { id, name });
+        }
+        return [...candidates.values()].sort((a, b) => a.id - b.id);
+      };
+      const equipmentRows = () => [...array(s.equipments), ...array(s.warehouseEquips)].filter(Boolean).map((equipment) => {
+        const id = equipmentTemplateId(equipment), item = equipment?.equipTmpl || lookup(s.allEquipTemplates, id) || template(equipment);
+        return { id, name: item?.name };
+      });
+      const materialRows = () => [...array(s.bagItems), ...array(s.warehouseItems)]
+        .filter((item) => MATERIAL_TYPES.includes(num(item?.itemTmpl?.type, 3)))
+        .map((item) => ({ id: materialId(item), name: item?.itemTmpl?.name }));
+      const forgeRows = () => {
+        const sectionIds = new Set([
+          ...array(s.bagItems).map(materialId),
+          ...(p.smithy.fromWarehouse ? array(s.warehouseItems).map(materialId) : []),
+        ].filter((id) => id >= 5044 && id <= 5049));
+        const candidates = [];
+        for (const id of sectionIds) {
+          const section = materialBag(s, id);
+          let preview = section
+            ? s.forgePreviews?.[num(section.id)] ?? s.forgePreviews?.['item:' + id]
+            : null;
+          if (!section && p.smithy.fromWarehouse && array(s.warehouseItems).some((item) =>
+            materialId(item) === id && materialUsable(s, item)))
+            preview = s.forgePreviews?.['item:' + id];
+          for (const entry of array(preview)) {
+            const item = entry?.tmpl || entry?.equipTmpl || lookup(s.allEquipTemplates, entry?.id);
+            if (item && num(item.id) === num(entry?.id) && num(item.reqLevel) > 0 &&
+                num(item.slotType) >= 1 && num(item.slotType) <= 11)
+              candidates.push({ id: item.id, name: item.name });
+          }
+        }
+        return candidates;
+      };
+      const craftRows = () => {
+        const ids = new Set(TAILOR_DEFENSE.concat(TAILOR_JEWELRY));
+        for (const set of array(s.equipSets)) {
+          if (EXCHANGE_SETS.includes(set?.name))
+            for (const id of array(parse(set.equipTmplIds, []))) ids.add(num(id));
+        }
+        return [...ids].map((id) => {
+          const item = lookup(s.allEquipTemplates, id);
+          return item && num(item.id) === id && num(item.reqLevel) > 0 && num(item.reqLevel) <= num(s.role.level)
+            ? { id, name: item.name } : null;
+        }).filter(Boolean);
+      };
+
+      if (Array.isArray(s.maps))
+        result['battle.mapId'] = mapChoices(s.maps).map(([id, name]) => ({ id: num(id), name }));
+      result['gear.profile'] = [
+        ...result['gear.profile'],
+        ...ASSAULT_IDS.filter((id) => assaultAvailable(s, p, id))
+          .map((id) => ({ id, name: profileLabel(id) })),
+      ];
+      if (Array.isArray(s.bagItems) && (array(s.potionTemplates).length || array(s.bagItems).some((item) =>
+        item?.itemTmpl && ['HP', 'MP'].some((attr) => potionEffect(item.itemTmpl, attr) > 0)))) {
+        result['potions.hpPriority'] = rows(potionChoices(s, 'HP'));
+        result['potions.mpPriority'] = rows(potionChoices(s, 'MP'));
+      }
+      const loadedSkillBook = Array.isArray(s.characterSkills?.hearts);
+      const loadedLegacySkills = array(s.skills).some((skill) => skill?.skillDetail);
+      if (loadedSkillBook || loadedLegacySkills) {
+        const skillNames = new Map(array(s.characterSkills?.skills)
+          .map((entry) => [num(entry?.definition?.id), entry?.definition?.name]));
+        result['growth.skillPriority'] = rows(upgradeEntries(s).flatMap((entry) => {
+          const ranks = array(entry.ranks);
+          return ranks.map((id, index) => ({ id, name: num(id) === num(entry.id) || ranks.length === 1 && index === 0
+            ? entry.name : skillNames.get(num(id)) }));
+        }));
+      }
+      if (Array.isArray(s.equipments) && Array.isArray(s.warehouseEquips))
+        result['sell.keepTemplateIds'] = rows(equipmentRows());
+      if (Array.isArray(s.bagItems) && Array.isArray(s.warehouseItems))
+        result['sell.materialIds'] = rows(materialRows());
+      if (Array.isArray(s.bagItems) && Array.isArray(s.warehouseItems) && s.forgePreviews && typeof s.forgePreviews === 'object') {
+        const sections = [...new Set([
+          ...array(s.bagItems).filter((item) => materialId(item) >= 5044 && materialId(item) <= 5049 && materialUsable(s, item))
+            .map(materialId),
+          ...(p.smithy.fromWarehouse ? array(s.warehouseItems)
+            .filter((item) => materialId(item) >= 5044 && materialId(item) <= 5049 && materialUsable(s, item))
+            .map(materialId) : []),
+        ])];
+        const previewsLoaded = sections.every((id) => {
+          const section = materialBag(s, id);
+          return Array.isArray(section
+            ? s.forgePreviews[num(section.id)] ?? s.forgePreviews['item:' + id]
+            : s.forgePreviews['item:' + id]);
+        });
+        if (previewsLoaded) result['smithy.artifactIds'] = rows(forgeRows());
+      }
+      if ((s.allEquipTemplates instanceof Map && s.allEquipTemplates.size > 0 ||
+          Array.isArray(s.allEquipTemplates) && s.allEquipTemplates.length > 0) && Array.isArray(s.equipSets))
+        result['craft.targetIds'] = rows(craftRows());
+      return result;
+    }
     return {
       gameDay,
       logFilter, logPrune, logSize, logText, logCutoff, logSummary, logCombine, logMissing, logTime,
@@ -5293,6 +5551,7 @@
       WAREHOUSE_CAPACITY,
       mapChoices,
       DEFAULTS,
+      MAX_TIMER_MS,
       eventHotkey,
       WEIGHTS,
       GEM_ATTR,
@@ -5316,7 +5575,7 @@
       upkeepAction, upkeepRead,
       tradeOwnReads, tradeReads, tradePlans, tradeSells, TRADE_MAX_LISTINGS, tradeLotPrice, tradeBalance, tradeFunds, tradeProgress, tradeBought, tradeDone,
       transferFile, configChanges, hasConfigSettings, transferKey, transferRoleKey, transferSettings, transferSummary,
-      transferSettingsInfo,
+      transferSettingsInfo, transferScope,
       transferKind, transferKeyRole, transferMerge, transferMergeData,
       CRIT_BASE, CRIT_RATE, CRIT_FLOOR, CRIT_DEF_OFFSET, CRIT_DEF_RATE, CRIT_DEF_DIVISOR, critMultiplier,
       CRIT_CHANCE_CAP, CRIT_MULT_CAP, critChance,
@@ -5360,6 +5619,7 @@
       potionPick,
       potionThreshold,
       potionOrder,
+      settingsCandidates,
       skillCost, upgradeEntries, skillCandidates, skillAction,
       synthRate, synthUnits,
       petScreenable, claimedLocked, petRoomBlocked, PET_FULL_TEXT,
@@ -5381,6 +5641,620 @@
     };
   })();
   if (typeof module !== 'undefined' && module.exports) module.exports = TLPolicy;
+
+const choices = entries => Object.freeze(entries.map(entry => Object.freeze(entry)));
+
+const qualityChoices = choices([
+  [1, '白色（1）'],
+  [2, '蓝色（2）'],
+  [3, '紫色（3）'],
+  [4, '橙色（4）'],
+  [5, '红色（5）'],
+]);
+
+const warehouseKeyChoices = choices(TLPolicy.warehouseKeys.map(keys => [keys, keys.split('+')
+  .map(key => key[0].toUpperCase() + key.slice(1)).concat('右键').join(' + ')]));
+
+const tradeCategoryChoices = choices(Object.entries(TLPolicy.TRADE_CATEGORIES)
+  .map(([key, name]) => [key, name + '（大类）']));
+const scoreTypeChoices = choices([
+  ['combat', '实战评分'],
+  ['power', '游戏内战力'],
+]);
+
+const settingChoices = {
+  'battle.smartGoal': choices([
+    ['exp', '经验最高（按单倍经验比较）'],
+    ['gold', '净金币最高（击杀金币 + 出售 − 药费）'],
+  ]),
+  'welfare.currency': choices([
+    ['GOLD', '金币 · 10金/倍'],
+    ['YUANBAO', '元宝 · 100/倍（奖金为赠送元宝）'],
+  ]),
+  'welfare.pick': choices([
+    ['random', '每注随机'],
+    ['fixed', '固定号码'],
+  ]),
+  'rings.exchange': choices([
+    ['off', '不兑换'],
+    ['ring', '只换重楼戒'],
+    ['jade', '只换重楼玉'],
+    ['ringFirst', '先戒后玉'],
+    ['jadeFirst', '先玉后戒'],
+  ]),
+  'hidden.claimElement': choices([
+    ['auto', '自动（当前最高的属性攻击）'],
+    ['ice', '冰攻'],
+    ['fire', '火攻'],
+    ['poison', '毒攻'],
+    ['holy', '玄攻'],
+  ]),
+  'pets.releaseQuality': choices([
+    ['off', '不按品级放生'],
+    ['普通', '普通'],
+    ['优秀', '优秀'],
+    ['杰出', '杰出'],
+  ]),
+  'potions.order': choices([
+    ['fit', '按缺口智能选择（推荐）'],
+    ['weak', '低级药优先（先清库存）'],
+    ['strong', '药效优先'],
+    ['smart', '智能（实测消耗下最省金币的药）'],
+  ]),
+  'market.bagScoreType': scoreTypeChoices,
+  'market.scoreType': scoreTypeChoices,
+  'market.sort': choices([
+    ['off', '关'],
+    ['power', '战斗力从高到低'],
+    ['combat', '实战评分从高到低'],
+    ['gain', '实战提升从高到低'],
+  ]),
+  'sell.maxQuality': choices([[0, '不按品质出售（0）'], ...qualityChoices]),
+  'warehouse.minQuality': qualityChoices,
+  'lock.minQuality': choices([['off', '不按品质锁定'], ...qualityChoices]),
+  'convenience.depositKeys': warehouseKeyChoices,
+  'convenience.sellKeys': warehouseKeyChoices,
+  roleConfig: choices([
+    ['shared', '所有角色共用一份'],
+    ['per-role', '每个角色各存一份'],
+  ]),
+  'disguise.style': choices([
+    ['baidu', '百度'],
+    ['google', '谷歌'],
+    ['blank', '空白页'],
+  ]),
+  'logs.level': choices([
+    ['all', '全部'],
+    ['notice', '成功和警告'],
+    ['warning', '仅警告'],
+  ]),
+  'gear.scoring': choices([
+    ['combat', '实战评分（按伤害公式，推荐）'],
+    ['linear', '固定权重（同游戏战力）'],
+  ]),
+  'gear.targets': choices([
+    ['pool', '可进入的最高 6 张挂机地图（推荐）'],
+    ['map', '只看最近挂机的地图'],
+  ]),
+};
+
+const SETTING_CHOICES = Object.freeze(settingChoices);
+
+const TRADE_RULE_CHOICES = Object.freeze({
+  itemCategories: tradeCategoryChoices,
+  currency: TLPolicy.TRADE_CURRENCIES,
+  sellPriceMode: choices([
+    ['lot', '每单价格'],
+    ['unit', '物品单价'],
+  ]),
+  buyMode: choices([
+    ['continuous', '持续采购'],
+    ['count', '指定数量'],
+  ]),
+});
+
+const SETTING_GROUP_LABELS = Object.freeze({
+  roleConfig: '角色配置', fill: '角色填充', resumeAfterReload: '重载后恢复', keepAwake: '防止休眠',
+  tickMs: '恢复与调度', requestTimeoutMs: '恢复与调度', disguise: '仅网页版', logs: '日志', storage: '仅网页版', budget: '资源预算',
+  battle: '战斗', activities: '日常活动', welfare: '快活叁福彩', pets: '珍兽', arena: '比武天梯', rings: '新三环', invasion: '宵小入侵',
+  hidden: '暗器养成', potions: '自动回复', growth: '人物与技能', gear: '装备方案', market: '物品展示', convenience: '便捷操作',
+  sell: '自动售卖', warehouse: '自动存入仓库', shop: '金币补药', trade: '商会自动交易', gems: '宝石策略', smithy: '铁匠与神器', craft: '裁缝与御赐套装',
+  lock: '自动锁定', reconnect: '恢复与调度', updates: '仅网页版', webOnly: '仅网页版',
+});
+
+const settingLabels = {
+  'battle.enabled': '自动开始战斗',
+  'battle.mapId': '挂机地图',
+  'battle.party': '秦皇地宫自动组队',
+  'battle.levelOffset': '选图等级差',
+  'battle.smart': '智能选图',
+  'battle.smartGoal': '智能选图目标',
+  'battle.smartMaps': '候选地图数',
+  'battle.smartMinutes': '每图试打',
+  'battle.smartHours': '复查间隔',
+  'battle.queueSkills': '自动预约招式',
+  'battle.recoverDeath': '阵亡后返城重新选择',
+  'battle.deathDowngrade': '阵亡后降低选图等级',
+  'battle.maxDeathsPerHour': '每小时阵亡上限',
+  'activities.enabled': '自动完成日常',
+  'activities.zl': '珍珑棋局',
+  'activities.zlRuns': '珍珑每日最多进入',
+  'activities.camp': '伪宋军领地',
+  'activities.campRuns': '伪宋军每日最多进入',
+  'activities.bear': '熊林',
+  'activities.bearRuns': '熊林每日最多进入',
+  'activities.tianlingClaim': '每日领取天灵丹',
+  'activities.tianlingUse': '自动使用天灵丹',
+  'activities.lotteryDraw': '自动在线抽奖',
+  'activities.lotteryBatch': '攒够多少次抽一次',
+  'activities.materialFair': '领取苏州仙人赐福',
+  'welfare.enabled': '自动投注',
+  'welfare.currency': '币种',
+  'welfare.multiplier': '倍数',
+  'welfare.betsPerDraw': '每期投注',
+  'welfare.dailyCost': '每日投注上限',
+  'welfare.pick': '选号',
+  'welfare.numbers': '固定号码',
+  'arena.enabled': '自动比武',
+  'arena.like': '每日点赞',
+  'arena.claim': '领取名次奖励',
+  'arena.challenge': '自动挑战',
+  'arena.maxPerDay': '每日挑战上限',
+  'arena.maxPowerRatio': '对手战力上限',
+  'arena.refreshMinutes': '比武榜刷新间隔',
+  'arena.rushMinutes': '结算前冲榜时长',
+  'rings.enabled': '自动挑战新三环',
+  'rings.roundsPerDay': '每日挑战轮数',
+  'rings.maxRetries': '每轮失败后重试次数',
+  'rings.prepare': '每环开打前补满气血真气、等技能和珍兽',
+  'rings.claimInbox': '自动领取暂存的神兵符',
+  'rings.exchange': '攒够 300 枚自动兑换',
+  'rings.refreshMinutes': '状态刷新间隔',
+  'invasion.enabled': '自动参加宵小入侵',
+  'invasion.claim': '结算后领取奖励',
+  'invasion.intervalMinutes': '回大理间隔',
+  'invasion.waitSeconds': '每次等待队伍',
+  'invasion.maxRunsPerDay': '每日参战上限',
+  'growth.level': '自动升级人物',
+  'growth.maxLevel': '人物目标等级',
+  'growth.skills': '自动升级技能',
+  'growth.maxSkillLevel': '技能最高等级',
+  'growth.skillBeforeLevel': '技能优先于人物升级',
+  'growth.skillPriority': '优先技能模板ID',
+  'gear.assault.enabled': '启用攻坚方案',
+  'gear.enabled': '按评分自动穿戴',
+  'gear.minGainPercent': '最低评分增益',
+  'gear.allowBinding': '允许穿戴后绑定',
+  'gear.fromWarehouse': '从仓库选择更好的装备',
+  'gear.fieldCheck': '换装后用实测击杀核对',
+  'gear.fieldMinutes': '换装后最少战斗时长',
+  'gear.fieldDropPercent': '换回的击杀降幅',
+  'hidden.enabled': '暗器养成',
+  'hidden.claim': '自动领取暗器',
+  'hidden.claimElement': '初始属攻',
+  'hidden.wash': '自动洗炼属性',
+  'hidden.washQuality': '自动洗炼品质',
+  'hidden.inbox': '领取暂存奖励',
+  'hidden.feed': '用人物经验喂养暗器',
+  'hidden.maxLevel': '暗器目标等级',
+  'hidden.keepExp': '喂养后至少保留经验',
+  'hidden.refreshMinutes': '暗器状态刷新间隔',
+  'pets.enabled': '珍兽托管',
+  'pets.fromWarehouse': '材料不足时从仓库取出',
+  'pets.summon': '自动出战最强珍兽',
+  'pets.claim': '自动领取珍兽掉落',
+  'pets.hatch': '自动孵蛋并筛选',
+  'pets.hatchLock': '自动锁定',
+  'pets.keepMinAverage': '保留的最低资质均值',
+  'pets.hatchMutant': '也孵化变异珍兽蛋',
+  'pets.appraise': '自动鉴定珍兽品质',
+  'pets.release': '自动放生',
+  'pets.breedRelease': '自动放生已繁殖的一代珍兽',
+  'pets.releaseQuality': '自动放生最高品级',
+  'pets.releaseKeepMutant': '排除变异珍兽',
+  'pets.releaseKeepLocked': '排除已锁定珍兽',
+  'pets.feed': '用人物经验喂养出战珍兽',
+  'pets.feedKeepExp': '喂养后至少保留经验',
+  'pets.refreshMinutes': '珍兽状态刷新间隔',
+  'pets.breedClaim': '繁殖完成后自动领取',
+  'pets.breedUnlock': '繁殖领取后自动解锁一代珍兽',
+  'pets.breed': '自动到繁殖大厅找对象',
+  'pets.breedMinAverage': '对方宝宝的最低平均资质',
+  'pets.breedPublish': '没有合适对象时发布自己的宝宝',
+  'market.bagScore': '背包和仓库图标显示评分',
+  'market.bagScoreType': '背包仓库评分类型',
+  'market.bagFilter': '背包和仓库显示部位筛选条',
+  'market.setTag': '套装装备显示角标',
+  'convenience.sortDeposit': '打开仓库时，背包“整理”顺便存入仓库已有的物品',
+  'convenience.ctrlDeposit': '右键整组存取道具或材料',
+  'convenience.depositKeys': '整组存取快捷键',
+  'convenience.sellWarehouse': '快捷出售仓库装备',
+  'convenience.sellKeys': '出售快捷键',
+  'market.tipScore': '详情和人物面板显示实战评分',
+  'market.tipBound': '物品详情显示绑定状态',
+  'market.tipSet': '物品详情显示套装收集情况',
+  'market.showScore': '逛商会显示装备评分',
+  'market.scoreType': '逛商会评分类型',
+  'market.sort': '逛商会按脚本排序',
+  'market.hideUnbuyable': '逛商会隐藏无法购买的商品',
+  'convenience.marketMax': '数量框旁显示“最大”',
+  'convenience.marketStay': '确认上架后留在“我要出售”',
+  'fill.enabled': '显示“一键放入”按钮',
+  'fill.refill': '完成后补回同种符和材料',
+  'convenience.petLevelButton': '珍兽窗口显示“升到30级”',
+  'gems.enabled': '启用宝石托管',
+  'gems.synth': '自动合成',
+  'gems.synthCharm': '使用合成符',
+  'gems.fromWarehouse': '材料不足时从仓库取出',
+  'gems.maxLevel': '宝石目标等级',
+  'gems.minSynthSuccess': '最低合成成功率',
+  'gems.maxPerDay': '每日宝石操作上限',
+  'smithy.enabled': '启用铁匠托管',
+  'smithy.fromWarehouse': '材料不足时从仓库取出',
+  'smithy.appraisal': '自动鉴定50级以上武器',
+  'smithy.enhance': '自动强化穿戴装备',
+  'smithy.targetEnhance': '目标强化等级',
+  'smithy.minEnhanceSuccess': '最低强化成功率',
+  'smithy.smelt': '神器冶炼',
+  'smithy.allowSmeltEquipped': '允许投入当前穿戴武器',
+  'smithy.investChunk': '攒够多少经验投入一次',
+  'smithy.repair': '神节与神符匹配修复',
+  'smithy.forge': '完整神节打造神器',
+  'smithy.artifactIds': '目标神器ID',
+  'smithy.maxPerDay': '每日铁匠操作上限',
+  'craft.enabled': '启用装备打造',
+  'craft.fromWarehouse': '材料不足时从仓库取出',
+  'craft.tailor': '棉布/秘银打造',
+  'craft.exchange': '万灵石兑换套装',
+  'craft.targetIds': '目标装备ID',
+  'craft.minGainPercent': '最低装备评分增益',
+  'craft.maxPerDay': '每日打造/兑换上限',
+  'sell.enabled': '自动出售普通装备',
+  'sell.maxQuality': '出售最高品质',
+  'sell.keepSets': '出售时排除套装装备',
+  'sell.keepFuture': '保留尚未达到等级的装备',
+  'sell.keepBestBackup': '保留各部位最佳备用装',
+  'sell.keepCrafted': '保留托管新打造装备',
+  'sell.keepAppraised': '保留已鉴定装备',
+  'sell.batchMin': '攒够几件再出售',
+  'sell.keepTemplateIds': '永不出售的模板ID',
+  'sell.materialIds': '明确允许出售的材料ID',
+  'sell.maxPerDay': '每日出售操作上限',
+  'warehouse.enabled': '自动将装备存入仓库',
+  'warehouse.minQuality': '存仓最低品质',
+  'warehouse.sets': '套装装备一律存仓',
+  'warehouse.perfect': '自动存入双完美资质装备',
+  'warehouse.items': '自动存入仓库已有的道具和材料',
+  'warehouse.materials': '自动将所有材料存入仓库',
+  'lock.enabled': '启用自动锁定',
+  'lock.worn': '身上穿戴的装备',
+  'lock.profiles': '各装备方案保存的装备',
+  'lock.sets': '套装部件',
+  'lock.invested': '强化、镶嵌宝石或刻铭过的装备',
+  'lock.crafted': '打造的装备和神器',
+  'lock.minQuality': '达到此品质的装备',
+  'shop.enabled': '金币购买等级适用药品',
+  'shop.minimumStock': '少于此数量时补充',
+  'shop.targetStock': '目标库存数量',
+  'shop.maxBatch': '单次购买最大数量',
+  'potions.enabled': '自动配置内置用药',
+  'potions.hpThreshold': '生命回复阈值',
+  'potions.mpThreshold': '内力回复阈值',
+  'potions.autoThreshold': '按实测掉血抬高生命阈值',
+  'potions.autoChoose': '自动按药效选择优先级',
+  'potions.order': '用药顺序',
+  'potions.hpPriority': '指定生命药模板ID',
+  'potions.mpPriority': '指定内力药模板ID',
+  'trade.enabled': '启用商会自动交易',
+  'trade.fromWarehouse': '上架时从仓库取出',
+  'trade.scanSeconds': '查询间隔',
+  'trade.yuanbaoReserve': '元宝保留',
+  'budget.moneyReserve': '保留金币',
+  'budget.moneyPerDay': '每日金币支出额度',
+  'budget.expReserve': '保留经验',
+  'budget.skillExpPerDay': '每日技能经验额度',
+  'budget.smeltExpPerDay': '每日冶炼经验额度',
+  resumeAfterReload: '页面刷新后恢复托管',
+  keepAwake: '托管时持有 Web Lock',
+  'reconnect.enabled': '连接恢复后继续托管',
+  'reconnect.autoReload': '断线或服务器无回应时刷新页面',
+  'reconnect.reloadAfterSeconds': '断线多久后刷新',
+  'reconnect.maxReloadsPerHour': '每小时最多自动刷新',
+  tickMs: '策略检查间隔',
+  requestTimeoutMs: '动作响应超时',
+  roleConfig: '配置保存方式',
+  'storage.indexedDB': '使用浏览器数据库保存日志',
+  'disguise.enabled': '开启伪装',
+  'disguise.hotkey': '快捷键',
+  'disguise.style': '伪装成',
+  'disguise.mute': '伪装时静音',
+  'logs.level': '显示等级',
+  'logs.keepDays': '保存日志天数',
+  'logs.showCount': '面板显示条数',
+  'updates.checkDaily': '开启自动更新',
+  'updates.remind': '发现新版本时提醒',
+  'updates.autoApply': '新版本自动刷新启用',
+  'gear.scoring': '评分方式',
+  'gear.targets': '评分参照怪物',
+  'gear.autoDefense': '自动调整生存权重',
+  'gear.defenseWeight': '生存权重',
+  'gear.assault.autoDefense': '攻坚：自动调整生存权重',
+  'gear.assault.defenseWeight': '攻坚生存权重',
+  'gear.profile': '装备方案',
+  'trade.sell': '出售规则',
+  'trade.buy': '购买规则',
+};
+const gearWeightLabels = {
+  hp: '气血权重', mp: '真气权重', extAtk: '外功攻击权重', intAtk: '内功攻击权重',
+  extDef: '外功防御权重', intDef: '内功防御权重', critRate: '会心权重', precision: '命中权重',
+  critDef: '会防权重', avoidance: '闪避权重', iceAtk: '冰攻击权重', fireAtk: '火攻击权重',
+  poisonAtk: '毒攻击权重', holyAtk: '玄攻击权重', iceDef: '冰抗性权重', fireDef: '火抗性权重',
+  poisonDef: '毒抗性权重', holyDef: '玄抗性权重',
+};
+for (const [key, label] of Object.entries(gearWeightLabels)) settingLabels[`gear.weights.${key}`] = label;
+
+const settingFieldDetails = {
+  disguise: Object.freeze({ webOnly: true }),
+  convenience: Object.freeze({ webOnly: true }),
+  storage: Object.freeze({ webOnly: true }),
+  updates: Object.freeze({ webOnly: true }),
+  fill: Object.freeze({ webOnly: true }),
+  resumeAfterReload: Object.freeze({ label: '页面刷新后恢复托管', webOnly: true }),
+  keepAwake: Object.freeze({ label: '托管时持有 Web Lock', webOnly: true }),
+  'logs.level': Object.freeze({ label: '显示等级', webOnly: true }),
+  'logs.showCount': Object.freeze({ label: '面板显示条数', webOnly: true }),
+  'reconnect.reloadAfterSeconds': Object.freeze({ label: '断线多久后刷新', unit: '秒', webOnly: true }),
+  'logs.keepDays': Object.freeze({ label: '保存日志天数', min: 1, max: 90, step: 1, unit: '天' }),
+  'market.bagFilter': Object.freeze({ label: '背包和仓库显示部位筛选条', webOnly: true }),
+  'market.setTag': Object.freeze({ label: '套装装备显示角标', webOnly: true }),
+  'market.tipBound': Object.freeze({ label: '物品详情显示绑定状态', webOnly: true }),
+  'market.tipSet': Object.freeze({ label: '物品详情显示套装收集情况', webOnly: true }),
+  'market.showScore': Object.freeze({ label: '逛商会显示装备评分', webOnly: true }),
+  'market.scoreType': Object.freeze({ label: '逛商会评分类型', webOnly: true }),
+  'market.sort': Object.freeze({ label: '逛商会按脚本排序', webOnly: true }),
+  'market.hideUnbuyable': Object.freeze({ label: '逛商会隐藏无法购买的商品', webOnly: true }),
+  'convenience.marketMax': Object.freeze({ label: '数量框旁显示“最大”', webOnly: true }),
+  'convenience.marketStay': Object.freeze({ label: '确认上架后留在“我要出售”', webOnly: true }),
+  roleConfig: Object.freeze({
+    label: '配置保存方式',
+    choices: SETTING_CHOICES.roleConfig,
+    help: '同一站点的多角色可共用设置，也可分别保存。',
+  }),
+  'battle.mapId': Object.freeze({ label: '挂机地图' }),
+  'battle.smartGoal': Object.freeze({
+    label: '智能选图目标',
+    choices: SETTING_CHOICES['battle.smartGoal'],
+  }),
+  'welfare.currency': Object.freeze({
+    label: '投注货币',
+    dependsOn: 'welfare.enabled',
+    choices: SETTING_CHOICES['welfare.currency'],
+  }),
+  'welfare.pick': Object.freeze({
+    label: '号码选择',
+    dependsOn: 'welfare.enabled',
+    choices: SETTING_CHOICES['welfare.pick'],
+  }),
+  'potions.order': Object.freeze({
+    label: '用药顺序',
+    dependsOn: 'potions.autoChoose',
+    choices: SETTING_CHOICES['potions.order'],
+  }),
+  'welfare.numbers': Object.freeze({
+    label: '投注号码',
+    help: '3 个 1～25 的不同数字，如 3,8,15',
+    type: 'text',
+    dependsOn: Object.freeze({ path: 'welfare.pick', value: 'fixed' }),
+  }),
+  'growth.skillPriority': Object.freeze({
+    label: '优先技能模板ID',
+    help: '逗号分隔',
+    dependsOn: 'growth.skills',
+  }),
+  'potions.hpPriority': Object.freeze({ label: '指定生命药模板ID' }),
+  'potions.mpPriority': Object.freeze({ label: '指定内力药模板ID' }),
+  'sell.keepTemplateIds': Object.freeze({
+    label: '永不出售的模板ID',
+    help: '可填预览里的模板ID，逗号分隔',
+  }),
+  'sell.materialIds': Object.freeze({ label: '明确允许出售的材料ID' }),
+  'smithy.artifactIds': Object.freeze({
+    label: '目标神器ID',
+    help: '留空时按神器技能在当前属性下的提升自动选择',
+    dependsOn: 'smithy.forge',
+  }),
+  'craft.targetIds': Object.freeze({ label: '目标装备ID', help: '留空自动评分' }),
+  'trade.sell': Object.freeze({ label: '出售规则' }),
+  'trade.buy': Object.freeze({ label: '购买规则' }),
+  'sell.maxQuality': Object.freeze({ choiceFilter: 'include-zero-only-when-selected' }),
+  'battle.levelOffset': Object.freeze({ unit: '级', help: '比角色低多少级选图' }),
+  'battle.smartMaps': Object.freeze({ unit: '张', min: 2, max: 8, dependsOn: 'battle.smart' }),
+  'battle.smartMinutes': Object.freeze({ unit: '分钟', min: 5, max: 60, dependsOn: 'battle.smart' }),
+  'battle.smartHours': Object.freeze({ unit: '小时', min: 1, max: 48, dependsOn: 'battle.smart' }),
+  'battle.maxDeathsPerHour': Object.freeze({ unit: '次', help: '达到后暂停托管，0 不限', dependsOn: 'battle.recoverDeath' }),
+  'activities.zlRuns': Object.freeze({ unit: '次', dependsOn: 'activities.zl' }),
+  'activities.campRuns': Object.freeze({ max: 5, unit: '次', dependsOn: 'activities.camp' }),
+  'activities.bearRuns': Object.freeze({ unit: '次', dependsOn: 'activities.bear' }),
+  'activities.tianlingClaim': Object.freeze({ help: '需回洛阳' }),
+  'activities.tianlingUse': Object.freeze({ help: '没有双倍经验时使用' }),
+  'activities.lotteryDraw': Object.freeze({ help: '需回苏州' }),
+  'activities.lotteryBatch': Object.freeze({ unit: '次', help: '当天次数发完时也会抽', dependsOn: 'activities.lotteryDraw' }),
+  'welfare.multiplier': Object.freeze({ min: 1, max: 5, step: 1, help: '1～5', dependsOn: 'welfare.enabled' }),
+  'welfare.betsPerDraw': Object.freeze({ min: 1, max: 10, step: 1, unit: '注', dependsOn: 'welfare.enabled' }),
+  'welfare.dailyCost': Object.freeze({ step: 1, help: '所选币种，0 为不限', dependsOn: 'welfare.enabled' }),
+  'arena.maxPerDay': Object.freeze({ unit: '次', help: '0 不限', dependsOn: 'arena.challenge' }),
+  'arena.maxPowerRatio': Object.freeze({ unit: '倍', help: '只挑战战力不超过自己 × 此倍数的对手', dependsOn: 'arena.challenge' }),
+  'arena.refreshMinutes': Object.freeze({ unit: '分钟', dependsOn: 'arena.enabled' }),
+  'arena.rushMinutes': Object.freeze({ unit: '分钟', help: '0 关闭', dependsOn: 'arena.challenge' }),
+  'rings.roundsPerDay': Object.freeze({ min: 1, max: 10, unit: '轮', dependsOn: 'rings.enabled' }),
+  'rings.maxRetries': Object.freeze({ min: 0, max: 20, unit: '次', dependsOn: 'rings.enabled' }),
+  'rings.refreshMinutes': Object.freeze({ min: 1, max: 120, unit: '分钟', dependsOn: 'rings.enabled' }),
+  'invasion.intervalMinutes': Object.freeze({ min: 1, max: 120, unit: '分钟', dependsOn: 'invasion.enabled' }),
+  'invasion.waitSeconds': Object.freeze({ min: 0, max: 1800, unit: '秒（0 不等）', dependsOn: 'invasion.enabled' }),
+  'invasion.maxRunsPerDay': Object.freeze({ min: 0, max: 200, unit: '场（0 不限）', dependsOn: 'invasion.enabled' }),
+  'growth.maxLevel': Object.freeze({ unit: '级', dependsOn: 'growth.level' }),
+  'growth.maxSkillLevel': Object.freeze({ unit: '级', dependsOn: 'growth.skills' }),
+  'gear.minGainPercent': Object.freeze({ step: 0.1, unit: '%' }),
+  'gear.fieldMinutes': Object.freeze({ min: 10, max: 180, step: 1, unit: '分钟', dependsOn: 'gear.fieldCheck' }),
+  'gear.fieldDropPercent': Object.freeze({ min: 1, max: 50, step: 0.1, unit: '%', dependsOn: 'gear.fieldCheck' }),
+  'pets.keepMinAverage': Object.freeze({ step: 0.5, help: '宝宝满值 120', dependsOn: 'pets.hatch' }),
+  'pets.breedMinAverage': Object.freeze({ min: 80, max: 120, step: 0.5, unit: '%', dependsOn: 'pets.breed' }),
+  'gems.maxLevel': Object.freeze({ max: 6, unit: '级' }),
+  'gems.minSynthSuccess': Object.freeze({ max: 100, unit: '%', dependsOn: 'gems.synth' }),
+  'gems.maxPerDay': Object.freeze({ unit: '次' }),
+  'smithy.targetEnhance': Object.freeze({ max: 9, unit: '级', dependsOn: 'smithy.enhance' }),
+  'smithy.minEnhanceSuccess': Object.freeze({ max: 100, unit: '%', dependsOn: 'smithy.enhance' }),
+  'smithy.investChunk': Object.freeze({ help: '挂机中直接投入，不回城', dependsOn: 'smithy.smelt' }),
+  'smithy.maxPerDay': Object.freeze({ unit: '次' }),
+  'craft.minGainPercent': Object.freeze({ step: 0.1, unit: '%' }),
+  'craft.maxPerDay': Object.freeze({ unit: '次' }),
+  'sell.batchMin': Object.freeze({ min: 1, max: 20, unit: '件', help: '1 = 有就卖' }),
+  'sell.maxPerDay': Object.freeze({ unit: '次' }),
+  'shop.minimumStock': Object.freeze({ unit: '个' }),
+  'shop.targetStock': Object.freeze({ unit: '个' }),
+  'shop.maxBatch': Object.freeze({ unit: '个' }),
+  'potions.hpThreshold': Object.freeze({ min: 10, max: 80, unit: '%' }),
+  'potions.mpThreshold': Object.freeze({ min: 10, max: 80, unit: '%' }),
+  'trade.scanSeconds': Object.freeze({ min: 20, max: 600, unit: '秒' }),
+  'trade.yuanbaoReserve': Object.freeze({ unit: '元宝' }),
+  'budget.moneyReserve': Object.freeze({ unit: '铜' }),
+  'budget.moneyPerDay': Object.freeze({ unit: '铜' }),
+  tickMs: Object.freeze({ min: 700, max: TLPolicy.MAX_TIMER_MS, unit: '毫秒' }),
+  requestTimeoutMs: Object.freeze({ min: 6000, max: TLPolicy.MAX_TIMER_MS, unit: '毫秒' }),
+  'reconnect.reloadAfterSeconds': Object.freeze({ unit: '秒', webOnly: true }),
+};
+
+const settingFieldValues = {};
+for (const [path, label] of Object.entries(settingLabels)) {
+  settingFieldValues[path] = { ...settingFieldDetails[path], label };
+}
+for (const [path, details] of Object.entries(settingFieldDetails)) {
+  if (!settingFieldValues[path]) settingFieldValues[path] = { ...details };
+}
+const idListSettingPaths = new Set([
+  'potions.hpPriority', 'potions.mpPriority', 'growth.skillPriority', 'sell.keepTemplateIds',
+  'sell.materialIds', 'smithy.artifactIds', 'craft.targetIds',
+]);
+const ruleListSettingPaths = new Set(['trade.sell', 'trade.buy']);
+function settingValueKind(path, details) {
+  if (ruleListSettingPaths.has(path)) return 'rule-list';
+  if (idListSettingPaths.has(path)) return 'id-list';
+  const options = details.choices || SETTING_CHOICES[path];
+  if (options?.length) return 'choice';
+  const value = path.split('.').reduce((parent, key) => parent?.[key], TLPolicy.DEFAULTS);
+  return Array.isArray(value) ? 'array' : typeof value;
+}
+const SETTING_FIELDS_BASE = Object.freeze(Object.fromEntries(Object.entries(settingFieldValues)
+  .map(([path, details]) => [path, Object.freeze({ ...details, valueKind: settingValueKind(path, details) })])));
+
+const SETTING_DEPENDENCIES = Object.freeze({
+  'battle.party': Object.freeze({ path: 'battle.mapId', value: 20054 }),
+  'battle.levelOffset': Object.freeze({ path: 'battle.mapId', value: 0 }),
+  'battle.smart': Object.freeze({ path: 'battle.mapId', value: 0 }),
+  'battle.smartGoal': 'battle.smart',
+  'battle.smartMaps': 'battle.smart',
+  'battle.smartMinutes': 'battle.smart',
+  'battle.smartHours': 'battle.smart',
+  'battle.deathDowngrade': 'battle.recoverDeath',
+  'battle.maxDeathsPerHour': 'battle.recoverDeath',
+  'activities.zlRuns': 'activities.zl',
+  'activities.campRuns': 'activities.camp',
+  'activities.bearRuns': 'activities.bear',
+  'activities.lotteryBatch': 'activities.lotteryDraw',
+  'welfare.currency': 'welfare.enabled',
+  'welfare.multiplier': 'welfare.enabled',
+  'welfare.betsPerDraw': 'welfare.enabled',
+  'welfare.dailyCost': 'welfare.enabled',
+  'welfare.pick': 'welfare.enabled',
+  'welfare.numbers': Object.freeze({ path: 'welfare.pick', value: 'fixed' }),
+  'arena.like': 'arena.enabled',
+  'arena.claim': 'arena.enabled',
+  'arena.challenge': 'arena.enabled',
+  'arena.maxPerDay': 'arena.challenge',
+  'arena.maxPowerRatio': 'arena.challenge',
+  'arena.refreshMinutes': 'arena.enabled',
+  'arena.rushMinutes': 'arena.challenge',
+  'rings.roundsPerDay': 'rings.enabled',
+  'rings.maxRetries': 'rings.enabled',
+  'rings.prepare': 'rings.enabled',
+  'rings.claimInbox': 'rings.enabled',
+  'rings.exchange': 'rings.enabled',
+  'rings.refreshMinutes': 'rings.enabled',
+  'invasion.claim': 'invasion.enabled',
+  'invasion.intervalMinutes': 'invasion.enabled',
+  'invasion.waitSeconds': 'invasion.enabled',
+  'invasion.maxRunsPerDay': 'invasion.enabled',
+  'growth.maxLevel': 'growth.level',
+  'growth.maxSkillLevel': 'growth.skills',
+  'growth.skillBeforeLevel': 'growth.skills',
+  'growth.skillPriority': 'growth.skills',
+  'gear.profile': 'gear.enabled',
+  'gear.fieldMinutes': 'gear.fieldCheck',
+  'gear.fieldDropPercent': 'gear.fieldCheck',
+  'gear.assault.autoDefense': 'gear.assault.enabled',
+  'gear.assault.defenseWeight': 'gear.assault.enabled',
+  'hidden.claim': 'hidden.enabled',
+  'hidden.claimElement': 'hidden.claim',
+  'hidden.wash': 'hidden.enabled',
+  'hidden.washQuality': 'hidden.enabled',
+  'hidden.inbox': 'hidden.enabled',
+  'hidden.feed': 'hidden.enabled',
+  'hidden.maxLevel': 'hidden.feed',
+  'hidden.keepExp': 'hidden.feed',
+  'hidden.refreshMinutes': 'hidden.enabled',
+  'pets.fromWarehouse': 'pets.hatch',
+  'pets.hatchLock': 'pets.hatch',
+  'pets.keepMinAverage': 'pets.hatch',
+  'pets.hatchMutant': 'pets.hatch',
+  'pets.breedRelease': 'pets.release',
+  'pets.releaseQuality': 'pets.release',
+  'pets.releaseKeepMutant': 'pets.release',
+  'pets.releaseKeepLocked': 'pets.release',
+  'pets.feedKeepExp': 'pets.feed',
+  'pets.breedUnlock': 'pets.breedClaim',
+  'pets.breedMinAverage': 'pets.breed',
+  'pets.breedPublish': 'pets.breed',
+  'market.bagScoreType': 'market.bagScore',
+  'convenience.depositKeys': 'convenience.ctrlDeposit',
+  'convenience.sellKeys': 'convenience.sellWarehouse',
+  'disguise.hotkey': 'disguise.enabled',
+  'fill.refill': 'fill.enabled',
+  'gems.synthCharm': 'gems.synth',
+  'gems.fromWarehouse': 'gems.synth',
+  'gems.minSynthSuccess': 'gems.synth',
+  'smithy.targetEnhance': 'smithy.enhance',
+  'smithy.minEnhanceSuccess': 'smithy.enhance',
+  'smithy.allowSmeltEquipped': 'smithy.smelt',
+  'smithy.investChunk': 'smithy.smelt',
+  'smithy.artifactIds': 'smithy.forge',
+  'warehouse.minQuality': 'warehouse.enabled',
+  'warehouse.sets': 'warehouse.enabled',
+  'warehouse.perfect': 'warehouse.enabled',
+  'potions.order': 'potions.autoChoose',
+  'reconnect.reloadAfterSeconds': 'reconnect.autoReload',
+  'reconnect.maxReloadsPerHour': 'reconnect.autoReload',
+});
+
+const settingFieldValuesWithDependencies = Object.fromEntries(Object.entries(SETTING_FIELDS_BASE)
+  .map(([path, details]) => [path, SETTING_DEPENDENCIES[path]
+    ? { ...details, dependsOn: SETTING_DEPENDENCIES[path] } : details]));
+const SETTING_FIELDS = Object.freeze(Object.fromEntries(Object.entries(settingFieldValuesWithDependencies)
+  .map(([path, details]) => [path, Object.freeze(details)])));
+
+function settingChoicesFor(path, value) {
+  const choices = SETTING_CHOICES[path];
+  if (SETTING_FIELDS[path]?.choiceFilter === 'include-zero-only-when-selected' && Number(value) !== 0)
+    return choices.filter(([choice]) => choice !== 0);
+  return choices;
+}
+
+function formatSettingPath(path) {
+  const parts = String(path || '').split('.');
+  const label = SETTING_FIELDS[path]?.label || parts.at(-1) || String(path);
+  const group = SETTING_GROUP_LABELS[parts[0]] || '配置';
+  return `${group} · ${label}`;
+}
+
 
   const TLRuntime = (() => {
     const P = TLPolicy,
@@ -5555,14 +6429,24 @@
         return null;
       }
     };
-    const safeMessage = (value) =>
-      String(value || '')
+    const redactCredentialText = (text) =>
+      text
         .replace(
           /((?:password|passwd|digest|ticket|token|authorization|密码|票据|令牌|摘要)\s*[:=：])\s*[^\s,;；]+/gi,
           '$1[redacted]',
         )
-        .replace(/\bBearer\s+[A-Za-z0-9_.\/+\-=]+/gi, 'Bearer [redacted]')
-        .slice(0, 260);
+        .replace(/\bBearer\s+[A-Za-z0-9_.\/+\-=]+/gi, 'Bearer [redacted]');
+    const safeMessage = (value) => redactCredentialText(String(value || '')).slice(0, 260);
+    const redactImportedLogValue = (value, redactText) => {
+      if (typeof value === 'string') return redactText(redactCredentialText(value));
+      if (Array.isArray(value)) return value.map((child) => redactImportedLogValue(child, redactText));
+      if (!value || Object.prototype.toString.call(value) !== '[object Object]') return value;
+      return Object.fromEntries(Object.entries(value)
+        .filter(([key]) => !/(?:password|passwd|digest|ticket|token|authorization|secret|credential|密码|票据|令牌|摘要)/i.test(key))
+        .map(([key, child]) => [key, redactImportedLogValue(child, redactText)]));
+    };
+    const redactImportedLogs = (entries, redactText = (value) => value) =>
+      Array.isArray(entries) ? entries.map((entry) => redactImportedLogValue(entry, redactText)) : [];
     function createLogStore(factory = host.indexedDB, KeyRange = host.IDBKeyRange) {
       let database = null, opening = null;
       const transaction = (mode, run) => new Promise((resolve, reject) => {
@@ -7498,8 +8382,12 @@
           Object.assign(new Error(message), { code: 'SEND_FAILED' });
       }
     }
-    function applyConfig(controller, next, preserveData = false) {
+    function logStorageEnabled(controller, prefs = controller.prefs) {
+      return controller.logStore?.usesStoragePreference === false || prefs?.storage?.indexedDB === true;
+    }
+    function applyConfig(controller, next, preserveData = false, deferLogPrune = false) {
       const previous = controller.prefs;
+      const logStorageWasEnabled = logStorageEnabled(controller, previous);
       controller.prefs = next;
       if (!next.battle.smart || next.battle.mapId || !next.battle.enabled) {
         controller.smartDecision = null;
@@ -7507,8 +8395,9 @@
       }
       if (!next.disguise.enabled && controller.panel?.cover) controller.panel.toggleDisguise();
       controller.panel?.paintDisguiseButton?.();
-      if (previous.storage.indexedDB !== next.storage.indexedDB) controller.logReady = controller.syncLogStorage(controller.logs, preserveData);
-      if (!preserveData && previous.logs.keepDays !== next.logs.keepDays) controller.pruneLogs();
+      if (logStorageWasEnabled !== logStorageEnabled(controller, next))
+        controller.logReady = controller.syncLogStorage(controller.logs, preserveData);
+      if (!preserveData && !deferLogPrune && previous.logs.keepDays !== next.logs.keepDays) controller.pruneLogs();
       controller.filler?.schedule();
       controller.timer.set(next.tickMs);
       controller.lastSettings = 0;
@@ -7568,7 +8457,7 @@
         const visible = this.logs.filter((line) => visibleLog(line, role));
         const cached = quickLogs(role, this.prefs.logs.keepDays, previous ? undefined : visible);
         this.logs = mergedLogs(visible, cached);
-        if (this.prefs.storage.indexedDB && this.logStore.supported) this.logReady = this.syncLogStorage(cached);
+        if (logStorageEnabled(this) && this.logStore.supported) this.logReady = this.syncLogStorage(cached);
       }
       resetScoring() {
         this.stats?.resetPressure();
@@ -8073,7 +8962,7 @@
         };
         this.logs.unshift(entry);
         this.logs = this.logs.slice(0, 500);
-        if (this.prefs?.storage.indexedDB && this.logStore?.supported && !this.logError) this.logQueue.push(entry);
+        if (logStorageEnabled(this) && this.logStore?.supported && !this.logError) this.logQueue.push(entry);
         if (Date.now() - (this.logWriteAt || 0) >= 5000) this.flushLogs();
         else if (!this.logTimer) this.logTimer = setTimeout(() => { this.logTimer = null; this.flushLogs(); }, 5000 - (Date.now() - this.logWriteAt));
         this.paint();
@@ -8085,7 +8974,7 @@
         this.logs = P.logPrune(this.logs, this.prefs.logs.keepDays);
         writeStorage(taggedKey('log', roleTag(this)), this.logs.slice(0, 60));
         this.logWriteAt = Date.now();
-        if (!this.logDatabaseOn || !this.prefs.storage.indexedDB || this.logClearing || !this.logQueue.length) return Promise.resolve();
+        if (!this.logDatabaseOn || !logStorageEnabled(this) || this.logClearing || !this.logQueue.length) return Promise.resolve();
         const batch = P.logPrune(this.logQueue, this.prefs.logs.keepDays);
         this.logQueue = [];
         const write = this.logStore.append(batch).then(() => {
@@ -8107,7 +8996,7 @@
         const epoch = ++this.logEpoch, role = roleTag(this);
         this.logDatabaseOn = false;
         this.logError = '';
-        if (!this.prefs.storage.indexedDB || !this.logStore.supported) {
+        if (!logStorageEnabled(this) || !this.logStore.supported) {
           this.logQueue = [];
           return;
         }
@@ -8117,11 +9006,11 @@
             cached = this.logs;
           }
           await this.logStore.open();
-          if (epoch !== this.logEpoch || !this.prefs.storage.indexedDB) return;
+          if (epoch !== this.logEpoch || !logStorageEnabled(this)) return;
           if (!preserveData) await this.logStore.prune(P.logCutoff(this.prefs.logs.keepDays, Date.now()));
           await Promise.all(Array.from(this.logBatches, (batch) => batch.write));
           const saved = await this.logStore.read(500, role), usage = await this.logStore.summary();
-          if (epoch !== this.logEpoch || !this.prefs.storage.indexedDB) return;
+          if (epoch !== this.logEpoch || !logStorageEnabled(this)) return;
           const imported = cached.filter((entry) => !entry.databaseCleared).reverse();
           this.logQueue = P.logMissing([...P.logMissing(imported, this.logQueue), ...this.logQueue], saved);
           this.logs = mergedLogs(this.logs, saved);
@@ -8134,7 +9023,7 @@
         }
       }
       logStorageStatus() {
-        return !this.prefs.storage.indexedDB ? '未启用' : !this.logStore.supported ? '浏览器不支持'
+        return !logStorageEnabled(this) ? '未启用' : !this.logStore.supported ? '浏览器不支持'
           : this.logError ? '打开失败：' + this.logError : this.logDatabaseOn ? '可用' : '未启用';
       }
       logUsage() {
@@ -8161,7 +9050,7 @@
         this.logs = P.logPrune(this.logs, this.prefs.logs.keepDays);
         this.logQueue = P.logPrune(this.logQueue, this.prefs.logs.keepDays);
         writeStorage(taggedKey('log', roleTag(this)), this.logs.slice(0, 60));
-        if (this.logDatabaseOn && this.prefs.storage.indexedDB && !this.logClearing) {
+        if (this.logDatabaseOn && logStorageEnabled(this) && !this.logClearing) {
           try {
             await this.logStore.prune(P.logCutoff(this.prefs.logs.keepDays, Date.now()));
             await this.queryLogUsage();
@@ -8181,7 +9070,7 @@
             await this.logStore.open();
             await this.logStore.clear(role);
             this.logError = '';
-            this.logDatabaseOn = this.prefs.storage.indexedDB;
+            this.logDatabaseOn = logStorageEnabled(this);
           }
           // Cleared cache entries remain visible but are not imported into the database again.
           this.logs = this.logs.map((entry) => !visibleLog(entry, role) || this.logQueue.includes(entry) ? entry : { ...entry, databaseCleared: true });
@@ -8269,14 +9158,28 @@
           if (missing.length) await this.logStore.append(missing);
         }
       }
+      beginTransferImport() {
+        if (storageBlocked || restoringData) throw new Error('全量配置已在导入');
+        restoringData = true;
+      }
+      commitTransferImport() {
+        restoringData = false;
+        storageBlocked = true;
+      }
+      cancelTransferImport() {
+        restoringData = false;
+      }
       // Writes the keys of a merged full import (P.transferMergeData), adds missing logs and reloads.
       async importData(data, logs) {
         if (storageBlocked || restoringData) throw new Error('全量配置已在导入');
         const previousReload = this.reloading, written = [];
+        const importedData = Object.fromEntries(Object.entries(data).map(([key, value]) =>
+          [key, /^log(?::|$)/.test(key) ? redactImportedLogs(value) : value]));
+        const importedLogs = redactImportedLogs(logs);
         restoringData = true;
         this.reloading = true;
         try {
-          for (const [key, value] of Object.entries(data)) {
+          for (const [key, value] of Object.entries(importedData)) {
             if (!P.transferKey(key)) continue;
             const storageKey = PREFIX + ':' + key, previous = host.storage.getItem(storageKey);
             const next = JSON.stringify(value);
@@ -8284,7 +9187,7 @@
             host.storage.setItem(storageKey, next);
             written.push({ storageKey, previous, next });
           }
-          await this.mergeTransferLogs(logs);
+          await this.mergeTransferLogs(importedLogs);
           this.log('已导入全量配置');
           await this.flushLogs();
           saveRunning(this, this.enabled);
@@ -8635,7 +9538,8 @@
       }
       responseTimeout(now = Date.now()) {
         const role = this.bridge?.sessionRoleId || roleTag(this),
-          base = Math.max(this.prefs.requestTimeoutMs, now < this.bridge?.sessionGraceUntil ? GRACE_TIMEOUT_MS : 0);
+          base = Math.min(P.MAX_TIMER_MS, Math.max(this.prefs.requestTimeoutMs,
+            now < this.bridge?.sessionGraceUntil ? GRACE_TIMEOUT_MS : 0));
         if ((this.adaptiveTimeoutRole || 0) !== role) this.loadAdaptiveTimeout(role, now);
         if (this.adaptiveTimeout && now >= this.adaptiveTimeout.until) {
           const previous = this.adaptiveTimeout.ms;
@@ -8643,7 +9547,7 @@
           if (previous > base && !this.adaptiveTimeout)
             this.log('服务器回应恢复正常，等待时间恢复为 ' + base / 1000 + ' 秒');
         }
-        return Math.max(base, this.adaptiveTimeout?.ms || 0);
+        return Math.min(P.MAX_TIMER_MS, Math.max(base, this.adaptiveTimeout?.ms || 0));
       }
       responseTimeoutEvents() {
         // Keep each waiter so a late reply clears only its own timeout. Count bursts by send time, even if deadlines differ.
@@ -8701,14 +9605,14 @@
         this.paint();
         return stopped;
       }
-      updateConfig(value, { preserveData = false, roleId = this.roleId || this.roleHint || 0 } = {}) {
+      updateConfig(value, { preserveData = false, deferLogPrune = false, roleId = this.roleId || this.roleHint || 0 } = {}) {
         const next = P.config(value), changed = next.roleConfig !== this.prefs.roleConfig;
         if (!changed) next.roleConfig = readStorage(CONFIG, {})?.roleConfig === 'per-role' ? 'per-role' : 'shared';
         this.configRole = next.roleConfig === 'per-role' ? roleId : 0;
         if (changed && this.configRole) saveConfig(next, 0);
         saveConfig(next, this.configRole);
         if (changed && next.roleConfig === 'shared') clearRoleConfigs();
-        applyConfig(this, next, preserveData);
+        applyConfig(this, next, preserveData, deferLogPrune);
         this.log('策略配置已保存');
         return copy(this.prefs);
       }
@@ -10357,7 +11261,7 @@
     }
     const arraySafe = (v) => (Array.isArray(v) ? v : []);
     return {
-      Stats, MapRates, statsNumber, statsDuration, requestAllowed, matchesResponse, mergeTargets, Controller, Bridge, ALLOWED, PREFIX, readStorage, writeStorage, taggedKey, readTagged, saveConfigField, day, safeMessage, createTicker, createKeepAwake, createLogStore, createPaintScheduler, scoringState, copy,
+      Stats, MapRates, statsNumber, statsDuration, requestAllowed, matchesResponse, mergeTargets, Controller, Bridge, ALLOWED, PREFIX, readStorage, writeStorage, taggedKey, readTagged, saveConfigField, day, safeMessage, redactImportedLogs, createTicker, createKeepAwake, createLogStore, createPaintScheduler, scoringState, copy,
       useHost, memoryStorage, raw, storeField, arraySafe, gameDay, day,
     };
   })();
@@ -12795,16 +13699,6 @@
       ['system', '系统', [['settings', '设置'], ['updates', '更新']]],
     ];
     const PANEL_KEY = 'tl-autopilot-v1:panel';
-    const warehouseKeyChoices = TLPolicy.warehouseKeys.map(keys => [keys, keys.split('+')
-      .map(key => key[0].toUpperCase() + key.slice(1)).concat('右键').join(' + ')]);
-    const qualityChoices = [
-      [1, '白色（1）'],
-      [2, '蓝色（2）'],
-      [3, '紫色（3）'],
-      [4, '橙色（4）'],
-      [5, '红色（5）'],
-    ];
-    const tradeCategoryChoices = Object.entries(TLPolicy.TRADE_CATEGORIES).map(([key, name]) => [key, name + '（大类）']);
     const tradeKindLabels = { sell: '上架', buy: '采购' };
     const pathGet = (o, path) => path.split('.').reduce((v, k) => v?.[k], o);
     const pathSet = (o, path, value) => {
@@ -13794,12 +14688,16 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         if (this.tooltip && !this.tooltip.hidden) this.tooltip.hidden = true;
       }
       field(label, path, options = {}, result = null) {
+        const sharedField = SETTING_FIELDS[path];
+        options = { ...sharedField, ...options };
+        if (sharedField) options.dependsOn = sharedField.dependsOn;
         const value = pathGet(this.pending, path), id = 'tl-field-' + path.replaceAll('.', '-'),
           dependency = typeof options.dependsOn === 'string' ? { path: options.dependsOn, value: true } : options.dependsOn,
           disabled = dependency && pathGet(this.pending, dependency.path) !== dependency.value,
           message = disabled ? '' : this.validationMessage(path, value, options),
           described = id + '-error',
           attrs = `data-path="${path}" id="${id}"${disabled ? ' disabled' : ''}${dependency ? ` data-depends-on="${dependency.path}" data-depends-value="${esc(JSON.stringify(dependency.value))}"` : ''}`;
+        if (!options.choices && settingChoicesFor(path, value)) options.choices = settingChoicesFor(path, value);
         let control;
         if (typeof value === 'boolean')
           control = `<input type="checkbox" role="switch" ${attrs} ${value ? 'checked' : ''}${path.endsWith('.enabled') || label.includes('总开关') ? ' data-master="true"' : ''} aria-label="${esc(label)}" aria-describedby="${described}">`;
@@ -13831,7 +14729,11 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
           if (page === 'status') add('section', '当前状态', '');
           let fields = [];
           builder.field = (label, path, options = {}) => {
-            fields.push({ label, path, options });
+            const common = SETTING_FIELDS[path] || {};
+            const merged = { ...common, ...options };
+            if (SETTING_FIELDS[path]) merged.dependsOn = common.dependsOn;
+            if (!merged.choices && settingChoicesFor(path, pathGet(this.pending, path))) merged.choices = settingChoicesFor(path, pathGet(this.pending, path));
+            fields.push({ label, path, options: merged });
             return '';
           };
           builder.sectionHTML = (title, content, first, options = {}) => {
@@ -14003,10 +14905,15 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         file.role = role;
         let detail;
         if (file.kind === 'full') {
+          file.logs = TLRuntime.redactImportedLogs(file.logs);
+          for (const [key, entries] of Object.entries(file.data)) {
+            if (/^log(?::|$)/.test(key) && Array.isArray(entries))
+              file.data[key] = TLRuntime.redactImportedLogs(entries);
+          }
           file.local = this.controller.storageSnapshot();
           const plan = TLPolicy.transferMerge(file.local, file, role);
           const current = plan.roles.find(entry => entry.current);
-          detail = role && !current?.after
+          detail = role && plan.settingsScope !== 'shared' && !current?.after
             ? this.infoBar('文件没有角色 ' + role + ' 的设置，当前设置保持不变，不导入默认策略。', 'warn') : '';
           detail += this.mergeHTML(plan, file);
         } else {
@@ -14040,34 +14947,65 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
       mergeHTML(plan, file) {
         const name = entry => '角色 ' + entry.role + (entry.current ? '（当前角色）' : '');
         const kinds = keys => [...new Set(keys.map(key => TLPolicy.transferKind(key)[1]))].join('、');
-        const choice = (kind, role, text) => '<label class="transfer-choice"><input type="checkbox" data-overwrite="' + kind +
-          '" value="' + role + '"> ' + esc(text) + '</label>';
+        const choice = (kind, role, text, checked = false) => '<label class="transfer-choice"><input type="checkbox" data-overwrite="' + kind +
+          '" value="' + role + '"' + (checked ? ' checked' : '') + '> ' + esc(text) + '</label>';
         const state = { new: '文件新增，直接加入', local: '文件没有此角色，本机保留',
           same: '两边都有，没有冲突', conflict: '两边不同，默认保留本机' };
+        const sharedCardCoversSettings = Boolean(plan.sharedSettings);
         const roles = [...plan.roles].sort((a, b) => Number(b.current) - Number(a.current)).map(entry => {
-          const { role, current, before, after, settings, records, addedRecords } = entry;
+          const { role, current, before, after, settings, records, addedRecords, localDefaults,
+            settingsConflict, sourceScope } = entry;
           const source = after && TLPolicy.transferSettingsInfo(file, role);
-          const changes = before ? settings : after ? TLPolicy.configChanges(TLPolicy.DEFAULTS, after) : [];
-          const strategy = !after && !current ? '文件没有该角色的设置'
-            : source?.defaults ? '角色 ' + role + ' 使用默认策略' : '';
-          const settingsIntro = settings.length
-            ? choice('settings', role, '设置用文件里的（' + settings.length + ' 项不同，本机 → 文件）')
-            : after && !before ? '<div>新增设置</div>' : '';
-          return '<div class="transfer-role"><h4>' + esc(name(entry)) + '</h4><div>' + esc(state[entry.status]) + '</div>' +
+          const changes = sharedCardCoversSettings ? []
+            : before ? settings : after ? TLPolicy.configChanges(TLPolicy.DEFAULTS, after) : [];
+          const sharedSource = sourceScope === 'shared' || plan.settingsScope === 'shared';
+          const stateText = sharedCardCoversSettings ? ''
+            : localDefaults && after && settings.length
+              ? '本机还是默认设置，使用文件里的（' + settings.length + ' 项不同）' : state[entry.status];
+          const strategy = sharedSource && after ? '文件提供所有角色共用的设置'
+            : !after && !current ? '文件没有该角色的设置'
+              : source?.defaults ? '角色 ' + role + ' 使用默认策略' : '';
+          const settingsIntro = sharedCardCoversSettings ? ''
+            : settings.length && localDefaults && after
+            ? ''
+            : settings.length && settingsConflict
+              ? choice('settings', role, '设置用文件里的（' + settings.length + ' 项不同，本机 → 文件）')
+              : after && !before ? '<div>新增设置</div>'
+                : after && !settings.length ? '<div>本机设置与文件相同</div>' : '';
+          return '<div class="transfer-role"><h4>' + esc(name(entry)) + '</h4>' +
+            (stateText ? '<div>' + esc(stateText) + '</div>' : '') +
             (strategy ? '<div>' + esc(strategy) + '</div>' : '') + settingsIntro +
             (changes.length ? '<div class="transfer-changes">' + changes.map(change => this.transferRow(change)).join('') + '</div>'
-              : current && after ? '<div>策略变更：无</div>' : '') +
+              : current && after && !sharedCardCoversSettings ? '<div>策略变更：无</div>' : '') +
             (addedRecords.length ? '<div>' + esc('新增记录（' + kinds(addedRecords) + '，' + addedRecords.length + ' 项）') + '</div>' : '') +
             (records.length ? choice('records', role, '记录用文件里的（' + kinds(records) + '，' + records.length + ' 项不同）') : '') + '</div>';
         }).join('');
-        return '<h3>按角色合并到本机</h3>' + roles +
+        const settingsCard = (title, item, kind, useFileByDefault = false) => {
+          if (!item) return '';
+          const { before, after, settings, localDefaults } = item;
+          const changes = settings || (before && after ? TLPolicy.configChanges(before, after)
+            : after ? TLPolicy.configChanges(TLPolicy.DEFAULTS, after) : []);
+          let intro = '';
+          if (changes.length && localDefaults) intro = '<div>本机还是默认设置，使用文件里的（' + changes.length + ' 项不同）</div>';
+          else if (changes.length && item.status === 'conflict')
+            intro = choice(kind, kind, '设置用文件里的（' + changes.length + ' 项不同，本机 → 文件）', useFileByDefault);
+          else if (!changes.length && before && after) intro = '<div>本机设置与文件相同</div>';
+          else if (!before && after) intro = '<div>新增设置</div>';
+          return '<div class="transfer-role"><h4>' + esc(title) + '</h4>' + intro +
+            (changes.length ? '<div class="transfer-changes">' + changes.map(change => this.transferRow(change)).join('') + '</div>'
+              : '<div>策略变更：无</div>') + '</div>';
+        };
+        const sharedCard = settingsCard('所有角色共用的设置', plan.sharedSettings, 'shared');
+        const templateCard = settingsCard('所有角色共用的设置 → 本机按角色保存的模板', plan.template, 'template');
+        return '<h3>按角色合并到本机</h3>' + sharedCard + templateCard + roles +
           (plan.kept ? '<div>' + esc('其他数据 ' + plan.kept + ' 项两边不同，保留本机') + '</div>' : '') +
           '<div class="transfer-scope" hidden></div>';
       }
       transferChoices() {
         const picked = kind => [...(this.modal?.querySelectorAll('input[data-overwrite="' + kind + '"]') || [])]
           .filter(input => input.checked).map(input => Number(input.value));
-        return { settings: picked('settings'), records: picked('records') };
+        const selected = kind => !!this.modal?.querySelector('input[data-overwrite="' + kind + '"]')?.checked;
+        return { settings: picked('settings'), records: picked('records'), shared: selected('shared'), template: selected('template') };
       }
       paintScope(file) {
         const line = this.modal?.querySelector('.transfer-scope');
@@ -14086,7 +15024,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
           lines.push('导出时间：' + date(exportedAt), '导出版本 v' + (script ?? '—'), '站点：' + (host ?? '—'),
             '导出角色 ' + (roleId ?? '—') + '（按角色编号合并）',
             ...TLPolicy.transferSummary(file.data, file.logs),
-            '合并导入：本机已有的角色设置和记录都保留，文件里多出的直接加入，日志只补缺的；导入后页面会刷新');
+            '合并导入：默认设置使用文件内容，自定义设置可选择；不同记录默认保留本机，缺少记录加入，日志只补缺；导入后页面会刷新');
         }
         return lines.map(line => '<div>' + esc(line) + '</div>').join('');
       }
@@ -14215,7 +15153,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             f('秦皇地宫自动组队', 'battle.party', { dependsOn: { path: 'battle.mapId', value: 20054 }, help: '挂机地图选“秦皇地宫一层”时生效：先查看队伍列表，加入一层正在战斗、人数最多、还没满的队伍（队伍里每人都拿到每只怪的全部经验；二层和待命的预组队不加入）；没有就自己建队，让别的角色来加入。队里只有自己时每 30 秒查看一次，有人数更多的队伍（或另一支也只有一人的队伍）就停战并过去；单人战斗也会停下来组队。全员阵亡后自动离队重新组队。关闭后不建队，单人挂机' }) +
             f('选图等级差', 'battle.levelOffset', { unit: '级', help: '比角色低多少级选图', dependsOn: { path: 'battle.mapId', value: 0 } }) +
             f('智能选图', 'battle.smart', { dependsOn: { path: 'battle.mapId', value: 0 }, help: '在能进入的最高几张野外挂机地图中各试打一段时间，按实测收益选图，并定时复查。只在“挂机地图”为自动时生效；没有可用候选时按选图等级差选图' }) +
-            f('智能选图目标', 'battle.smartGoal', { dependsOn: 'battle.smart', choices: [['exp', '经验最高（按单倍经验比较）'], ['gold', '净金币最高（击杀金币 + 出售 − 药费）']] }) +
+            f('智能选图目标', 'battle.smartGoal', { dependsOn: 'battle.smart' }) +
             f('候选地图数', 'battle.smartMaps', { unit: '张', dependsOn: 'battle.smart', min: 2, max: 8 }) +
             f('每图试打', 'battle.smartMinutes', { unit: '分钟', dependsOn: 'battle.smart', min: 5, max: 60 }) +
             f('复查间隔', 'battle.smartHours', { unit: '小时', dependsOn: 'battle.smart', min: 1, max: 48, help: '实测数据超过这个时间就重新试打；明显较差的地图按 4 倍间隔复查' }) +
@@ -14240,11 +15178,11 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             '', false, { help: HELP.activities }) +
             g('快活叁福彩',
             f('自动投注', 'welfare.enabled', { help: '需回苏州' }) +
-            f('币种', 'welfare.currency', { dependsOn: 'welfare.enabled', choices: [['GOLD', '金币 · 10金/倍'], ['YUANBAO', '元宝 · 100/倍（奖金为赠送元宝）']] }) +
+            f('币种', 'welfare.currency', { dependsOn: 'welfare.enabled' }) +
             f('倍数', 'welfare.multiplier', { min: 1, max: 5, step: 1, help: '1～5', dependsOn: 'welfare.enabled' }) +
             f('每期投注', 'welfare.betsPerDraw', { min: 1, max: 10, step: 1, unit: '注', dependsOn: 'welfare.enabled' }) +
             f('每日投注上限', 'welfare.dailyCost', { step: 1, help: '所选币种，0 为不限', dependsOn: 'welfare.enabled' }) +
-            f('选号', 'welfare.pick', { dependsOn: 'welfare.enabled', choices: [['random', '每注随机'], ['fixed', '固定号码']] }) +
+            f('选号', 'welfare.pick', { dependsOn: 'welfare.enabled' }) +
             f('固定号码', 'welfare.numbers', { type: 'text', help: '3 个 1～25 的不同数字，如 3,8,15', dependsOn: { path: 'welfare.pick', value: 'fixed' } }) +
             '<div class="welfare-status">' + this.welfareHTML(s, status.ledger) + '</div>') +
             g('比武天梯',
@@ -14267,7 +15205,6 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
               help: '每一环开打前先吃药把气血和真气补满，再等所有技能冷却好、出战珍兽复活后才开打，最多等 2 分钟。三环里血量和真气会带进下一环，两环之间吃的药有效；打到一半停下会算作放弃本轮，所以只在两环之间补。' }) +
             f('自动领取暂存的神兵符', 'rings.claimInbox', { dependsOn: 'rings.enabled' }) +
             f('攒够 300 枚自动兑换', 'rings.exchange', { dependsOn: 'rings.enabled',
-              choices: [['off', '不兑换'], ['ring', '只换重楼戒'], ['jade', '只换重楼玉'], ['ringFirst', '先戒后玉'], ['jadeFirst', '先玉后戒']],
               help: '已有的那件不会重复兑换；兑换的装备获得即绑定' }) +
             f('状态刷新间隔', 'rings.refreshMinutes', { unit: '分钟', min: 1, max: 120, dependsOn: 'rings.enabled' }) +
             '<div class="rings-status">' + this.ringsHTML(status.rings) + '</div>', false, {
@@ -14311,10 +15248,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             g('暗器养成',
             f('暗器养成', 'hidden.enabled', { help: '总开关' }) +
             f('自动领取暗器', 'hidden.claim', { help: '50 级，回洛阳找薛飞', dependsOn: 'hidden.enabled' }) +
-            f('初始属攻', 'hidden.claimElement', { dependsOn: 'hidden.claim', help: ['领取时使用', HELP.hiddenClaim], choices: [
-              ['auto', '自动（当前最高的属性攻击）'], ['ice', '冰攻'], ['fire', '火攻'],
-              ['poison', '毒攻'], ['holy', '玄攻'],
-            ] }) +
+            f('初始属攻', 'hidden.claimElement', { dependsOn: 'hidden.claim', help: ['领取时使用', HELP.hiddenClaim] }) +
             f('自动洗炼属性', 'hidden.wash', { help: '5 砂/次', dependsOn: 'hidden.enabled' }) +
             f('自动洗炼品质', 'hidden.washQuality', { help: '1 玉/次', dependsOn: 'hidden.enabled' }) +
             f('领取暂存奖励', 'hidden.inbox', { dependsOn: 'hidden.enabled' }) +
@@ -14337,7 +15271,6 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             f('自动放生', 'pets.release', { help: '放生后无法恢复。出战中、繁殖中、刚孵出等待筛选的珍兽不放' }) +
             f('自动放生已繁殖的一代珍兽', 'pets.breedRelease', { dependsOn: 'pets.release', help: '一代宝宝一生只能繁殖一次，繁殖过的只占栏位。开启后放生所有繁殖过的一代宝宝' }) +
             f('自动放生最高品级', 'pets.releaseQuality', { dependsOn: 'pets.release',
-              choices: [['off', '不按品级放生'], ['普通', '普通'], ['优秀', '优秀'], ['杰出', '杰出']],
               help: '放生鉴定后品级 ≤ 此品级的珍兽（从低到高：普通、优秀、杰出、完美）。没鉴定过的不按品级放生；一代、二代、变异的品级标准不同，以游戏鉴定结果为准' }) +
             f('排除变异珍兽', 'pets.releaseKeepMutant', { dependsOn: 'pets.release', help: '开启时变异珍兽一律不放生' }) +
             f('排除已锁定珍兽', 'pets.releaseKeepLocked', { dependsOn: 'pets.release', help: '开启时锁定的珍兽一律不放生，包括自动孵蛋锁定的；关闭时锁定的会先解锁再放生' }) +
@@ -14356,7 +15289,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         if (this.section === 'bagTools')
           html = g('显示',
             f('背包和仓库图标显示评分', 'market.bagScore') +
-            f('背包仓库评分类型', 'market.bagScoreType', { dependsOn: 'market.bagScore', choices: [['combat', '实战评分'], ['power', '游戏内战力']] }) +
+            f('背包仓库评分类型', 'market.bagScoreType', { dependsOn: 'market.bagScore' }) +
             f('背包和仓库显示部位筛选条', 'market.bagFilter', { help: '筛选条在背包和仓库窗口旁。「未」只看未绑定，「绑」只看已绑定，再点一次取消。仓库的道具和材料页也能用这两个按钮。筛选只调暗不匹配的格子，不会移动或隐藏。角标是套装名的第一个字，集齐为金色。套装列表里绿点是已穿戴，金点是在背包或仓库，空心是还缺。' }) +
             f('套装装备显示角标', 'market.setTag'), true) +
           g('存取',
@@ -14372,8 +15305,8 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             f('物品详情显示套装收集情况', 'market.tipSet'), true) +
           g('逛商会',
             f('逛商会显示装备评分', 'market.showScore') +
-            f('逛商会评分类型', 'market.scoreType', { dependsOn: 'market.showScore', choices: [['combat', '实战评分'], ['power', '游戏内战力']] }) +
-            f('逛商会按脚本排序', 'market.sort', { immediate: true, help: '脚本读取全部页（最多 30 页，每分钟刷新）后整体排序再按页显示：装备在前，其余按游戏顺序。超过 30 页或读取失败时只排当前这一页。商会窗口排序框右边的“脚本排序”是同一个设置', choices: [['off', '关'], ['power', '战斗力从高到低'], ['combat', '实战评分从高到低'], ['gain', '实战提升从高到低']] }) +
+            f('逛商会评分类型', 'market.scoreType', { dependsOn: 'market.showScore' }) +
+            f('逛商会按脚本排序', 'market.sort', { immediate: true, help: '脚本读取全部页（最多 30 页，每分钟刷新）后整体排序再按页显示：装备在前，其余按游戏顺序。超过 30 页或读取失败时只排当前这一页。商会窗口排序框右边的“脚本排序”是同一个设置' }) +
             f('逛商会隐藏无法购买的商品', 'market.hideUnbuyable', { immediate: true, help: '所有页都不显示自己上架的和指定卖给他人的商品，页数按剩下的重新计算。商会窗口里“适合我的等级”左边的“隐藏无法购买”是同一个开关' })) +
           g('商会出售',
             f('数量框旁显示“最大”', 'convenience.marketMax', { help: '九州商会“我要出售”选中道具或材料后，数量框后面多一个“最大”，点一下填入这件物品能卖的最大数量' }) +
@@ -14419,12 +15352,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
           html =
             g('装备回收',
             f('自动出售普通装备', 'sell.enabled') +
-            f('出售最高品质', 'sell.maxQuality', {
-              help: '≤此品质',
-              choices: this.pending.sell.maxQuality === 0
-                ? [[0, '不按品质出售（0）'], ...qualityChoices]
-                : qualityChoices,
-            }) +
+            f('出售最高品质', 'sell.maxQuality', { help: '≤此品质' }) +
             f('出售时排除套装装备', 'sell.keepSets') +
             f('保留尚未达到等级的装备', 'sell.keepFuture') +
             f('保留各部位最佳备用装', 'sell.keepBestBackup') +
@@ -14438,9 +15366,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             '', true, { help: HELP.sell }) +
             g('自动存入仓库',
             f('自动将装备存入仓库', 'warehouse.enabled') +
-            f('存仓最低品质', 'warehouse.minQuality', {
-              choices: qualityChoices, help: '≥此品质', dependsOn: 'warehouse.enabled',
-            }) +
+            f('存仓最低品质', 'warehouse.minQuality', { help: '≥此品质', dependsOn: 'warehouse.enabled' }) +
             f('套装装备一律存仓', 'warehouse.sets', { help: '无视品质', dependsOn: 'warehouse.enabled' }) +
             f('自动存入双完美资质装备', 'warehouse.perfect', { dependsOn: 'warehouse.enabled' }) +
             f('自动存入仓库已有的道具和材料', 'warehouse.items', { help: HELP.warehouseItems }) +
@@ -14453,9 +15379,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             f('套装部件', 'lock.sets') +
             f('强化、镶嵌宝石或刻铭过的装备', 'lock.invested') +
             f('打造的装备和神器', 'lock.crafted') +
-            f('达到此品质的装备', 'lock.minQuality', {
-              choices: [['off', '不按品质锁定'], ...qualityChoices], help: '锁定达到此品质及以上的装备',
-            }) +
+            f('达到此品质的装备', 'lock.minQuality', { help: '锁定达到此品质及以上的装备' }) +
             '<div class="actions"><button class="btn subtle" type="button" data-action="clearAutoLocks">解除脚本加的锁</button></div>',
             false, { help: HELP.lock }) +
             g('金币补药',
@@ -14469,15 +15393,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             f('内力回复阈值', 'potions.mpThreshold', { min: 10, max: 80, unit: '%' }) +
             f('按实测掉血抬高生命阈值', 'potions.autoThreshold') +
             f('自动按药效选择优先级', 'potions.autoChoose') +
-            f('用药顺序', 'potions.order', {
-              dependsOn: 'potions.autoChoose',
-              choices: [
-                ['fit', '按缺口智能选择（推荐）'],
-                ['weak', '低级药优先（先清库存）'],
-                ['strong', '药效优先'],
-                ['smart', '智能（实测消耗下最省金币的药）'],
-              ],
-            }) +
+            f('用药顺序', 'potions.order', { dependsOn: 'potions.autoChoose' }) +
             f('指定生命药模板ID', 'potions.hpPriority') +
             f('指定内力药模板ID', 'potions.mpPriority') +
             '', false, { help: [HELP.potions, HELP.potionOrder] });
@@ -14511,7 +15427,6 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             f('策略检查间隔', 'tickMs', { min: 700, unit: '毫秒' }) +
             f('动作响应超时', 'requestTimeoutMs', { min: 6000, unit: '毫秒' }), true) +
             g('配置保存', f('配置保存方式', 'roleConfig', {
-              choices: [['shared', '所有角色共用一份'], ['per-role', '每个角色各存一份']],
               help: '同一个站点多开角色时，选“每个角色各存一份”后，保存只影响当前角色；改回共用时以这次保存的内容为准，并删除各角色单独的配置。其他已打开的页签刷新后生效',
             })) +
             g('配置', this.help(HELP.json) + '<input class="config-file" type="file" accept=".json" hidden>' +
@@ -14523,7 +15438,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             '<div class="database-data">' + this.databaseHTML() + '</div><button type="button" class="btn" data-action="clearDatabase">清理数据库</button>') +
             g('伪装', f('开启伪装', 'disguise.enabled') +
             f('快捷键', 'disguise.hotkey', { dependsOn: 'disguise.enabled' }) +
-            f('伪装成', 'disguise.style', { choices: [['baidu', '百度'], ['google', '谷歌'], ['blank', '空白页']] }) +
+            f('伪装成', 'disguise.style') +
             f('伪装时静音', 'disguise.mute') +
             '<button type="button" class="btn" data-action="tryDisguise"' + (this.pending.disguise.enabled ? '' : ' disabled') +
             '>试一下</button>' + this.help('再按一次快捷键恢复'), false, {
@@ -14531,7 +15446,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             });
         if (this.section === 'logs') {
           this.logKey = null;
-          html = g('日志', f('显示等级', 'logs.level', { immediate: true, choices: [['all', '全部'], ['notice', '成功和警告'], ['warning', '仅警告']] }) +
+          html = g('日志', f('显示等级', 'logs.level', { immediate: true }) +
             '<div class="actions"><button type="button" class="btn" data-action="exportLogs">导出日志</button><button type="button" class="btn" data-action="clearLogs">清空日志</button></div>' +
             f('保存日志天数', 'logs.keepDays', { min: 1, max: 90, step: 1, unit: '天' }) +
             f('面板显示条数', 'logs.showCount', { min: 20, max: 500, step: 1, unit: '条' }) +
@@ -14669,7 +15584,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         return '<label class="field"><span class="field-label"><span>' + esc(label) + '</span>' + this.help(opts.help) +
           '</span><span class="field-control">' + control + (opts.unit ? '<span class="unit">' + esc(opts.unit) + '</span>' : '') +
           (opts.currency ? '<select class="control-select" data-trade-field="currency" aria-label="币种">' +
-            this.tradeOptions(TLPolicy.TRADE_CURRENCIES, opts.currency) + '</select>' : '') +
+            this.tradeOptions(TRADE_RULE_CHOICES.currency, opts.currency) + '</select>' : '') +
           '</span></label>';
       }
       tradeOptions(choices, value) {
@@ -14726,7 +15641,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
           field('最大个数', 'maxMode') +
           field(rule.maxMode ? '每单最大个数' : '每单个数', 'count', { min: 1, max: 9999999 }) +
           '<div class="trade-min">' + this.tradeMinHTML(rule) + '</div>' +
-          field('计价方式', 'priceMode', { choices: [['lot', '每单价格'], ['unit', '物品单价']] }) +
+          field('计价方式', 'priceMode', { choices: TRADE_RULE_CHOICES.sellPriceMode }) +
           '<div class="trade-price">' + this.tradeSellPriceHTML(rule) + '</div>' +
           '<div class="trade-preview">' + this.tradeSellPreview(rule) + '</div>' +
           field('指定角色ID', 'targetId', { text: true, placeholder: '可空；与名称二选一' }) +
@@ -14741,7 +15656,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         const label = tradeCategoryChoices.find(([key]) => key === rule.item)?.[1] || rule.item;
         const forced = TLPolicy.tradeNeedsTarget(rule.item);
         return this.tradeField('物品', 'item', label, { text: true, list: 'tl-trade-buy-items' }) +
-          field('模式', 'mode', { choices: [['continuous', '持续采购'], ['count', '指定数量']] }) +
+          field('模式', 'mode', { choices: TRADE_RULE_CHOICES.buyMode }) +
           '<div class="trade-count-options"' + (rule.mode === 'count' ? '' : ' hidden') + '>' +
           field('数量', 'count', { min: 1, unit: '件' }) +
           field('允许多买', 'overbuy', { help: '一单的数量比还差的多时也买下整单' }) + '</div>' +
@@ -15100,8 +16015,25 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         const checked = this.uiState().includeLogs ? ' checked' : '';
         const size = (usage.bytes / 1024).toFixed(1) + ' KB';
         const body = '<label class="transfer-choice"><input type="checkbox" data-export-include-logs' + checked + '> 包含日志</label>' +
-          '<div>日志条数（含各角色缓存）' + usage.count + ' 条，约 ' + size + '</div>';
+          '<div>日志条数（含各角色缓存）' + usage.count + ' 条，约 ' + size + '</div>' +
+          this.exportFullRoleSummary(this.uiState().includeLogs) +
+          '<div>数据按域名分开保存：在其他域名（tl / tl2 / tl3）登录过的角色需在那个域名下另行导出</div>';
         return this.dialogHTML('导出全量配置', body, ['取消', '导出'], 1);
+      }
+      exportFullRoleSummary(includeLogs) {
+        const data = this.controller.storageSnapshot();
+        const current = TLPolicy.num(this.controller.status().role?.id || this.controller.roleId || this.controller.roleHint);
+        const exportedKeys = Object.keys(data).filter(key => includeLogs || !/^log(?::|$)/.test(key));
+        const storedRoles = [...new Set(exportedKeys.map(TLPolicy.transferKeyRole).filter(Boolean))].sort((a, b) => a - b);
+        const roles = [...new Set([...storedRoles, ...(current ? [current] : [])])].sort((a, b) => a - b);
+        const formatRoles = values => values.map(role => '角色 ' + role + (role === current ? '（当前角色）' : '')).join('、') || '无';
+        const settingsRoles = Object.keys(data).filter(TLPolicy.transferRoleKey).map(key => Number(key.slice(7)));
+        if (current && !settingsRoles.includes(current)) settingsRoles.push(current);
+        settingsRoles.sort((a, b) => a - b);
+        const settingsLine = this.controller.prefs.roleConfig === 'per-role'
+          ? '设置：每个角色各存一份（' + formatRoles(settingsRoles) + '）'
+          : '设置：所有角色共用一份';
+        return '<div data-export-role-summary>数据角色：' + esc(formatRoles(roles)) + '。' + esc(settingsLine) + '</div>';
       }
       async previewFullExport() {
         if (this.fullExportOpening || this.fullExportSaving || this.modal) return;
@@ -15139,6 +16071,8 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
           input?.addEventListener('input', () => {
             this.uiState().includeLogs = !!input.checked;
             this.savePanelState();
+            const roleSummary = exportDialog?.querySelector('[data-export-role-summary]');
+            if (roleSummary) roleSummary.innerHTML = this.exportFullRoleSummary(input.checked);
           });
         } catch (error) {
           if (this.fullExportModalOpen) this.hideUpdateDialog();
@@ -15268,8 +16202,8 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         if (this.section === 'scoreFormula') return this.scoreFormulaHTML(status);
         const f = (l, p, o) => this.field(l, p, o);
         return this.sectionHTML('评分设置',
-          f('评分方式', 'gear.scoring', { choices: [['combat', '实战评分（按伤害公式，推荐）'], ['linear', '固定权重（同游戏战力）']] }) +
-          f('评分参照怪物', 'gear.targets', { choices: [['pool', '可进入的最高 6 张挂机地图（推荐）'], ['map', '只看最近挂机的地图']] }) +
+          f('评分方式', 'gear.scoring') +
+          f('评分参照怪物', 'gear.targets') +
           f('自动调整生存权重', 'gear.autoDefense', { help: '按实测战况调整' }) +
           f('生存权重', 'gear.defenseWeight', { min: 0, max: 1, step: 0.1, help: '自动关闭或数据不足时使用；0 只看输出，1 输出与生存并重' }) +
           f('攻坚：自动调整生存权重', 'gear.assault.autoDefense', { dependsOn: 'gear.assault.enabled' }) +

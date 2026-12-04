@@ -4,6 +4,7 @@ import htm from 'htm';
 import { displayWidth, truncateDisplay } from './ui-format.mjs';
 
 const html = htm.bind(React.createElement);
+let screenActionOrder = 0;
 
 export const ScreenActionsContext = React.createContext(null);
 export const ActionBarDividersContext = React.createContext(null);
@@ -72,11 +73,14 @@ export function useScreenActions(actions, target = null) {
       action.target === undefined ? target : action.target]) };
   });
   const current = React.useRef(bound);
+  const owner = React.useRef(null);
+  if (owner.current === null) owner.current = { order: screenActionOrder++ };
   current.current = bound;
   const signature = JSON.stringify(bound.map(({ key, label, reason, binding }) => ({ key, label, reason, binding })));
   React.useLayoutEffect(() => {
-    register?.(JSON.parse(signature), current);
+    register?.(owner.current, JSON.parse(signature), current);
   }, [register, signature]);
+  React.useLayoutEffect(() => () => register?.(owner.current, null, null), [register]);
 }
 
 export function useFocusZone(id, { main = false, primary = false, onKey, editing = false,
@@ -93,6 +97,11 @@ export function useFocusZone(id, { main = false, primary = false, onKey, editing
 
 export function useZoneFocus(id) {
   return React.useContext(FocusContext)?.focused === id;
+}
+
+export function useFocusHint(id, hint) {
+  const register = React.useContext(FocusContext)?.registerHint;
+  React.useLayoutEffect(() => register?.(id, hint), [register, id, hint]);
 }
 
 const noop = () => {};

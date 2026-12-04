@@ -313,6 +313,7 @@ export function fileLogStore(filePath, { onWarning = (message) => console.warn(m
   }
 
   return {
+    usesStoragePreference: false,
     supported: true,
     open,
     async append(batch) {
