@@ -326,7 +326,7 @@
     }
     // Storage keys a full export carries (key without the prefix). The settings of every role travel too: `config`
     // (shared settings and the role scope) and `config:<role>`.
-    const transferKey = key => !/^(?:(?:running|lastPause|reloads)(?::|$)|lease:|(?:updates|panel|role)$|keep-awake)/.test(key);
+    const transferKey = key => !/^(?:(?:running|lastPause|reloads|adaptiveTimeout)(?::|$)|lease:|(?:updates|panel|role)$|keep-awake)/.test(key);
     const transferRoleKey = key => /^config:\d+$/.test(key);
     const transferRoleId = value => {
       if (typeof value !== 'number' && typeof value !== 'string') return 0;

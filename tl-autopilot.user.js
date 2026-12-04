@@ -348,7 +348,7 @@
     }
     // Storage keys a full export carries (key without the prefix). The settings of every role travel too: `config`
     // (shared settings and the role scope) and `config:<role>`.
-    const transferKey = key => !/^(?:(?:running|lastPause|reloads)(?::|$)|lease:|(?:updates|panel|role)$|keep-awake)/.test(key);
+    const transferKey = key => !/^(?:(?:running|lastPause|reloads|adaptiveTimeout)(?::|$)|lease:|(?:updates|panel|role)$|keep-awake)/.test(key);
     const transferRoleKey = key => /^config:\d+$/.test(key);
     const transferRoleId = value => {
       if (typeof value !== 'number' && typeof value !== 'string') return 0;
@@ -5459,6 +5459,8 @@
     // The server answers in well under 0.1 s and takes requests back to back (measured 2026-11-20), so an action
     // follows the previous answer after a short gap, and a town errand follows the end of a fight shortly.
     const ACTION_GAP_MS = 300, TOWN_IDLE_MS = 500, UPKEEP_FIRST_MS = 120000;
+    const SESSION_GRACE_MS = 60000, GRACE_TIMEOUT_MS = 30000, TIMEOUT_BURST_MS = 2000,
+      TIMEOUT_WINDOW_MS = 600000, TIMEOUT_RELOAD_BACKOFF_MS = 600000;
     const BATTLE_FRAME_FRESH_MS = 5000, BATTLE_START_RETRY_MS = 10000;
     function createTicker(fn, onFallback) {
       let worker = null, t = 0, ms = 0, mode = 'main';
@@ -6271,6 +6273,11 @@
         });
       }
       enterSession(role = this.character()?.role) {
+        const id = P.num(role?.id);
+        if (id && (!this.sessionReady || id !== this.sessionRoleId)) {
+          this.sessionRoleId = id;
+          this.sessionGraceUntil = Date.now() + SESSION_GRACE_MS;
+        }
         this.sessionReady = true;
         this.authFailed = false;
         this.clearBattleStarts();
@@ -7172,9 +7179,10 @@
             label: action.label || action.type,
             responseType: responseType(action),
             requestId: action.payload?.requestId,
+            roleId: this.sessionRoleId || (action.type === 'RINGS_COMMAND' ? this.character()?.role?.id : undefined),
             ...(action.type === 'PET_COMMAND' && { petAction: action.payload.action, petId: action.payload.petId,
               page: action.payload.page, petSession: this.cache.petHall }),
-            ...(action.type === 'RINGS_COMMAND' && { ringsAction: action.payload.action, roleId: this.character()?.role?.id }),
+            ...(action.type === 'RINGS_COMMAND' && { ringsAction: action.payload.action }),
             key: responseKey(action),
             petHatch: action.petHatch,
             doubleExp: action.doubleExp,
@@ -7283,6 +7291,11 @@
       }
       loadRoleData(role, previous) {
         this.bridge?.syncTargetRole?.(role);
+        if (previous) {
+          this.responseTimeouts = [];
+          this.timeoutReloadNoticeAt = null;
+        }
+        if (this.adaptiveTimeoutRole !== role) this.loadAdaptiveTimeout(role, Date.now());
         if (!this.logStore) return;
         if (previous || this.provisionalResume) this.loadPauseAndReloads(role);
         else writeStorage(taggedKey('lastPause', role), this.lastPause);
@@ -7332,6 +7345,7 @@
         this.logWriteAt = Date.now();
         this.logEpoch = 0;
         this.loadPauseAndReloads(this.roleHint);
+        this.loadAdaptiveTimeout(this.roleHint, Date.now());
         this.busy = false;
         this.action = null;
         this.arenaCloseUntil = 0;
@@ -8186,9 +8200,19 @@
         this.log(reason, 'warning');
       }
       pauseForTimeout(reason) {
-        if (!this.enabled) return;
+        if (!this.enabled || this.reloading) return;
         const { autoReload, enabled: recover } = this.prefs.reconnect;
-        if (autoReload && this.reloadWithinLimit(Date.now(), reason + '；刷新页面后继续托管')) return;
+        if (autoReload) {
+          const now = Date.now(), latest = Math.max(-Infinity, ...arraySafe(this.reloads).filter(Number.isFinite));
+          if (now - latest < TIMEOUT_RELOAD_BACKOFF_MS) {
+            if (this.timeoutReloadNoticeAt !== latest) {
+              this.timeoutReloadNoticeAt = latest;
+              this.log('刚刷新过，继续托管，等服务器恢复', 'warning');
+            }
+            return;
+          }
+          if (this.reloadWithinLimit(now, reason + '；刷新页面后继续托管')) return;
+        }
         // With the hour's reloads spent the autopilot goes on: an uncertain result is re-read every 30 s, and the
         // next timeout after a reload frees up reloads.
         if (autoReload && recover) {
@@ -8198,16 +8222,49 @@
         this.pause(reason + (autoReload ? '；本小时自动刷新次数已用完' : '') + '；请检查网络或游戏服务器后重新开始');
         this.timeoutPause = this.lastPause;
       }
-      responseTimeout(now = Date.now()) {
-        if (this.adaptiveUntil && now >= this.adaptiveUntil) {
-          const changed = this.adaptiveTimeoutMs > this.prefs.requestTimeoutMs;
-          this.adaptiveTimeoutMs = 0;
-          this.adaptiveUntil = 0;
-          if (changed) this.log('服务器回应恢复正常，等待时间恢复为 ' + this.prefs.requestTimeoutMs / 1000 + ' 秒');
+      loadAdaptiveTimeout(role, now) {
+        this.adaptiveTimeoutRole = role;
+        const key = taggedKey('adaptiveTimeout', role), saved = role ? readStorage(key, null) : null;
+        this.adaptiveTimeout = Number.isFinite(saved?.ms) && saved.ms > 0 &&
+          Number.isFinite(saved.until) && saved.until > now ? saved : null;
+        if (saved && !this.adaptiveTimeout && !storageBlocked) {
+          try { host.storage.removeItem(key); } catch {}
         }
-        return Math.max(this.prefs.requestTimeoutMs, this.adaptiveTimeoutMs || 0);
+      }
+      responseTimeout(now = Date.now()) {
+        const role = this.bridge?.sessionRoleId || roleTag(this),
+          base = Math.max(this.prefs.requestTimeoutMs, now < this.bridge?.sessionGraceUntil ? GRACE_TIMEOUT_MS : 0);
+        if ((this.adaptiveTimeoutRole || 0) !== role) this.loadAdaptiveTimeout(role, now);
+        if (this.adaptiveTimeout && now >= this.adaptiveTimeout.until) {
+          const previous = this.adaptiveTimeout.ms;
+          this.loadAdaptiveTimeout(role, now);
+          if (previous > base && !this.adaptiveTimeout)
+            this.log('服务器回应恢复正常，等待时间恢复为 ' + base / 1000 + ' 秒');
+        }
+        return Math.max(base, this.adaptiveTimeout?.ms || 0);
+      }
+      responseTimeoutEvents() {
+        // Keep each waiter so a late reply clears only its own timeout. Count bursts by send time, even if deadlines differ.
+        const sent = (this.responseTimeouts || []).map((entry) => entry.sentAt).sort((a, b) => a - b);
+        let count = 0, burst = -Infinity;
+        for (const at of sent) {
+          if (at - burst < TIMEOUT_BURST_MS) continue;
+          burst = at;
+          count++;
+        }
+        return count;
+      }
+      recordResponseTimeout(error, now) {
+        const waiter = error.waiter;
+        if (now < this.bridge?.sessionGraceUntil || waiter?.answered ||
+            (waiter?.roleId && waiter.roleId !== (this.bridge.sessionRoleId || roleTag(this)))) return false;
+        this.responseTimeouts = (this.responseTimeouts || []).filter((entry) => now - entry.at < TIMEOUT_WINDOW_MS);
+        this.responseTimeouts.push({ at: now, sentAt: waiter?.started ?? now - (error.elapsedMs ?? 0), waiter: waiter || error });
+        return this.responseTimeoutEvents() >= 3;
       }
       lateResponse(waiter, packet, elapsedMs) {
+        const role = this.bridge?.sessionRoleId || roleTag(this);
+        if (waiter.roleId && role && waiter.roleId !== role) return;
         const now = Date.now(), previous = this.responseTimeout(now);
         if (waiter.ringsAction === 'enter' && waiter.roleId === this.roleId &&
             packet.success && packet.data?.rings?.run) {
@@ -8215,22 +8272,24 @@
           this.bridge.invalidateRings();
         }
         this.responseTimeouts = (this.responseTimeouts || []).filter((entry) =>
-          entry.waiter !== waiter && now - entry.at < 600000);
-        this.lateAnswers = [...(this.lateAnswers || []).filter((at) => now - at < 600000), now];
-        this.adaptiveTimeoutMs = Math.max(this.prefs.requestTimeoutMs, Math.min(60000, 2 * elapsedMs));
-        this.adaptiveUntil = now + 600000;
-        if (this.adaptiveTimeoutMs !== previous)
-          this.log('服务器回应变慢，等待时间暂时放宽到 ' + this.adaptiveTimeoutMs / 1000 + ' 秒', 'info');
+          entry.waiter !== waiter && now - entry.at < TIMEOUT_WINDOW_MS);
+        this.lateAnswers = [...(this.lateAnswers || []).filter((at) => now - at < TIMEOUT_WINDOW_MS), now];
+        this.adaptiveTimeout = { ms: Math.max(this.prefs.requestTimeoutMs, Math.min(60000, 2 * elapsedMs)),
+          until: now + TIMEOUT_WINDOW_MS };
+        if (role) writeStorage(taggedKey('adaptiveTimeout', role), this.adaptiveTimeout);
+        const timeout = this.responseTimeout(now);
+        if (timeout !== previous)
+          this.log('服务器回应变慢，等待时间暂时放宽到 ' + timeout / 1000 + ' 秒', 'info');
         this.log(waiter.label + '：服务器迟到的回应已收到（' + Math.round(elapsedMs / 1000) + ' 秒）', 'info');
         if (this.timeoutPause && this.lastPause === this.timeoutPause && !this.enabled &&
-            !this.lastPause.byUser && now - this.lastPause.at <= 15000 && this.responseTimeouts.length < 3) {
+            !this.lastPause.byUser && now - this.lastPause.at <= 15000 && this.responseTimeoutEvents() < 3) {
           this.timeoutResume = this.timeoutPause;
           this.resumeAfterLateResponse();
         }
       }
       resumeAfterLateResponse() {
         if (!this.timeoutResume || this.timeoutResume !== this.lastPause || this.enabled || this.busy ||
-            this.lastPause.byUser || this.responseTimeouts.length >= 3) return;
+            this.lastPause.byUser || this.responseTimeoutEvents() >= 3) return;
         this.log('迟到的回应已收到，继续托管');
         this.start().catch((e) => this.pause(e.message));
       }
@@ -8999,6 +9058,10 @@
             this.suppress(a, 300000);
             return;
           }
+          const timedOut = e.code === 'RESPONSE_TIMEOUT', now = Date.now();
+          const timeoutPause = timedOut && (a.family !== 'rings' || a.readOnly) && this.recordResponseTimeout(e, now)
+            ? '服务器 10 分钟内 3 次没有回应（最近一次：' + a.label + '）'
+            : null;
           if (a.family === 'rings') {
             if (this.bridge.state()?.role.id !== before.role.id) return;
             if (e.code === 'SERVER_ERROR') this.ringsRefused(a, before.rings, safeMessage(e.serverMessage || e.message));
@@ -9006,6 +9069,7 @@
               if (a.ringsPotion) this.ringsPotionLast = null;
               this.log(safeMessage(e.message), 'warning');
               this.suppress(a, a.ringsPotion ? 5000 : 300000);
+              if (timeoutPause) this.pauseForTimeout(timeoutPause);
             }
             return;
           }
@@ -9015,13 +9079,6 @@
             else this.log('服务器返回错误，1 个查询稍后重试', 'warning');
             return;
           }
-          const timedOut = e.code === 'RESPONSE_TIMEOUT', now = Date.now();
-          if (timedOut)
-            this.responseTimeouts = [...(this.responseTimeouts || []).filter((entry) => now - entry.at < 600000),
-              ...(!e.waiter?.answered ? [{ at: now, waiter: e.waiter || e }] : [])];
-          const timeoutPause = timedOut && this.responseTimeouts.length >= 3
-            ? '服务器 10 分钟内 3 次没有回应（最近一次：' + a.label + '）'
-            : null;
           if (timedOut && a.readOnly && a.key !== 'reconcile-role') {
             this.log(a.label + '：服务器没有及时回应，稍后重试', 'warning');
             this.suppress(a, 300000);
@@ -9182,11 +9239,11 @@
       }
       async tick() {
         if (this.reloading) return;
-        if (this.adaptiveUntil) this.responseTimeout();
         const character = this.bridge?.character?.(), statsRole = character?.role;
         const id = P.num(statsRole?.id);
         if (id && this.roleId && id !== this.roleId) this.setRole(id);
         else observeRole(this, id);
+        if (this.adaptiveTimeout) this.responseTimeout();
         this.syncKeepAwake();
         this.ensureStats(statsRole?.id);
         if (statsRole) this.stats?.tick(statsRole.mapId);
