@@ -4,12 +4,12 @@ import path from 'node:path';
 import React, { useSyncExternalStore } from 'react';
 import { render } from 'ink';
 import htm from 'htm';
-import { addAccount } from '../node/accounts.mjs';
+import { addAccount, removeAccount } from '../node/accounts.mjs';
 import { atomicWriteSync } from '../node/host.mjs';
 import { VIEW_SCREENS } from '../node/view-publisher.mjs';
 import { createSupervisor, workerError } from './supervisor.mjs';
 import { createTerminalMouse } from './terminal-mouse.mjs';
-import { ClientApp } from './ui.mjs';
+import { ClientApp, orderedRoles } from './ui.mjs';
 import { normalizeConfigImportPath } from './config-import.mjs';
 
 const html = htm.bind(React.createElement);
@@ -112,6 +112,8 @@ export async function runClient(accounts, home, io, { linuxDoLogin, spawnWorker,
   const terminal = createTerminalMouse(io.stdin, io.stdout);
   let screen = 'battle', screenParams = {}, selectedRoleId = lastRole?.id ?? null;
   let stopping = false;
+  let removal = null;
+  const accountRecords = new Map(accounts.map((account) => [account.id, account]));
   const roles = new Map(accounts.map((account) => [
     account.id, { account: publicAccount(account), status: null, models: {}, logs: [], error: null },
   ]));
@@ -248,6 +250,7 @@ export async function runClient(accounts, home, io, { linuxDoLogin, spawnWorker,
     }
     const accountView = publicAccount(account);
     if (!stopping) {
+      accountRecords.set(account.id, account);
       update(account.id, { account: accountView });
       supervisor.add(account);
       onSelectRole(account.id);
@@ -256,6 +259,53 @@ export async function runClient(accounts, home, io, { linuxDoLogin, spawnWorker,
       }
     }
     return message ? { ...accountView, message } : accountView;
+  }
+
+  async function removeRole(id, purge) {
+    const account = accountRecords.get(id);
+    if (!account) throw new Error('找不到账号');
+    const roster = orderedRoles([...roles.values()]);
+    const index = roster.findIndex((role) => role.account.id === id);
+    const neighbor = roster[index + 1] ?? roster[index - 1];
+    const autostart = roles.get(id).status?.enabled;
+    let restart = false, cleanupError;
+    try {
+      const stopped = await supervisor.stopAccount(id);
+      restart = stopped.wasRunning || stopped.wasRestarting;
+      if (stopping) throw new Error('正在退出');
+      await removeAccount(home, id, { purge, exactId: true });
+    } catch (error) {
+      const failure = Object.assign(new Error(workerError(account, error.message), { cause: error }),
+        { code: error.code });
+      if (error.code === 'ACCOUNT_REMOVED_WITH_BACKUP') {
+        cleanupError = failure;
+      } else {
+        if (restart && !stopping && error.code !== 'ACCOUNT_REMOVE_ROLLBACK_FAILED')
+          supervisor.add(account, { autostart });
+        throw failure;
+      }
+    }
+    accountRecords.delete(id);
+    roles.delete(id);
+    if (id === selectedRoleId) {
+      selectedRoleId = neighbor?.account.id ?? null;
+      screenParams = screenParams.parent ? { parent: screenParams.parent } : {};
+    }
+    publish();
+    subscribeToView();
+    if (cleanupError) throw cleanupError;
+    return selectedRoleId;
+  }
+
+  async function onRemoveAccount(id, { purge }) {
+    if (stopping) throw new Error('正在退出');
+    if (removal) throw new Error('正在删除账号');
+    removal = removeRole(id, purge);
+    try {
+      return await removal;
+    } finally {
+      removal = null;
+    }
   }
 
   function onToggleLog(nextValue) {
@@ -280,7 +330,7 @@ export async function runClient(accounts, home, io, { linuxDoLogin, spawnWorker,
   };
   const getSnapshot = () => current;
   const callbacks = {
-    onSelectRole, onNavigate, onAddAccount, onToggleLog,
+    onSelectRole, onNavigate, onAddAccount, onRemoveAccount, onToggleLog,
     mouse: terminal.mouse,
     onPreparing: (id, active) => supervisor.send(id, { type: 'preparing', active }),
     onAction: (id, { name, args }) => sendRequest(id, { type: 'action', name, args }),
@@ -315,6 +365,7 @@ export async function runClient(accounts, home, io, { linuxDoLogin, spawnWorker,
       throw error;
     });
     const code = await Promise.race([supervisor.done, uiExit]);
+    await removal?.catch(() => {});
     if (selectedRoleId !== null && selectedRoleId !== preferences.lastRoleId) {
       atomicWriteSync(preferencesFile, JSON.stringify({ ...preferences, lastRoleId: selectedRoleId }) + '\n');
     }

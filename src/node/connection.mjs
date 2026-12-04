@@ -28,9 +28,9 @@ const DEFAULT_TIMINGS = Object.freeze({
 });
 
 function isLoginRateLimit(packet, state) {
-  if (!['login', 'entering', 'recovering'].includes(state) ||
-      !['RECONNECT_RESPONSE', 'LOGIN_RESPONSE', 'ENTER_GAME_RESPONSE', 'ERROR'].includes(packet.type))
-    return false;
+  if (!['RECONNECT_RESPONSE', 'LOGIN_RESPONSE', 'LOGIN_FAILED', 'ENTER_GAME_RESPONSE'].includes(packet.type) &&
+      !(packet.type === 'ERROR' && ['login', 'entering', 'recovering'].includes(state))) return false;
+  if (packet.data?.status === 'NO_ROLE') return false;
   return [packet.message, packet.data?.message].some((message) =>
     typeof message === 'string' && message.includes('频繁'));
 }
@@ -341,7 +341,7 @@ export class GameConnection extends EventTarget {
 
   _authenticationMessage(value, fallback = '登录失败') {
     let message = this._safeMessage(value, fallback);
-    if (this.account.linuxdo && /密码|password/i.test(String(value ?? fallback)))
+    if (this.account.linuxdo)
       message += '。linux.do 账号的密码可能已变化，请重新运行 tl accounts add --linuxdo';
     return message;
   }
@@ -508,6 +508,7 @@ export class GameConnection extends EventTarget {
       this._retryCurrentPrimary();
       return;
     }
+    const sessionPacket = packet;
     const rawCombatPacket = packet.type === 'COMBAT_STATE' ? packet : null;
     if (typeof packet.message === 'string') packet = { ...packet, message: this._safeMessage(packet.message) };
     if (packet.data && typeof packet.data === 'object' && typeof packet.data.message === 'string')
@@ -555,7 +556,7 @@ export class GameConnection extends EventTarget {
     const entryMode = packet.type === 'ENTER_GAME_RESPONSE' && this.entryPending ? this.entryPending : null;
     if (entryMode && packet.success)
       this.entrySnapshotError = packet.data?.role?.id == null ? '进入游戏响应缺少角色信息，正在重试' : '';
-    const afterDispatch = this._prepareSessionPacket(packet);
+    const afterDispatch = this._prepareSessionPacket(sessionPacket);
     if (packet.type === 'ENTER_GAME_RESPONSE' && packet.success && packet.data?.role?.id != null && entryMode === 'login')
       this.dispatchEvent(event('fresh-login', { roleId: packet.data?.role?.id ?? null }));
     const delivered = this._forLocalRole(packet);
@@ -580,10 +581,17 @@ export class GameConnection extends EventTarget {
   }
 
   _prepareSessionPacket(packet) {
-    if (packet.type === 'LOGIN_RESPONSE') {
+    if (packet.type === 'LOGIN_RESPONSE' || packet.type === 'LOGIN_FAILED') {
       this._clearResponseDeadline();
-      if (packet.data?.status === 'NO_ROLE') return () => this._authenticationFailure('该账号尚未创建角色');
-      if (!packet.success) return () => this._authenticationFailure(packet.message);
+      if (packet.data?.status === 'NO_ROLE') return () => this._fail('该账号尚未创建角色');
+      if (packet.type === 'LOGIN_FAILED' || !packet.success) {
+        const message = packet.message || packet.data?.message;
+        if (this._isAuthenticationError(packet)) return () => this._authenticationFailure(message);
+        return () => {
+          this.rateLimitDelay = 0;
+          this._retryCurrentPrimary(message);
+        };
+      }
       if (packet.data?.status !== 'HAS_ROLE')
         return () => this._retryCurrentPrimary(this._safeMessage(packet.message, '登录响应无法识别，正在重试'));
       if (packet.data.sessionToken) this.sessionToken = packet.data.sessionToken;
@@ -595,15 +603,10 @@ export class GameConnection extends EventTarget {
       };
     }
 
-    if (packet.type === 'LOGIN_FAILED') {
-      this._clearResponseDeadline();
-      return () => this._authenticationFailure(packet.message);
-    }
-
     if (packet.type === 'RECONNECT_RESPONSE') {
       this._clearResponseDeadline();
       if (packet.data?.status === 'NO_ROLE') {
-        return () => this._authenticationFailure('该账号尚未创建角色');
+        return () => this._fail('该账号尚未创建角色');
       }
       if (!packet.success) {
         return () => {

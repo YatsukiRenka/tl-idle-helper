@@ -10,6 +10,7 @@ const USERSCRIPT_PAGE = 'https://greasyfork.org/zh-CN/scripts/606230';
 
 export function helpRows(overlay) {
   return [
+    ...(overlay.rosterFocused ? ['角色栏焦点：右键 / M / Shift+F10 删除账号'] : []),
     'Tab / Shift+Tab 切焦点　[ / ] 切屏　, / . 切角色',
     'Ctrl+T 托管　Ctrl+P 命令　Ctrl+L 日志　? 帮助　Esc 返回',
     'Ctrl+C 关闭窗口或双按退出　Ctrl+Q 双按退出',
@@ -191,6 +192,35 @@ export function UiOverlay({ overlay, columns, rows, joinBottom, wide, onRow, onW
         <${Selectable} selected=${cancel} onClick=${() => onKey('', { escape: true })}>［Esc 取消］</${Selectable}>
       </${Box}>
       ${overlay.scrollable ? hints(`${offset ? '↑' : ''}　${offset + available < allLines.length ? '↓ 滚动详情' : 'End'}`) : null}
+    </${React.Fragment}>`);
+  }
+
+  if (overlay.type === 'removeAccount') {
+    const { account, purge, focus, busy, error, completed } = overlay;
+    if (completed) return card('删除账号', html`<${React.Fragment}>
+      <${Text} color="yellow">${error}</${Text}>
+      <${Selectable} selected onClick=${() => onRow('cancel')}>［Enter 返回］</${Selectable}>
+    </${React.Fragment}>`);
+    const lines = [
+      `显示名称：${account.name || '未设置'}`,
+      `站点：${account.site || '未知'}`,
+      `账号：${account.username || '未知'}`,
+    ];
+    return card('确认删除账号', html`<${React.Fragment}>
+      <${Text} wrap="truncate-end">${lines.join('\n')}</${Text}>
+      <${Selectable} selected=${focus === 'purge'} dimColor=${busy}
+        onClick=${!busy ? () => onRow('purge') : undefined}>
+        ${`${purge ? '☑' : '□'} 同时删除本机数据（设置、记录、日志）`}
+      </${Selectable}>
+      ${error ? html`<${Text} color="yellow" wrap="truncate-end">${error}</${Text}>` : null}
+      ${busy ? html`<${Text} color="yellow" wrap="truncate-end">正在停止账号并保存数据，完成后删除账号…</${Text}>` : null}
+      <${Box} gap=${1}>
+        <${Selectable} selected=${focus === 'confirm'} dimColor=${busy}
+          onClick=${!busy ? () => onRow('confirm') : undefined}>［Enter 删除］</${Selectable}>
+        <${Selectable} selected=${focus === 'cancel'} dimColor=${busy}
+          onClick=${!busy ? () => onRow('cancel') : undefined}>［Esc 取消］</${Selectable}>
+      </${Box}>
+      ${hints(busy ? '正在处理，请稍候' : 'Tab 选择　Space/P 切换本机数据　Enter 确认　Esc 取消')}
     </${React.Fragment}>`);
   }
 
