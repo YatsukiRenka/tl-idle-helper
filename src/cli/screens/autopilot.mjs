@@ -115,14 +115,16 @@ function configGroups(config) {
   return Object.entries(config).map(([key, value]) => ({ key, label: CONFIG_LABELS[key] || key, value }));
 }
 
-function flattenConfig(value, prefix = '') {
+function flattenConfig(value, prefix = '', groupKey = '') {
   if (value && typeof value === 'object' && !Array.isArray(value)) {
-    return Object.entries(value).flatMap(([key, nested]) => flattenConfig(nested, prefix ? `${prefix}.${key}` : key));
+    return Object.entries(value).flatMap(([key, nested]) => flattenConfig(nested, prefix ? `${prefix}.${key}` : key, groupKey));
   }
   const key = prefix.split('.').at(-1);
-  const label = CONFIG_FIELD_LABELS[prefix] || DETAIL_LABELS[key] || key;
+  const path = groupKey ? `${groupKey}.${prefix}` : prefix;
+  const label = CONFIG_FIELD_LABELS[path] || DETAIL_LABELS[key] || key;
   return [{ label: prefix.includes('.') ? `${prefix.slice(0, prefix.lastIndexOf('.'))} · ${label}` : label,
-    value: displayValue(value) }];
+    value: path === 'reconnect.enabled' || path === 'reconnect.reloadAfterSeconds'
+      ? '命令行版始终自动重连' : displayValue(value) }];
 }
 
 function StatusSnapshot({ model, status, columns, rows }) {
@@ -425,7 +427,7 @@ function SettingsContent({ config, columns, rows }) {
   const groups = configGroups(config);
   const [selectedGroup, setSelectedGroup] = useScreenCursor('settings-group', 0);
   const group = groups[selectedGroup];
-  const fields = group ? flattenConfig(group.value) : [];
+  const fields = group ? flattenConfig(group.value, '', group.key) : [];
   const groupCapacity = Math.max(1, rows - 3);
   const groupWindow = useListWindow(groups.length, selectedGroup, groupCapacity);
   const fieldCapacity = Math.max(1, rows - 2);

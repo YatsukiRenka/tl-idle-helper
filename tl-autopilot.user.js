@@ -21,6 +21,11 @@
 (() => {
   'use strict';
   const TLPolicy = (() => {
+    const GAME_DAY_OFFSET = 8 * 60 * 60 * 1000;
+    function gameDay(time = Date.now()) {
+      // Daily budgets follow the game's UTC+8 clock, regardless of host timezone.
+      return new Date(new Date(time).getTime() + GAME_DAY_OFFSET).toISOString().slice(0, 10);
+    }
     function conflictNotice(win) {
       if (!win.__TL_AUTOPILOT_INSTALLED__) return '';
       let detected = '可能是原版或衍生版';
@@ -343,7 +348,7 @@
     }
     // Storage keys a full export carries (key without the prefix). The settings of every role travel too: `config`
     // (shared settings and the role scope) and `config:<role>`.
-    const transferKey = key => !/^(?:(?:running|lastPause|reloads)(?::|$)|lease:|(?:updates|panel|role)$|keep-awake)/.test(key);
+    const transferKey = key => !/^(?:(?:running|lastPause|reloads|adaptiveTimeout)(?::|$)|lease:|(?:updates|panel|role)$|keep-awake)/.test(key);
     const transferRoleKey = key => /^config:\d+$/.test(key);
     const transferRoleId = value => {
       if (typeof value !== 'number' && typeof value !== 'string') return 0;
@@ -3293,7 +3298,7 @@
       const levelTmpls = s.levelTmpls instanceof Map
           ? [...s.levelTmpls.values()] : Object.values(s.levelTmpls || {}),
         tmpl = lookup(s.levelTmpls, level) || levelTmpls.find((t) => num(t.level) === level),
-        requiredExp = num(tmpl?.upgradeExp);
+        requiredExp = num(s.upgradeExp ?? tmpl?.upgradeExp);
       const availableExp = Math.max(0, currentExp - p.budget.expReserve);
       const result = {
         currentLevel: level,
@@ -4272,7 +4277,7 @@
         if (p.arena.enabled) {
           const rush = arenaRush(p, now);
           if (!board || now - arena.at >= (rush ? 30000 : p.arena.refreshMinutes * 60000) ||
-              board.date !== ledger.day) {
+              board.date !== gameDay(now)) {
             // Rank-based paging is unverified in the live game.
             const page = num(board?.ownRank) > 21 ? Math.floor((board.ownRank - 2) / 20) : 0;
             add(arenaAction('list', { page }, { readOnly: true, inBattle: true }));
@@ -5061,6 +5066,7 @@
       return [];
     }
     return {
+      gameDay,
       logFilter, logPrune, logSize, logText, logCutoff, logSummary, logCombine, logMissing, logTime,
       fillPicks, slotChoices, charmUsable, charmCompatible,
       WAREHOUSE_CAPACITY,
@@ -5317,13 +5323,12 @@
       if (id) writeStorage(RUNNING + ':' + id, flag);
       writeStorage(RUNNING, flag);
     }
-    const day = (d = new Date()) => {
-      return [
-        d.getFullYear(),
-        String(d.getMonth() + 1).padStart(2, '0'),
-        String(d.getDate()).padStart(2, '0'),
-      ].join('-');
-    };
+    const gameDay = P.gameDay;
+    const day = (d = new Date()) => [
+      d.getFullYear(),
+      String(d.getMonth() + 1).padStart(2, '0'),
+      String(d.getDate()).padStart(2, '0'),
+    ].join('-');
     const copy = (v) => {
       try {
         return JSON.parse(JSON.stringify(raw(v)));
@@ -5454,6 +5459,8 @@
     // The server answers in well under 0.1 s and takes requests back to back (measured 2026-11-20), so an action
     // follows the previous answer after a short gap, and a town errand follows the end of a fight shortly.
     const ACTION_GAP_MS = 300, TOWN_IDLE_MS = 500, UPKEEP_FIRST_MS = 120000;
+    const SESSION_GRACE_MS = 60000, GRACE_TIMEOUT_MS = 30000, TIMEOUT_BURST_MS = 2000,
+      TIMEOUT_WINDOW_MS = 600000, TIMEOUT_RELOAD_BACKOFF_MS = 600000;
     const BATTLE_FRAME_FRESH_MS = 5000, BATTLE_START_RETRY_MS = 10000;
     function createTicker(fn, onFallback) {
       let worker = null, t = 0, ms = 0, mode = 'main';
@@ -5593,7 +5600,8 @@
       return ALLOWED.has(action?.type) || (action?.type === 'USE_ITEM' &&
         (action.petHatch === true || action.doubleExp === true || action.ringsPotion === true));
     }
-    const responseHasId = (action) => ['ARENA_COMMAND', 'PET_COMMAND', 'RINGS_COMMAND', 'XIAOXIAO_COMMAND', 'ONLINE_LOTTERY_COMMAND', 'WELFARE_LOTTERY_COMMAND', 'MARKET_COMMAND', 'MATERIAL_FAIR_COMMAND'].includes(action.type) || action.petHatch;
+    const responseHasId = (action) => ['ARENA_COMMAND', 'PET_COMMAND', 'RINGS_COMMAND', 'XIAOXIAO_COMMAND', 'ONLINE_LOTTERY_COMMAND', 'WELFARE_LOTTERY_COMMAND', 'MARKET_COMMAND', 'MATERIAL_FAIR_COMMAND'].includes(action.type) || action.petHatch ||
+      (['SHOP_SELL', 'SHOP_SELL_BATCH'].includes(action.type) && action.payload?.requestId != null);
     const responseType = (action) => action.responseType || action.type + '_RESPONSE';
     const responseKey = (action) => JSON.stringify([responseType(action),
       responseHasId(action) ? action.requestId ?? action.payload?.requestId ?? null : null]);
@@ -5607,9 +5615,13 @@
               return (c === 'x' ? r : (r & 3) | 8).toString(16);
             }) };
     }
-    function matchesResponse(waiter, packet) {
+    function matchesResponse(waiter, packet, soleSaleOwner = true) {
       if (waiter.doubleExp && (packet.success ?? packet.code === 200) &&
           !packet.data?.effects?.some((effect) => effect.type === 'DOUBLE_EXP_BUFF')) return false;
+      if (packet.type === waiter.responseType && waiter.responseType === 'SHOP_SELL_RESPONSE' && waiter.requestId != null) {
+        const requestId = packet.data?.requestId ?? packet.requestId;
+        return requestId == null ? soleSaleOwner : String(requestId) === String(waiter.requestId);
+      }
       return packet.type === waiter.responseType && (!responseHasId(waiter) ||
         packet.data?.requestId === waiter.requestId || (waiter.type === 'RINGS_COMMAND' &&
           (packet.requestId ?? packet.ringsRequestId) === waiter.requestId));
@@ -5855,8 +5867,9 @@
       }
       record(packet, context) {
         // Some packets carry the role of another player (player info, arena snapshots).
-        const d = packet.data || {}, sent = d.roleInfo?.role || d.role,
-          role = sent && (sent.id == null || sent.id === context.roleId) ? sent : null;
+        const d = packet.data || {}, snapshot = d.roleInfo?.role ? d.roleInfo : d, sent = snapshot.role,
+          stale = snapshot.viewVersion && snapshot.viewVersion < context.viewVersion,
+          role = sent && !stale && (sent.id == null || sent.id === context.roleId) ? sent : null;
         const b = this.bucket(context.mapId), ok = packet.success !== false && d.success !== false;
         if (packet.type === 'COMBAT_REWARD' && ok) {
           const exp = typeof role?.currentExp === 'number' && this.exp !== undefined ? Math.max(0, role.currentExp - this.exp) : 0;
@@ -5870,7 +5883,9 @@
           }
         }
         if (packet.type === 'USE_ITEM_RESPONSE' && ok) this.potions(d, context, b);
-        if (packet.type === 'SHOP_SELL_RESPONSE' && ok && this.money !== undefined)
+        const { saleBalance } = context;
+        if (saleBalance) b.sell += Math.max(0, saleBalance.after - saleBalance.before);
+        else if (packet.type === 'SHOP_SELL_RESPONSE' && ok && this.money !== undefined)
           b.sell += Math.max(0, Number(role?.money ?? this.money) - this.money);
         if (this.mapId !== context.mapId) {
           this.lastLowHpAt = this.lastDeathAt = 0;
@@ -5885,6 +5900,7 @@
           this.exp = role.currentExp;
           this.money = Number(role.money) || 0;
         }
+        if (saleBalance) this.money = saleBalance.after;
         this.save();
       }
       potions(d, context, b) {
@@ -6071,7 +6087,7 @@
         // fragmentWall and fragmentBattle: the time of the buckets that counted fragments, the base of their rates.
         const totals = () => ({ ...statsTotals(), cotton: 0, mithril: 0, fragmentWall: 0, fragmentBattle: 0 });
         const hour = totals(), previous = totals(), today = totals(), day24 = totals(), maps = {};
-        const h = Math.floor(this.now() / 3600000), date = new Date(this.now()).toDateString();
+        const h = Math.floor(this.now() / 3600000), date = gameDay(this.now());
         const add = (target, b) => {
           statsFields.forEach((k) => target[k] += b[k]);
           if (b.cotton === undefined) return;
@@ -6085,7 +6101,7 @@
           if (+time >= h - 24 && +time <= h) add(day24, b);
           if (+time === h) add(hour, b);
           if (+time === h - 1) add(previous, b);
-          if (new Date(+time * 3600000).toDateString() === date) add(today, b);
+          if (gameDay(+time * 3600000) === date) add(today, b);
           add(maps[mapId] ||= { ...totals(), mapId: Number(mapId) }, b);
         }
         const recent = hour.wall < 600000 ? Object.fromEntries(Object.keys(hour).map((k) => [k, hour[k] + previous[k]])) : { ...hour };
@@ -6106,6 +6122,8 @@
         this.lastClose = 0;
         this.authFailed = false;
         this.manualUntil = 0;
+        this.pendingBattleStarts = new Map();
+        this.partyFrameWait = null;
         this.packetTypes = [];
         this.cache = { potions: [], activityStatus: {}, forgePreviews: {}, market: new Map(), marketVersion: 0, viewedPlayers: new Map(),
           materialFair: {} };
@@ -6254,9 +6272,17 @@
           if (this.connected) this.receivePacket(packet, this.socket);
         });
       }
-      enterSession() {
+      enterSession(role = this.character()?.role) {
+        const id = P.num(role?.id);
+        if (id && (!this.sessionReady || id !== this.sessionRoleId)) {
+          this.sessionRoleId = id;
+          this.sessionGraceUntil = Date.now() + SESSION_GRACE_MS;
+        }
         this.sessionReady = true;
         this.authFailed = false;
+        this.clearBattleStarts();
+        this.lastCombatFrame = null;
+        this.resetPartyFrameWait(role);
         this.cache.activityStatus = {};
         this.cache.forgePreviews = {};
         this.resetPets(this.character()?.role?.id);
@@ -6268,6 +6294,7 @@
         this.fairRequests.clear();
         this.cache.arena = null;
         this.cache.arenaMatch = null;
+        this.arenaMatchSequence = 0;
         this.cache.trial = null;
         this.cache.rings = null;
         this.ringsCombatState = null;
@@ -6283,6 +6310,62 @@
         this.cache.pets = null;
         this.cache.petHall = Object.create(null);
         this.petListRequired = false;
+      }
+      clearBattleStarts(roleId, mapId) {
+        const pendingStarts = this.pendingBattleStarts || (this.pendingBattleStarts = new Map());
+        if (roleId == null) {
+          pendingStarts.clear();
+          return;
+        }
+        for (const [key, pending] of pendingStarts)
+          if (pending.roleId === P.num(roleId) && (mapId == null || pending.mapId === P.num(mapId)))
+            pendingStarts.delete(key);
+      }
+      pendingBattleStart(roleId, mapId, now = Date.now()) {
+        const pendingStarts = this.pendingBattleStarts || (this.pendingBattleStarts = new Map());
+        for (const [key, pending] of pendingStarts)
+          if (now >= pending.deadline) pendingStarts.delete(key);
+        return pendingStarts.get(P.num(roleId) + ':' + P.num(mapId)) || null;
+      }
+      sendBattleStart(mapId, send) {
+        const role = this.character()?.role, roleId = P.num(role?.id), targetMapId = P.num(mapId ?? role?.mapId);
+        if (!roleId || !targetMapId) return false;
+        const now = Date.now();
+        if (this.pendingBattleStart(roleId, targetMapId, now)) {
+          this.battleStartReason = '等待进入战斗';
+          return false;
+        }
+        const sent = send();
+        if (sent === false) return false;
+        const pendingStarts = this.pendingBattleStarts || (this.pendingBattleStarts = new Map());
+        pendingStarts.set(roleId + ':' + targetMapId, {
+          roleId, mapId: targetMapId, deadline: now + BATTLE_START_RETRY_MS,
+        });
+        this.battleStartReason = '等待进入战斗';
+        return true;
+      }
+      resetPartyFrameWait(role) {
+        const roleId = P.num(role?.id), mapId = P.num(role?.mapId);
+        if (!roleId || !P.PARTY_MAP_IDS.includes(mapId)) {
+          this.partyFrameWait = null;
+          return;
+        }
+        this.partyFrameWait = {
+          roleId,
+          mapId,
+          startedAt: Date.now(),
+          sawFrame: false,
+          baseline: host.page.battleFrame?.(),
+        };
+      }
+      partyFramePending(roleId, mapId, now = Date.now()) {
+        const wait = this.partyFrameWait;
+        if (!wait || wait.roleId !== P.num(roleId) || wait.mapId !== P.num(mapId) ||
+            wait.sawFrame || now >= wait.startedAt + 5000) return false;
+        const frame = host.page.battleFrame?.(), baseline = wait.baseline;
+        wait.sawFrame = !!frame && (!baseline || frame.sessionId !== baseline.sessionId ||
+          frame.sequence !== baseline.sequence || frame.receivedAt > baseline.receivedAt);
+        return !wait.sawFrame;
       }
       syncRingsCombatRole(roleId) {
         if (this.ringsCombatRole !== roleId) this.ringsCombatState = null;
@@ -6323,6 +6406,20 @@
         if (!first && (!hall?.hasMore || data.page !== hall.pages + 1)) return;
         this.cache.petHall[waiter.petId] = { at: first ? Date.now() : hall.at, pages: data.page,
           hasMore: data.hasMore, listings: (first ? [] : hall.listings).concat(copy(data.listings)) };
+      }
+      recordArenaMatch(match) {
+        if (!match?.matchId) return;
+        const current = this.cache.arenaMatch;
+        if (!match.active && current?.matchId !== match.matchId) return;
+        if (current?.matchId !== match.matchId) this.arenaMatchSequence = 0;
+        const sequence = this.arenaMatchSequence ?? current?.combat?.sequence ?? 0;
+        if (match.combat && match.combat.sequence <= sequence) return;
+        if (match.combat) this.arenaMatchSequence = match.combat.sequence;
+        this.cache.arenaMatch = {
+          ...copy(match),
+          ...(!match.combat && current?.combat ? { combat: current.combat } : {}),
+          at: Date.now(),
+        };
       }
       clearInvasion(roleId = null) {
         this.cache.invasion = null;
@@ -6365,6 +6462,8 @@
         }
       }
       attach(socket, adopted = false) {
+        if (this.socket !== socket) this.clearBattleStarts();
+        if (this.socket !== socket) this.partyFrameWait = null;
         if (this.socket !== socket) this.marketPages?.cancelPending();
         this.socket = socket;
         this.adopted = adopted;
@@ -6406,6 +6505,8 @@
           this.marketPages?.cancelPending();
           this.sessionReady = false;
           this.lastClose = Date.now();
+          this.clearBattleStarts();
+          this.partyFrameWait = null;
           for (const waiter of this.pendingWaiters())
             this.rejectWaiter(waiter, new Error('连接中断，已发动作等待新角色快照核对'));
           this.onDisconnect();
@@ -6421,6 +6522,22 @@
           if (typeof packet.type === 'string') this.receivePacket(packet, socket);
         });
       }
+      // The host brackets its own compact sale reducer so stats see only a balance change the store accepted.
+      trackCompactSale(packet, apply) {
+        const sale = packet.type === 'SHOP_SELL_RESPONSE' && packet.success && packet.data?.removedEquipment
+          ? packet.data : null;
+        const c = sale && this.character();
+        if (!c?.role || String(c.role.id) !== sale.roleId ||
+            c.viewVersion !== sale.baseVersion || !(sale.viewVersion > c.viewVersion)) return apply();
+
+        const before = Number(c.role.money ?? c.role.moneyCopper);
+        const result = apply();
+        const after = Number(c.role?.money ?? c.role?.moneyCopper);
+        if (c.viewVersion === sale.viewVersion && String(c.role?.id) === sale.roleId &&
+            Number.isFinite(before) && Number.isFinite(after))
+          this.recordStats?.(packet, { before, after });
+        return result;
+      }
       // Every packet of the main socket, and the lanes' packets with battle deltas rebuilt into COMBAT_STATE frames.
       receivePacket(packet, socket) {
         this.lastMessage = Date.now();
@@ -6431,14 +6548,29 @@
         if (type === 'QINHUANG_RESPONSE' && packet.success && packet.data?.action === 'BROWSE')
           this.cache.qinhuang = { parties: copy(P.array(packet.data.parties)), at: Date.now() };
         if (type === 'COMBAT_STATE') {
-          const roleId = P.num(this.character()?.role?.id);
+          const role = this.character()?.role, roleId = P.num(role?.id),
+            packetRoleId = packet.data?.roleId ?? packet.data?.player?.roleId,
+            members = P.array(packet.data?.partyMembers),
+            ownFrame = (packetRoleId == null || P.num(packetRoleId) === roleId) &&
+              (!members.length || members.some((member) => P.num(member?.roleId) === roleId));
           this.syncTargetRole(roleId);
           const stage = packet.data?.stage, previous = this.lastCombatFrame;
+          const mapId = P.num(packet.data?.mapId ?? role?.mapId);
+          if (packet.success !== false && ownFrame && typeof stage === 'string') {
+            const wait = this.partyFrameWait;
+            if (wait?.roleId === roleId && wait.mapId === mapId) wait.sawFrame = true;
+            if (stage !== 'idle') this.clearBattleStarts(roleId, mapId);
+          }
           if (host.page.battleMenuToggle && packet.success !== false && typeof stage === 'string') {
             if (stage === 'idle' || previous?.roleId !== roleId || this.lastMessage - previous.at >= BATTLE_FRAME_FRESH_MS)
               this.warnedBattleMismatch = false;
             this.lastCombatFrame = { roleId, stage, at: this.lastMessage };
           }
+        }
+        if (type === 'COMBAT_ERROR') {
+          const roleId = packet.data?.roleId ?? packet.roleId ?? this.character()?.role?.id,
+            mapId = packet.data?.mapId ?? packet.mapId ?? this.character()?.role?.mapId;
+          this.clearBattleStarts(roleId, mapId);
         }
         if (type === 'COMBAT_STATE' && (this.cache.rings?.rings?.run ||
             P.RINGS_MAP_IDS.includes(P.num(this.character()?.role?.mapId)))) {
@@ -6474,7 +6606,7 @@
           this.authFailed = true;
           this.sessionReady = false;
         }
-        if (type === 'ENTER_GAME_RESPONSE' && packet.success && packet.data?.role?.id) this.enterSession();
+        if (type === 'ENTER_GAME_RESPONSE' && packet.success && packet.data?.role?.id) this.enterSession(packet.data.role);
         if (type === 'GET_PLAYER_INFO_RESPONSE' && packet.success && packet.data?.role?.id) {
           const data = packet.data, role = data.role,
             entries = this.cache.viewedPlayers || (this.cache.viewedPlayers = new Map()), id = P.num(role.id);
@@ -6523,6 +6655,13 @@
           (this.cache.activityStamp || (this.cache.activityStamp = {})).wushuang = Date.now();
         }
         const data = packet.data;
+        if (type === 'SYSTEM_MSG' && data?.notificationId) {
+          this.syncPetRole(this.character()?.role?.id);
+          if (data.state && typeof data.state === 'object' && !Array.isArray(data.state)) {
+            this.cache.pets = { state: copy(data.state), at: Date.now() };
+            this.petListRequired = false;
+          } else this.petListRequired = true;
+        }
         if (type === 'XIAOXIAO_RESPONSE' && packet.success && data?.board?.page === 0) {
           this.syncInvasionRole(this.character()?.role?.id);
           this.cache.invasion = { board: copy(data.board), at: Date.now() };
@@ -6579,9 +6718,9 @@
           if (data.action === 'open' && data.token)
             Object.assign(arena, { token: data.token, tokenAt: Date.now() });
         }
-        const match = type === 'ARENA_STATE' ? data :
-          type === 'ARENA_RESPONSE' && data?.action === 'challenge' ? data.battle : null;
-        if (match) this.cache.arenaMatch = { ...copy(match), at: Date.now() };
+        const match = type === 'ARENA_STATE' && packet.success ? data :
+          type === 'ARENA_RESPONSE' && packet.success ? data?.battle : null;
+        if (match) this.recordArenaMatch(match);
         if (type === 'TRIAL_RESPONSE' && data?.trial) {
           const trial = data.trial, at = Date.now(), role = this.character()?.role?.id;
           const ended = this.cache.trial?.trial?.run && trial.run === null;
@@ -6598,7 +6737,14 @@
         }
         this.packetTypes.push({ type, time: this.lastMessage });
         this.packetTypes = this.packetTypes.slice(-40);
-        const pending = this.pendingWaiters(), waiter = pending.find((w) => matchesResponse(w, packet));
+        const pending = this.pendingWaiters();
+        const soleSaleOwner = type === 'SHOP_SELL_RESPONSE' ? () => {
+          const current = [...this.pendingWaiters(), ...(this.lateWaiters || [])]
+            .filter((candidate) => candidate.socket === socket && candidate.responseType === 'SHOP_SELL_RESPONSE' &&
+              (candidate.lateUntil == null || Date.now() < candidate.lateUntil));
+          return current.length === 1;
+        } : () => false;
+        const waiter = pending.find((w) => matchesResponse(w, packet, soleSaleOwner()));
         if (type === 'PET_RESPONSE') this.recordPetResponse(packet, waiter);
         const answered = !!waiter;
         if (answered) waiter.answered = true;
@@ -6606,7 +6752,7 @@
           if (Date.now() >= late.lateUntil) {
             this.lateWaiters.delete(late);
             clearTimeout(late.lateTimer);
-          } else if (!answered && late.socket === socket && matchesResponse(late, packet)) {
+          } else if (!answered && late.socket === socket && matchesResponse(late, packet, soleSaleOwner())) {
             this.lateWaiters.delete(late);
             clearTimeout(late.lateTimer);
             late.answered = true;
@@ -6623,7 +6769,8 @@
               unattributed ? '服务器返回错误“' + message + '”，无法确定对应哪个查询' :
                 current.label + '：等待响应时服务器提示“' + message + '”', type), { serverMessage: message }));
           }
-        this.recordStats?.(packet);
+        if (!(type === 'SHOP_SELL_RESPONSE' && packet.data?.removedEquipment))
+          this.recordStats?.(packet);
         this.filler?.response(packet);
         const manual = this.manualResponse;
         if (manual && manual.type === type) {
@@ -6635,7 +6782,7 @@
             this.syncState(packet);
             this.onMessage(type, packet);
           } catch (error) {
-            if (waiter && this.hasWaiter(waiter) && matchesResponse(waiter, packet))
+            if (waiter && this.hasWaiter(waiter) && matchesResponse(waiter, packet, soleSaleOwner()))
               this.rejectWaiter(
                 waiter,
                 this.requestError(
@@ -6651,7 +6798,7 @@
             else this.log('页面状态更新异常：' + safeMessage(error.message), 'warning');
             return;
           }
-          if (waiter && this.hasWaiter(waiter) && matchesResponse(waiter, packet)) {
+          if (waiter && this.hasWaiter(waiter) && matchesResponse(waiter, packet, soleSaleOwner())) {
             if (waiter.interference)
               this.rejectWaiter(
                 waiter,
@@ -6705,7 +6852,13 @@
         return battle;
       }
       setBattle(start) {
-        if (!start || !host.page.battleMenuToggle) return host.page.setBattle(this, start);
+        if (!start) return host.page.setBattle(this, start);
+        if (!host.page.battleMenuToggle) {
+          this.battleStartReason = null;
+          if (this.battle().stage !== 'idle') return true;
+          const role = this.character()?.role;
+          return this.sendBattleStart(role?.mapId, () => host.page.setBattle(this, start));
+        }
         this.battleStartReason = null;
         const battle = this.battle();
         if (battle.stage !== 'idle') {
@@ -6870,7 +7023,8 @@
           qinhuang: this.cache.qinhuang || null,
           ringsDirty: this.ringsEpoch !== this.ringsConfirmed,
           ringsDirtyAt: this.ringsDirtyAt ?? null,
-          combatPower: c.combatPower,
+          upgradeExp: c.upgradeExp,
+          combatPower: r.combatPower ?? 0,
           warehouseEquipCount: Array.isArray(c.warehouseEquips) ? c.warehouseEquips.length : 0,
           warehouseEquips: copy(c.warehouseEquips) || [],
           warehouseItems: copy(c.warehouseItems) || [],
@@ -6982,8 +7136,17 @@
         if ((!query && this.waiter) || this.responsePending(action))
           return Promise.reject(new Error('上一个动作尚未完成'));
         if (action.type === 'COMBAT_START') {
-          this.socket.send(JSON.stringify({ type: action.type, payload: {} }));
-          return Promise.resolve({ success: true });
+          if (host.page.battleMenuToggle) {
+            this.socket.send(JSON.stringify({ type: action.type, payload: {} }));
+            return Promise.resolve({ success: true });
+          }
+          return Promise.resolve({
+            success: true,
+            deferred: !this.sendBattleStart(action.payload?.mapId, () => {
+              this.socket.send(JSON.stringify({ type: action.type, payload: action.payload || {} }));
+              return true;
+            }),
+          });
         }
         if (action.type === 'UPDATE_SETTINGS') {
           const c = this.character();
@@ -7016,9 +7179,10 @@
             label: action.label || action.type,
             responseType: responseType(action),
             requestId: action.payload?.requestId,
+            roleId: this.sessionRoleId || (action.type === 'RINGS_COMMAND' ? this.character()?.role?.id : undefined),
             ...(action.type === 'PET_COMMAND' && { petAction: action.payload.action, petId: action.payload.petId,
               page: action.payload.page, petSession: this.cache.petHall }),
-            ...(action.type === 'RINGS_COMMAND' && { ringsAction: action.payload.action, roleId: this.character()?.role?.id }),
+            ...(action.type === 'RINGS_COMMAND' && { ringsAction: action.payload.action }),
             key: responseKey(action),
             petHatch: action.petHatch,
             doubleExp: action.doubleExp,
@@ -7127,6 +7291,11 @@
       }
       loadRoleData(role, previous) {
         this.bridge?.syncTargetRole?.(role);
+        if (previous) {
+          this.responseTimeouts = [];
+          this.timeoutReloadNoticeAt = null;
+        }
+        if (this.adaptiveTimeoutRole !== role) this.loadAdaptiveTimeout(role, Date.now());
         if (!this.logStore) return;
         if (previous || this.provisionalResume) this.loadPauseAndReloads(role);
         else writeStorage(taggedKey('lastPause', role), this.lastPause);
@@ -7176,6 +7345,7 @@
         this.logWriteAt = Date.now();
         this.logEpoch = 0;
         this.loadPauseAndReloads(this.roleHint);
+        this.loadAdaptiveTimeout(this.roleHint, Date.now());
         this.busy = false;
         this.action = null;
         this.arenaCloseUntil = 0;
@@ -7197,15 +7367,15 @@
         this.bridge.onMessage = (type, packet) => this.received(type, packet);
         this.bridge.onTowerEnd = () => this.towerEnded();
         this.bridge.onLateResponse = (waiter, packet, elapsedMs) => this.lateResponse(waiter, packet, elapsedMs);
-        this.bridge.recordStats = (packet) => {
-          const own = this.bridge.character()?.role,
+        this.bridge.recordStats = (packet, saleBalance) => {
+          const character = this.bridge.character(), own = character?.role,
             sent = packet.data?.roleInfo?.role || packet.data?.role,
             role = sent && (!own || sent.id === own.id) ? sent : own;
           this.ensureStats(role?.id);
           if (!role || !this.stats) return;
           let settings = packet.type === 'COMBAT_REWARD' ? role.settings || {} : {};
           try { if (typeof settings === 'string') settings = JSON.parse(settings); } catch { settings = {}; }
-          this.stats.record(packet, { roleId: role.id, mapId: role.mapId,
+          this.stats.record(packet, { roleId: role.id, mapId: role.mapId, saleBalance, viewVersion: character?.viewVersion,
             doubleExp: settings.doubleExp?.buffExpireTime > Date.now(),
             potionPrice: (name) => Number(arraySafe(this.bridge.cache.potions).find((p) => p.name === name)?.price) || 0 });
         };
@@ -7752,7 +7922,7 @@
         if (role !== roleTag(this)) return this.exportLogs();
         return P.logText(P.logPrune([...pending, ...entries], this.prefs.logs.keepDays));
       }
-      ledgerKey(date = day()) {
+      ledgerKey(date = gameDay()) {
         return PREFIX + ':ledger:' + this.roleId + ':' + date;
       }
       ringsDaily(r, roleId = this.roleId) {
@@ -7764,6 +7934,11 @@
       }
       // 秦皇地宫 with 自动组队 (P.partyPlan): one party step instead of a lone battle. True when the step took this tick.
       async partyTurn(s, runtime, now) {
+        if (this.prefs.battle?.party && this.bridge.partyFramePending?.(s.role?.id, s.role?.mapId, now)) {
+          this.reason = '等待秦皇地宫战斗状态';
+          this.paint();
+          return true;
+        }
         const a = P.partyPlan(s, this.prefs, now, { stage: runtime.stage, members: P.array(runtime.party).length,
           blocked: (key) => (this.suppressed.get(key) || 0) > now });
         if (!a || (this.suppressed.get(a.key) || 0) > now) return false;
@@ -7801,7 +7976,7 @@
         this.saveLedger();
       }
       invasionResult(a, before, result) {
-        if (this.ledger.day !== day()) this.setRole(this.roleId);
+        if (this.ledger.day !== gameDay()) this.setRole(this.roleId);
         const { action, runId, teamId } = a.payload, daily = this.invasionDaily();
         const visit = this.invasionVisit, data = result.data || {};
         if (!result.success) {
@@ -7928,18 +8103,17 @@
       }
       setRole(id) {
         this.ensureGearState(id);
-        if (this.roleId !== id || this.ledger?.day !== day()) {
+        if (this.roleId !== id || this.ledger?.day !== gameDay()) {
           if (this.roleId !== id) {
             this.invasionAwaitPush = false;
             this.invasionVisit = null;
             this.lockedNoticeKeys = new Set();
           }
           this.roleId = id;
-          // Recruiting teams and two-hour rounds can span local midnight.
-          const yesterday = new Date();
-          yesterday.setDate(yesterday.getDate() - 1);
-          this.invasionPriorRefused = readStorage(this.ledgerKey(day(yesterday)), null)?.invasion?.refused;
-          this.ledger = P.normalizeLedger(readStorage(this.ledgerKey(), null), day());
+          // Recruiting teams and two-hour rounds can span game midnight.
+          const yesterday = new Date(Date.now() - 24 * 60 * 60 * 1000);
+          this.invasionPriorRefused = readStorage(this.ledgerKey(gameDay(yesterday)), null)?.invasion?.refused;
+          this.ledger = P.normalizeLedger(readStorage(this.ledgerKey(), null), gameDay());
           this.saveLedger();
           this.activity = null;
           this.suppressed.clear();
@@ -8026,9 +8200,19 @@
         this.log(reason, 'warning');
       }
       pauseForTimeout(reason) {
-        if (!this.enabled) return;
+        if (!this.enabled || this.reloading) return;
         const { autoReload, enabled: recover } = this.prefs.reconnect;
-        if (autoReload && this.reloadWithinLimit(Date.now(), reason + '；刷新页面后继续托管')) return;
+        if (autoReload) {
+          const now = Date.now(), latest = Math.max(-Infinity, ...arraySafe(this.reloads).filter(Number.isFinite));
+          if (now - latest < TIMEOUT_RELOAD_BACKOFF_MS) {
+            if (this.timeoutReloadNoticeAt !== latest) {
+              this.timeoutReloadNoticeAt = latest;
+              this.log('刚刷新过，继续托管，等服务器恢复', 'warning');
+            }
+            return;
+          }
+          if (this.reloadWithinLimit(now, reason + '；刷新页面后继续托管')) return;
+        }
         // With the hour's reloads spent the autopilot goes on: an uncertain result is re-read every 30 s, and the
         // next timeout after a reload frees up reloads.
         if (autoReload && recover) {
@@ -8038,16 +8222,49 @@
         this.pause(reason + (autoReload ? '；本小时自动刷新次数已用完' : '') + '；请检查网络或游戏服务器后重新开始');
         this.timeoutPause = this.lastPause;
       }
-      responseTimeout(now = Date.now()) {
-        if (this.adaptiveUntil && now >= this.adaptiveUntil) {
-          const changed = this.adaptiveTimeoutMs > this.prefs.requestTimeoutMs;
-          this.adaptiveTimeoutMs = 0;
-          this.adaptiveUntil = 0;
-          if (changed) this.log('服务器回应恢复正常，等待时间恢复为 ' + this.prefs.requestTimeoutMs / 1000 + ' 秒');
+      loadAdaptiveTimeout(role, now) {
+        this.adaptiveTimeoutRole = role;
+        const key = taggedKey('adaptiveTimeout', role), saved = role ? readStorage(key, null) : null;
+        this.adaptiveTimeout = Number.isFinite(saved?.ms) && saved.ms > 0 &&
+          Number.isFinite(saved.until) && saved.until > now ? saved : null;
+        if (saved && !this.adaptiveTimeout && !storageBlocked) {
+          try { host.storage.removeItem(key); } catch {}
         }
-        return Math.max(this.prefs.requestTimeoutMs, this.adaptiveTimeoutMs || 0);
+      }
+      responseTimeout(now = Date.now()) {
+        const role = this.bridge?.sessionRoleId || roleTag(this),
+          base = Math.max(this.prefs.requestTimeoutMs, now < this.bridge?.sessionGraceUntil ? GRACE_TIMEOUT_MS : 0);
+        if ((this.adaptiveTimeoutRole || 0) !== role) this.loadAdaptiveTimeout(role, now);
+        if (this.adaptiveTimeout && now >= this.adaptiveTimeout.until) {
+          const previous = this.adaptiveTimeout.ms;
+          this.loadAdaptiveTimeout(role, now);
+          if (previous > base && !this.adaptiveTimeout)
+            this.log('服务器回应恢复正常，等待时间恢复为 ' + base / 1000 + ' 秒');
+        }
+        return Math.max(base, this.adaptiveTimeout?.ms || 0);
+      }
+      responseTimeoutEvents() {
+        // Keep each waiter so a late reply clears only its own timeout. Count bursts by send time, even if deadlines differ.
+        const sent = (this.responseTimeouts || []).map((entry) => entry.sentAt).sort((a, b) => a - b);
+        let count = 0, burst = -Infinity;
+        for (const at of sent) {
+          if (at - burst < TIMEOUT_BURST_MS) continue;
+          burst = at;
+          count++;
+        }
+        return count;
+      }
+      recordResponseTimeout(error, now) {
+        const waiter = error.waiter;
+        if (now < this.bridge?.sessionGraceUntil || waiter?.answered ||
+            (waiter?.roleId && waiter.roleId !== (this.bridge.sessionRoleId || roleTag(this)))) return false;
+        this.responseTimeouts = (this.responseTimeouts || []).filter((entry) => now - entry.at < TIMEOUT_WINDOW_MS);
+        this.responseTimeouts.push({ at: now, sentAt: waiter?.started ?? now - (error.elapsedMs ?? 0), waiter: waiter || error });
+        return this.responseTimeoutEvents() >= 3;
       }
       lateResponse(waiter, packet, elapsedMs) {
+        const role = this.bridge?.sessionRoleId || roleTag(this);
+        if (waiter.roleId && role && waiter.roleId !== role) return;
         const now = Date.now(), previous = this.responseTimeout(now);
         if (waiter.ringsAction === 'enter' && waiter.roleId === this.roleId &&
             packet.success && packet.data?.rings?.run) {
@@ -8055,22 +8272,24 @@
           this.bridge.invalidateRings();
         }
         this.responseTimeouts = (this.responseTimeouts || []).filter((entry) =>
-          entry.waiter !== waiter && now - entry.at < 600000);
-        this.lateAnswers = [...(this.lateAnswers || []).filter((at) => now - at < 600000), now];
-        this.adaptiveTimeoutMs = Math.max(this.prefs.requestTimeoutMs, Math.min(60000, 2 * elapsedMs));
-        this.adaptiveUntil = now + 600000;
-        if (this.adaptiveTimeoutMs !== previous)
-          this.log('服务器回应变慢，等待时间暂时放宽到 ' + this.adaptiveTimeoutMs / 1000 + ' 秒', 'info');
+          entry.waiter !== waiter && now - entry.at < TIMEOUT_WINDOW_MS);
+        this.lateAnswers = [...(this.lateAnswers || []).filter((at) => now - at < TIMEOUT_WINDOW_MS), now];
+        this.adaptiveTimeout = { ms: Math.max(this.prefs.requestTimeoutMs, Math.min(60000, 2 * elapsedMs)),
+          until: now + TIMEOUT_WINDOW_MS };
+        if (role) writeStorage(taggedKey('adaptiveTimeout', role), this.adaptiveTimeout);
+        const timeout = this.responseTimeout(now);
+        if (timeout !== previous)
+          this.log('服务器回应变慢，等待时间暂时放宽到 ' + timeout / 1000 + ' 秒', 'info');
         this.log(waiter.label + '：服务器迟到的回应已收到（' + Math.round(elapsedMs / 1000) + ' 秒）', 'info');
         if (this.timeoutPause && this.lastPause === this.timeoutPause && !this.enabled &&
-            !this.lastPause.byUser && now - this.lastPause.at <= 15000 && this.responseTimeouts.length < 3) {
+            !this.lastPause.byUser && now - this.lastPause.at <= 15000 && this.responseTimeoutEvents() < 3) {
           this.timeoutResume = this.timeoutPause;
           this.resumeAfterLateResponse();
         }
       }
       resumeAfterLateResponse() {
         if (!this.timeoutResume || this.timeoutResume !== this.lastPause || this.enabled || this.busy ||
-            this.lastPause.byUser || this.responseTimeouts.length >= 3) return;
+            this.lastPause.byUser || this.responseTimeoutEvents() >= 3) return;
         this.log('迟到的回应已收到，继续托管');
         this.start().catch((e) => this.pause(e.message));
       }
@@ -8123,7 +8342,7 @@
       status() {
         const s = this.bridge.state(),
           battle = this.bridge.battle(),
-          today = day(),
+          today = gameDay(),
           roleId = P.num(s?.role?.id);
         const sourceLedger = roleId
           ? this.roleId === roleId && this.ledger?.day === today
@@ -8353,8 +8572,8 @@
       }
       tradeData(role) {
         const saved = role ? readTagged('tradeData', role, null) : null;
-        return { progress: saved?.progress || {}, daily: saved?.daily?.day === day() ? saved.daily :
-          { day: day(), income: {}, spent: {} } };
+        return { progress: saved?.progress || {}, daily: saved?.daily?.day === gameDay() ? saved.daily :
+          { day: gameDay(), income: {}, spent: {} } };
       }
       resetTradeProgress(id) {
         const role = P.num(this.bridge.state()?.role?.id);
@@ -8551,6 +8770,14 @@
       }
       async execute(a, queryBatch = null) {
         if (this.reloading) return;
+        if (a.type === 'COMBAT_START') {
+          const role = this.bridge.state()?.role;
+          if (this.bridge.pendingBattleStart?.(role?.id, a.payload?.mapId ?? role?.mapId)) {
+            this.reason = '等待进入战斗';
+            this.paint();
+            return;
+          }
+        }
         if (!this.acquireLease()) {
           this.reason = '此角色已在另一标签页托管';
           return;
@@ -8659,6 +8886,11 @@
             }
           }
           const result = await this.bridge.request(a, this.responseTimeout());
+          if (a.type === 'COMBAT_START') {
+            this.reason = '等待进入战斗';
+            this.paint();
+            return;
+          }
           if (trade) { await this.tradeResult(a, before, result, buyFunds); return; }
           if (a.warehouseMove) {
             this.warehouseMoveResult(a, before, result.success ?? result.code === 200, result.message);
@@ -8826,6 +9058,10 @@
             this.suppress(a, 300000);
             return;
           }
+          const timedOut = e.code === 'RESPONSE_TIMEOUT', now = Date.now();
+          const timeoutPause = timedOut && (a.family !== 'rings' || a.readOnly) && this.recordResponseTimeout(e, now)
+            ? '服务器 10 分钟内 3 次没有回应（最近一次：' + a.label + '）'
+            : null;
           if (a.family === 'rings') {
             if (this.bridge.state()?.role.id !== before.role.id) return;
             if (e.code === 'SERVER_ERROR') this.ringsRefused(a, before.rings, safeMessage(e.serverMessage || e.message));
@@ -8833,6 +9069,7 @@
               if (a.ringsPotion) this.ringsPotionLast = null;
               this.log(safeMessage(e.message), 'warning');
               this.suppress(a, a.ringsPotion ? 5000 : 300000);
+              if (timeoutPause) this.pauseForTimeout(timeoutPause);
             }
             return;
           }
@@ -8842,13 +9079,6 @@
             else this.log('服务器返回错误，1 个查询稍后重试', 'warning');
             return;
           }
-          const timedOut = e.code === 'RESPONSE_TIMEOUT', now = Date.now();
-          if (timedOut)
-            this.responseTimeouts = [...(this.responseTimeouts || []).filter((entry) => now - entry.at < 600000),
-              ...(!e.waiter?.answered ? [{ at: now, waiter: e.waiter || e }] : [])];
-          const timeoutPause = timedOut && this.responseTimeouts.length >= 3
-            ? '服务器 10 分钟内 3 次没有回应（最近一次：' + a.label + '）'
-            : null;
           if (timedOut && a.readOnly && a.key !== 'reconcile-role') {
             this.log(a.label + '：服务器没有及时回应，稍后重试', 'warning');
             this.suppress(a, 300000);
@@ -9009,11 +9239,11 @@
       }
       async tick() {
         if (this.reloading) return;
-        if (this.adaptiveUntil) this.responseTimeout();
         const character = this.bridge?.character?.(), statsRole = character?.role;
         const id = P.num(statsRole?.id);
         if (id && this.roleId && id !== this.roleId) this.setRole(id);
         else observeRole(this, id);
+        if (this.adaptiveTimeout) this.responseTimeout();
         this.syncKeepAwake();
         this.ensureStats(statsRole?.id);
         if (statsRole) this.stats?.tick(statsRole.mapId);
@@ -9439,7 +9669,7 @@
     const arraySafe = (v) => (Array.isArray(v) ? v : []);
     return {
       Stats, MapRates, statsNumber, statsDuration, requestAllowed, matchesResponse, mergeTargets, Controller, Bridge, ALLOWED, PREFIX, readStorage, writeStorage, taggedKey, readTagged, saveConfigField, day, safeMessage, createTicker, createKeepAwake, createLogStore, createPaintScheduler, scoringState, copy,
-      useHost, memoryStorage, raw, storeField, arraySafe,
+      useHost, memoryStorage, raw, storeField, arraySafe, gameDay, day,
     };
   })();
   if (typeof module !== 'undefined' && module.exports) module.exports.TLRuntime = TLRuntime;
@@ -9663,6 +9893,12 @@
               const deliver = (message) => Reflect.apply(handler, this, [message]);
               let message = event;
               try { message = pages.receive(event, deliver); } catch {}
+              if (typeof message?.data === 'string' && message.data.includes('"SHOP_SELL_RESPONSE"')) {
+                let packet;
+                try { packet = JSON.parse(message.data); } catch {}
+                if (packet?.type === 'SHOP_SELL_RESPONSE')
+                  return pages.bridge.trackCompactSale(packet, () => deliver(message));
+              }
               if (message) return deliver(message);
             } : null;
             native?.set?.call(socket, wrapped);
@@ -14512,9 +14748,9 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
           step = (width - left - right) / Math.max(1, points.length - 1),
           low = Math.min(0, ...valid), high = Math.max(1, ...valid),
           x = (index) => left + index * step, y = (value) => bottom - (value - low) / (high - low) * (bottom - top),
-          date = new Date(end * 3600000).toDateString(),
+          date = TLPolicy.gameDay(end * 3600000),
           selected = (hour) => range === 'day24' || (range === 'previous' ? hour === end - 1 :
-            range === 'today' ? new Date(hour * 3600000).toDateString() === date :
+            range === 'today' ? TLPolicy.gameDay(hour * 3600000) === date :
               hour === end || ((stats.summary.hour?.wall ?? stats.summary.recent.wall) < 600000 && hour === end - 1));
         let svg = '<svg class="trend" viewBox="0 0 360 140" role="group" aria-label="近 24 小时收益曲线">';
         for (let i = 0; i < points.length; i++) {

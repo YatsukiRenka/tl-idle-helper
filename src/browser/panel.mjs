@@ -2658,9 +2658,9 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
           step = (width - left - right) / Math.max(1, points.length - 1),
           low = Math.min(0, ...valid), high = Math.max(1, ...valid),
           x = (index) => left + index * step, y = (value) => bottom - (value - low) / (high - low) * (bottom - top),
-          date = new Date(end * 3600000).toDateString(),
+          date = TLPolicy.gameDay(end * 3600000),
           selected = (hour) => range === 'day24' || (range === 'previous' ? hour === end - 1 :
-            range === 'today' ? new Date(hour * 3600000).toDateString() === date :
+            range === 'today' ? TLPolicy.gameDay(hour * 3600000) === date :
               hour === end || ((stats.summary.hour?.wall ?? stats.summary.recent.wall) < 600000 && hour === end - 1));
         let svg = '<svg class="trend" viewBox="0 0 360 140" role="group" aria-label="近 24 小时收益曲线">';
         for (let i = 0; i < points.length; i++) {

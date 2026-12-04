@@ -659,6 +659,7 @@ export class GameConnection extends EventTarget {
         this._sendOn(this.primary, 'GET_ARTIFACT_SKILLS', {});
         this._sendOn(this.primary, 'CHAT_HISTORY', {});
         this._sendOn(this.primary, 'SYSTEM_HISTORY', {});
+        if (entryMode === 'login') this._sendArenaSync();
         if (!entryMode) return;
         if (entryMode === 'reconnect') {
           this.rateLimitDelay = 0;
@@ -745,6 +746,10 @@ export class GameConnection extends EventTarget {
     if (!socket || socket.readyState !== this.WebSocketImpl.OPEN) return false;
     socket.send(JSON.stringify(this._prepareOutbound(type, payload)));
     return true;
+  }
+
+  _sendArenaSync() {
+    this._sendOn(this.primary, 'ARENA_COMMAND', { action: 'sync', requestId: randomUUID() });
   }
 
   _handlePrimaryClose(code) {
@@ -1074,6 +1079,7 @@ export class GameConnection extends EventTarget {
     this.recoveryCombatData = null;
     this._clearRecoveryTimers();
     this._resetPrimaryRetry();
+    this._sendArenaSync();
     this._setState('online', '已连接');
   }
 

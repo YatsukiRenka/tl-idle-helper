@@ -1,4 +1,9 @@
   const TLPolicy = (() => {
+    const GAME_DAY_OFFSET = 8 * 60 * 60 * 1000;
+    function gameDay(time = Date.now()) {
+      // Daily budgets follow the game's UTC+8 clock, regardless of host timezone.
+      return new Date(new Date(time).getTime() + GAME_DAY_OFFSET).toISOString().slice(0, 10);
+    }
     function conflictNotice(win) {
       if (!win.__TL_AUTOPILOT_INSTALLED__) return '';
       let detected = '可能是原版或衍生版';
@@ -321,7 +326,7 @@
     }
     // Storage keys a full export carries (key without the prefix). The settings of every role travel too: `config`
     // (shared settings and the role scope) and `config:<role>`.
-    const transferKey = key => !/^(?:(?:running|lastPause|reloads)(?::|$)|lease:|(?:updates|panel|role)$|keep-awake)/.test(key);
+    const transferKey = key => !/^(?:(?:running|lastPause|reloads|adaptiveTimeout)(?::|$)|lease:|(?:updates|panel|role)$|keep-awake)/.test(key);
     const transferRoleKey = key => /^config:\d+$/.test(key);
     const transferRoleId = value => {
       if (typeof value !== 'number' && typeof value !== 'string') return 0;
@@ -3271,7 +3276,7 @@
       const levelTmpls = s.levelTmpls instanceof Map
           ? [...s.levelTmpls.values()] : Object.values(s.levelTmpls || {}),
         tmpl = lookup(s.levelTmpls, level) || levelTmpls.find((t) => num(t.level) === level),
-        requiredExp = num(tmpl?.upgradeExp);
+        requiredExp = num(s.upgradeExp ?? tmpl?.upgradeExp);
       const availableExp = Math.max(0, currentExp - p.budget.expReserve);
       const result = {
         currentLevel: level,
@@ -4250,7 +4255,7 @@
         if (p.arena.enabled) {
           const rush = arenaRush(p, now);
           if (!board || now - arena.at >= (rush ? 30000 : p.arena.refreshMinutes * 60000) ||
-              board.date !== ledger.day) {
+              board.date !== gameDay(now)) {
             // Rank-based paging is unverified in the live game.
             const page = num(board?.ownRank) > 21 ? Math.floor((board.ownRank - 2) / 20) : 0;
             add(arenaAction('list', { page }, { readOnly: true, inBattle: true }));
@@ -5039,6 +5044,7 @@
       return [];
     }
     return {
+      gameDay,
       logFilter, logPrune, logSize, logText, logCutoff, logSummary, logCombine, logMissing, logTime,
       fillPicks, slotChoices, charmUsable, charmCompatible,
       WAREHOUSE_CAPACITY,

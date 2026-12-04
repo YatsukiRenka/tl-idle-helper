@@ -67,6 +67,9 @@ const DATA_SNAPSHOT_RESPONSE_TYPES = new Set([
   'SYNTHESIZE_COTTON_RESPONSE',
   'YANHOU_EXCHANGE_RESPONSE',
   'YANHOU_REROLL_RESPONSE',
+  'GEM_WORKSHOP_RESPONSE',
+  'GEM_TRANSFER_RESPONSE',
+  'YANHOU_BLOOD_JADE_RESPONSE',
 ]);
 
 const ROLE_INFO_ALWAYS_TYPES = new Set(['PET_RESPONSE', 'CREDIT_WITHDRAW_RESPONSE']);
@@ -568,7 +571,7 @@ function autoSaleSettings(role, override) {
 function matchingEquipmentForAutoSale(character, settings) {
   const equipped = character.equipments.filter((item) => item.isEquipped);
   return character.equipments.filter((item) =>
-    qualifiesForAutoSale(item, settings, character.gemInfos, equipped));
+    !item.isLocked && qualifiesForAutoSale(item, settings, character.gemInfos, equipped));
 }
 
 function snapshotMutableState(state, data) {
@@ -1024,9 +1027,13 @@ export class GameState {
     }
 
     if (type === 'MOUNT_RESPONSE') {
-      const role = data?.roleInfo?.role;
-      if (packet.success && role?.id != null && this.character.role && role.id === this.character.role.id) {
-        Object.assign(this.character.role, role);
+      const roleInfo = data?.roleInfo;
+      const role = roleInfo?.role;
+      const currentRole = this.character.role;
+      const sameRole = role?.id == null || role.id === currentRole?.id;
+      if (packet.success && currentRole && roleInfo && sameRole) {
+        if (role?.id != null) Object.assign(currentRole, role);
+        if (Array.isArray(roleInfo.bagItems)) this.character.bagItems = roleInfo.bagItems;
       }
       return undefined;
     }
@@ -1064,6 +1071,14 @@ export function createPage(state, connection) {
       return frame
         ? { stage: frame.stage, player: frame.player, party: frame.partyMembers || [], vm: null }
         : { stage: 'idle', player: null, party: [], vm: null };
+    },
+    battleFrame() {
+      const frame = state.latestBattleFrame;
+      if (!frame || typeof frame.stage !== 'string') return null;
+      const role = state.character.role, frameRoleId = frame.roleId ?? frame.player?.roleId;
+      if (frameRoleId != null && (role?.id == null || String(frameRoleId) !== String(role.id))) return null;
+      if (frame.mapId != null && (role?.mapId == null || String(frame.mapId) !== String(role.mapId))) return null;
+      return { sessionId: frame.sessionId, sequence: frame.sequence, receivedAt: state.battleReceivedAt };
     },
     setBattle(bridge, start) {
       const battle = this.battle(bridge);
