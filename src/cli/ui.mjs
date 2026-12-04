@@ -7,6 +7,7 @@ import { SocialScreen } from './screens/social.mjs';
 import { BagScreen } from './bag-screen.mjs';
 import { SkillsScreen } from './skills-screen.mjs';
 import { ShopScreen } from './shop-screen.mjs';
+import { WorkshopScreen } from './screens/workshop.mjs';
 import { AutopilotScreen } from './screens/autopilot.mjs';
 import { UiOverlay, configImportDisclosure, helpPageSize, helpRows } from './ui-overlays.mjs';
 import { displayWidth, formatLargeNumber, formatMoney, truncateDisplay } from './ui-format.mjs';
@@ -45,6 +46,7 @@ const SCREEN_COMPONENTS = Object.freeze({
   bag: BagScreen,
   skills: SkillsScreen,
   shop: ShopScreen,
+  workshop: WorkshopScreen,
   social: SocialScreen,
   autopilot: AutopilotScreen,
 });
@@ -187,18 +189,27 @@ function matchingEntries(entries, query) {
 }
 
 function configImportChoiceItems(preview) {
-  return (preview.rolePreviews || []).flatMap((entry) => {
-    const items = [];
+  const items = [];
+  if (preview.sharedSettings?.status === 'conflict')
+    items.push({ kind: 'shared', label: '所有角色共用的设置', fields: preview.sharedSettings.changes || [] });
+  if (preview.template?.status === 'conflict')
+    items.push({ kind: 'template', label: '所有角色共用的设置（未单独设置角色的模板）', fields: preview.template.changes || [] });
+  for (const entry of preview.rolePreviews || []) {
+    const roleItems = [];
     const settingsConflict = entry.settingsConflict ?? (entry.status === 'conflict' && entry.settings?.length > 0);
     const recordConflict = entry.recordConflict ?? entry.recordConflicts?.length > 0;
-    if (settingsConflict) items.push({ kind: 'settings', role: Number(entry.role), fields: entry.settings || [] });
-    if (recordConflict) items.push({ kind: 'records', role: Number(entry.role), fields: entry.recordConflicts || [] });
-    return items;
-  });
+    if (settingsConflict && !preview.sharedSettings)
+      roleItems.push({ kind: 'settings', role: Number(entry.role), fields: entry.settings || [] });
+    if (recordConflict) roleItems.push({ kind: 'records', role: Number(entry.role), fields: entry.recordConflicts || [] });
+    items.push(...roleItems);
+  }
+  return items;
 }
 
 function toggleConfigImportChoice(choices, item) {
-  const selected = choices[item.kind];
+  if (item.kind === 'shared' || item.kind === 'template')
+    return { ...choices, [item.kind]: !choices[item.kind] };
+  const selected = choices[item.kind] || [];
   const roleId = Number(item.role);
   return {
     ...choices,
@@ -436,6 +447,7 @@ export function ClientApp({
   const focus = useClientFocus(screen, roleId, overlay, openRowMenu);
   const scope = focus.context.cursorScope;
   const [actions, setActions] = React.useState(null);
+  const actionRegistry = React.useRef(new Map());
   const [dividers, setDividers] = React.useState({});
   const registerDividers = React.useCallback((positions) => setDividers((current) => {
     const previous = current[scope];
@@ -448,8 +460,15 @@ export function ClientApp({
   const [actionPositions, setActionPositions] = React.useState({});
   const buttonIndex = actionPositions[scope] || 0;
   const selectButton = (index) => setActionPositions((positions) => ({ ...positions, [scope]: index }));
-  const registerActions = React.useCallback((buttons, current) => {
-    setActions({ scope, buttons, current });
+  const registerActions = React.useCallback((owner, buttons, current) => {
+    if (buttons == null) actionRegistry.current.delete(owner);
+    else actionRegistry.current.set(owner, { owner, scope, buttons, current });
+    let active = null;
+    for (const registration of actionRegistry.current.values()) {
+      if (registration.scope === scope && (!active || registration.owner.order > active.owner.order))
+        active = registration;
+    }
+    setActions(active);
   }, [scope]);
   const screenButtons = React.useMemo(() => {
     if (actions?.scope !== scope) return [];
@@ -600,6 +619,11 @@ export function ClientApp({
     const targetRoleId = action.roleId ?? roleIdRef.current;
     const args = action.args || {};
     try {
+      const refusal = action.validateBeforeSend?.();
+      if (refusal) {
+        toast(refusal, 'warning');
+        return { ok: false, message: refusal };
+      }
       const result = action.kind === 'command'
         ? await onCommand(targetRoleId, action.name, args)
         : await onAction(targetRoleId, { name: action.name, args });
@@ -628,7 +652,7 @@ export function ClientApp({
     action.args ||= {};
     if (action.input) {
       setOverlay({ type: 'input', action, input: action.input,
-        value: String(action.input.initial ?? ''), error: '' });
+        value: String(action.input.initial ?? ''), replaceInitial: Boolean(action.input.replaceInitial), error: '' });
       return;
     }
     confirmOrSend(action);
@@ -641,6 +665,18 @@ export function ClientApp({
     if (descriptor.confirm) return confirmOrSend(descriptor);
     return sendAction(descriptor);
   }, [confirmOrSend, sendAction]);
+
+  const confirmConfigImportChoices = async (active) => {
+    const pending = { ...active, busy: true, error: '' };
+    setOverlay(pending);
+    const { path, previewHash } = active.action.args;
+    const preview = await requestCommand('previewConfigImport', { path, previewHash, choices: active.choices }, {
+      roleId: active.action.roleId, silent: true, keepOverlay: true,
+    });
+    if (overlayRef.current !== pending) return;
+    if (preview?.ok === false) setOverlay({ ...active, error: preview.message });
+    else setOverlay(configImportConfirmation({ ...active, preview }, roles));
+  };
 
   const beginConfigImport = React.useCallback((targetRoleId = roleIdRef.current) => {
     const target = roles.find((role) => String(role.account?.id) === String(targetRoleId));
@@ -697,8 +733,9 @@ export function ClientApp({
   const openHelp = React.useCallback(() => {
     closeOverlay();
     setOverlay({ type: 'help', screenLabel: SCREEN_TABS.find((tab) => tab.id === activeTab)?.label || '战斗',
-      actions: screenHints, rosterFocused: focus.context.focused === 'roster' });
-  }, [activeTab, closeOverlay, focus.context.focused, screenHints, setOverlay]);
+      actions: screenHints, rosterFocused: focus.context.focused === 'roster',
+      ...(activeTab === 'autopilot' ? { configImport: screenModel?.configImport || null } : {}) });
+  }, [activeTab, closeOverlay, focus.context.focused, screenHints, screenModel?.configImport, setOverlay]);
 
   const submitInput = React.useCallback(() => {
     const active = overlayRef.current;
@@ -978,11 +1015,13 @@ export function ClientApp({
       if (key.escape) {
         setOverlay({ type: 'configPreview', action: active.action, preview: active.preview,
           roleName: active.roleName, choices: active.choices });
+      } else if (active.busy) {
+        return true;
       } else if (active.focus === 'actions') {
         if (key.tab) setOverlay({ ...active, focus: 'list' });
         else if (key.leftArrow || key.rightArrow) setOverlay({ ...active, actionSelected: active.actionSelected ? 0 : 1 });
         else if (key.return) {
-          if (active.actionSelected === 0) setOverlay(configImportConfirmation(active, roles));
+          if (active.actionSelected === 0) void confirmConfigImportChoices(active);
           else setOverlay({ type: 'configPreview', action: active.action, preview: active.preview,
             roleName: active.roleName, choices: active.choices });
         }
@@ -1029,13 +1068,15 @@ export function ClientApp({
         return true;
       }
       if (key.backspace || key.delete) {
-        setOverlay({ ...active, value: active.value.slice(0, -1), error: '' });
+        setOverlay({ ...active, value: active.replaceInitial ? '' : active.value.slice(0, -1),
+          replaceInitial: false, error: '' });
         return true;
       }
       if (isPrintable(input)) {
         const maximum = active.input.maxLength ?? 1000;
-        if (active.value.length + input.length <= maximum) {
-          setOverlay({ ...active, value: active.value + input, error: '' });
+        const previous = active.replaceInitial ? '' : active.value;
+        if (previous.length + input.length <= maximum) {
+          setOverlay({ ...active, value: previous + input, replaceInitial: false, error: '' });
         }
       }
       return true;
@@ -1117,7 +1158,7 @@ export function ClientApp({
       }
     }
     if (activeOverlay) {
-      if (key.escape) closeOverlay();
+      if (key.escape && activeOverlay.type !== 'configChoices') closeOverlay();
       else if (activeOverlay.type === 'rowMenu') handleRowMenuKey(activeOverlay, input, key);
       else if (!key.ctrl && !key.meta) handleOverlayKey(input, key);
       return;
@@ -1167,7 +1208,7 @@ export function ClientApp({
     }
     const button = buttons.find((entry) => actionMatches(entry, input, key));
     if (button) {
-      runButton(button, toast, input);
+      if (input !== ' ' || !zoneHandler?.(input, key)) runButton(button, toast, input);
       return;
     }
     if (!zoneHandler?.(input, key) && !dispatchScreenInput(input, key) && input === '+') showAddAccount();
@@ -1190,8 +1231,9 @@ export function ClientApp({
 
     if (active.type === 'input') {
       const maximum = active.input.maxLength ?? 1000;
-      if (active.value.length + pasted.length <= maximum) {
-        setOverlay({ ...active, value: active.value + pasted, error: '' });
+      const previous = active.replaceInitial ? '' : active.value;
+      if (previous.length + pasted.length <= maximum) {
+        setOverlay({ ...active, value: previous + pasted, replaceInitial: false, error: '' });
       }
       return;
     }
@@ -1303,12 +1345,12 @@ export function ClientApp({
       } else if (index === 'cancel') {
         closeOverlay();
       }
-    } else if (active?.type === 'configChoices') {
+    } else if (active?.type === 'configChoices' && !active.busy) {
       if (typeof index === 'number') {
         setOverlay({ ...active, selected: index,
           choices: toggleConfigImportChoice(active.choices, active.items[index]) });
       } else if (index === 'continue') {
-        setOverlay(configImportConfirmation(active, roles));
+        void confirmConfigImportChoices(active);
       } else if (index === 'back') {
         setOverlay({ type: 'configPreview', action: active.action, preview: active.preview,
           roleName: active.roleName, choices: active.choices });
@@ -1323,7 +1365,8 @@ export function ClientApp({
     : !overlay && focus.context.focused === 'actions' && buttons[Math.min(buttonIndex, buttons.length - 1)]?.reason;
   const actionHint = !overlay && focus.context.focused === 'actions' && buttons.length
     ? '←/→ 选择操作 · Enter 执行' : '';
-  const status = truncateDisplay(normalizePaste(hover?.hint || refusal || actionHint), Math.max(1, topWidth - 12));
+  const status = truncateDisplay(normalizePaste(hover?.hint || refusal || actionHint || (overlay ? '' : focus.hint)),
+    Math.max(1, topWidth - 12));
   const roleWidth = Math.max(1, topWidth - (status ? displayWidth(status) + 2 : 0));
   const topLeft = truncateDisplay(topBarText(selectedRole, now, roleWidth), roleWidth);
   const topPadding = Math.max(1, columns - displayWidth(topLeft) - displayWidth(clock) - displayWidth(status));

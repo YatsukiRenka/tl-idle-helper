@@ -11,6 +11,7 @@ import { resolveHome } from '../node/home.mjs';
 import { LINUXDO_USERSCRIPT_URL, receiveLinuxDoLogin } from './linuxdo.mjs';
 import { createSupervisor, workerError } from './supervisor.mjs';
 import { normalizeConfigImportPath } from './config-import.mjs';
+import { configImportChoices, configImportIsIdentical, configImportReport } from '../node/config-import.mjs';
 import { spawnAccountWorker } from './worker-entry.mjs';
 import { runClient } from './client.mjs';
 import { configImportDisclosure } from './ui-overlays.mjs';
@@ -20,7 +21,7 @@ const cliVersion = typeof __TL_CLI_VERSION__ === 'undefined'
   : __TL_CLI_VERSION__;
 const sites = new Set(['tl', 'tl2', 'tl3']);
 const optionNames = ['help', 'version', 'site', 'username', 'name', 'yes', 'purge', 'autostart', 'relogin-after', 'linuxdo',
-  'no-browser', 'preview', 'overwrite-settings', 'overwrite-records'];
+  'no-browser', 'preview', 'keep-settings', 'overwrite-settings', 'overwrite-records'];
 
 export function helpText() {
   return `TL挂机助手 CLI ${cliVersion}
@@ -30,7 +31,7 @@ export function helpText() {
   tl accounts list
   tl accounts add [--site tl|tl2|tl3] [--username 账号] [--name 显示名] [--relogin-after 分钟]
   tl accounts add --linuxdo [--site tl|tl2|tl3] [--name 显示名] [--no-browser]
-  tl accounts import <名称|id> <file> [--preview] [--overwrite-settings 角色ID,...] [--overwrite-records 角色ID,...]
+  tl accounts import <名称|id> <file> [--preview] [--keep-settings | --overwrite-settings 角色ID,...] [--overwrite-records 角色ID,...]
   tl accounts set <名称|id> [--name 显示名] [--autostart on|off] [--relogin-after 分钟]
   tl accounts remove <名称|id> [--yes] [--purge]
   tl run [名称|id ...]
@@ -59,6 +60,7 @@ function parseCommandLine(args) {
         linuxdo: { type: 'boolean' },
         'no-browser': { type: 'boolean' },
         preview: { type: 'boolean' },
+        'keep-settings': { type: 'boolean' },
         'overwrite-settings': { type: 'string' },
         'overwrite-records': { type: 'string' },
       },
@@ -215,7 +217,7 @@ function accountLabel(account) {
 }
 
 function writeImportHint(io) {
-  io.stdout.write('可用 tl accounts import <名称> <文件> 导入网页版配置。\n');
+  io.stdout.write('可用 tl accounts import <名称> <文件> 导入网页版配置，默认采用文件设置；加 --keep-settings 保留自定义本地设置。\n');
 }
 
 function accountLine(account) {
@@ -365,21 +367,25 @@ function parseRoleChoiceOption(value, optionName) {
 
 function validateImportChoices(preview, choices) {
   const rolePreviews = new Map((preview.rolePreviews || []).map((entry) => [Number(entry.role), entry]));
-  for (const [kind, optionName, conflictField] of [
-    ['settings', '--overwrite-settings', 'settingsConflict'],
-    ['records', '--overwrite-records', 'recordConflict'],
-  ]) {
-    for (const role of choices[kind]) {
-      const entry = rolePreviews.get(role);
-      if (!entry || !entry[conflictField])
-        throw new Error(`${optionName} 角色 ${role} 在文件中没有对应冲突`);
-    }
+  for (const role of choices.settings) {
+    const entry = rolePreviews.get(role);
+    const sharedSettingsAvailable = preview.sourceSettingsScope === 'shared' &&
+      preview.targetSettingsAvailable === true;
+    if (!sharedSettingsAvailable && !entry?.settingsAvailable)
+      throw new Error(`--overwrite-settings 角色 ${role} 在文件中没有对应设置`);
+  }
+  for (const role of choices.records) {
+    if (!rolePreviews.get(role)?.recordConflict)
+      throw new Error(`--overwrite-records 角色 ${role} 在文件中没有对应冲突`);
   }
 }
 
 async function importAccountCommand(home, positionals, values, io, spawnImportWorker) {
-  rejectUnexpectedOptions(values, new Set(['preview', 'overwrite-settings', 'overwrite-records']));
-  if (positionals.length !== 2) throw new Error('用法：tl accounts import <名称|id> <file> [--preview] [--overwrite-settings 角色ID,...] [--overwrite-records 角色ID,...]');
+  rejectUnexpectedOptions(values, new Set(['preview', 'keep-settings', 'overwrite-settings', 'overwrite-records']));
+  const usage = '用法：tl accounts import <名称|id> <file> [--preview] [--keep-settings | --overwrite-settings 角色ID,...] [--overwrite-records 角色ID,...]';
+  if (positionals.length !== 2) throw new Error(usage);
+  if (values['keep-settings'] && values['overwrite-settings'] !== undefined)
+    throw new Error('--keep-settings 不能与 --overwrite-settings 同时使用');
   const [selector, rawFilePath] = positionals;
   const filePath = normalizeConfigImportPath(rawFilePath);
   const account = await findAccount(home, selector);
@@ -395,42 +401,50 @@ async function importAccountCommand(home, positionals, values, io, spawnImportWo
     settings: parseRoleChoiceOption(values['overwrite-settings'], '--overwrite-settings'),
     records: parseRoleChoiceOption(values['overwrite-records'], '--overwrite-records'),
   };
-  const hasChoices = requestedChoices.settings.length > 0 || requestedChoices.records.length > 0;
-  if (!values.preview && !hasChoices) {
-    const result = await runImportOnlyWorker(spawnImportWorker, account, home, {
-      file, choices: { settings: [], records: [] }, sourceFileName: path.basename(filePath),
-    });
-    if (result?.targetSettingsAvailable === false) io.stdout.write('文件未包含目标角色的设置，已保留本地设置。\n');
-    io.stdout.write(`${result?.reloading ? '已导入全量配置' : '已导入配置'}：${accountLabel(account)}\n`);
-    return;
-  }
-
+  const settingsMode = values['keep-settings'] ? 'keep'
+    : values['overwrite-settings'] !== undefined ? 'roles' : 'file';
   const preview = await runImportOnlyWorker(spawnImportWorker, account, home, {
-    file, previewOnly: true, sourceFileName: path.basename(filePath),
+    file, previewOnly: true, sourceFileName: path.basename(filePath), settingsMode,
+    settings: requestedChoices.settings, records: requestedChoices.records,
   });
+  if (preview.scopeMatches === false)
+    throw new Error(preview.scopeError || '请先加载目标游戏角色，再导入按角色保存的精简配置');
   const fullImport = preview.format === '全量配置';
-  if (!fullImport && (requestedChoices.settings.length || requestedChoices.records.length))
+  const hasRecordsOption = values['overwrite-records'] !== undefined;
+  if (!fullImport && (values['overwrite-settings'] !== undefined || hasRecordsOption))
     throw new Error('--overwrite-settings 和 --overwrite-records 仅适用于全量配置');
   validateImportChoices(preview, requestedChoices);
 
+  const choices = configImportChoices(preview, {
+    settingsMode, settings: requestedChoices.settings, records: requestedChoices.records,
+  });
+
   if (values.preview) {
-    const disclosure = configImportDisclosure(preview, path.basename(filePath), accountLabel(account), requestedChoices);
-    io.stdout.write(`${disclosure.lines.join('\n')}\n`);
+    const lines = configImportReport(preview, choices, {
+      future: true, settingsMode, settingsScope: preview.settingsScope,
+    });
+    if (configImportIsIdentical(preview) && !lines.some((line) => line.includes('文件与本地一致')))
+      lines.push('文件与本地一致，不会改动');
+    io.stdout.write(`${lines.join('\n')}\n`);
     return;
   }
 
-  if (requestedChoices.settings.length || requestedChoices.records.length) {
-    const disclosure = configImportDisclosure(preview, path.basename(filePath), accountLabel(account), requestedChoices);
-    io.stdout.write(`${disclosure.lines.join('\n')}\n`);
-  }
-
   const result = await runImportOnlyWorker(spawnImportWorker, account, home, {
-    file, choices: fullImport ? requestedChoices : undefined,
+    file,
+    settingsMode,
+    settings: requestedChoices.settings,
+    records: requestedChoices.records,
     sourceFileName: path.basename(filePath),
   });
-
-  if (result?.targetSettingsAvailable === false) io.stdout.write('文件未包含目标角色的设置，已保留本地设置。\n');
-  io.stdout.write(`${result?.reloading ? '已导入全量配置' : '已导入配置'}：${accountLabel(account)}\n`);
+  const report = Array.isArray(result?.report) ? result.report : [];
+  const reportHasNoWriteStatus = report.some((line) => /(?:不会改动|没有写入改动|没有改动)/.test(line));
+  if (report.length) io.stdout.write(`${report.join('\n')}\n`);
+  if (result?.identical === true) {
+    if (!reportHasNoWriteStatus && !report.some((line) => line.includes('文件与本地一致')))
+      io.stdout.write('文件与本地一致，没有改动\n');
+  } else if (result?.changed === false) {
+    if (!reportHasNoWriteStatus) io.stdout.write('没有写入改动。\n');
+  } else io.stdout.write(`已导入配置：${accountLabel(account)}。\n`);
 }
 
 async function accountsCommand(home, positionals, values, io, linuxDoLogin, spawnImportWorker) {

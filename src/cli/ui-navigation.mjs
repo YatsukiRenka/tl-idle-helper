@@ -13,6 +13,7 @@ function zoneLevel(id, primary) {
 
 export function useClientFocus(screen, roleId, overlay, openRowMenu) {
   const [zones, setZones] = React.useState([]);
+  const [hints, setHints] = React.useState({});
   const [preferred, setPreferred] = React.useState({ id: 'tabs', level: 'tabs' });
   const cursors = React.useRef(new Map());
   const register = React.useCallback((zone) => {
@@ -20,6 +21,15 @@ export function useClientFocus(screen, roleId, overlay, openRowMenu) {
     setZones((current) => [...current, entry]);
     return () => setZones((current) => current.filter((value) => value !== entry));
   }, [screen]);
+  const registerHint = React.useCallback((id, hint) => {
+    if (!hint) return;
+    setHints((current) => ({ ...current, [id]: hint }));
+    return () => setHints((current) => {
+      const next = { ...current };
+      delete next[id];
+      return next;
+    });
+  }, []);
   const currentZones = zones.filter((zone) => zone.screen === screen).sort((a, b) => a.order - b.order);
   const registered = React.useRef(currentZones);
   registered.current = currentZones;
@@ -72,7 +82,7 @@ export function useClientFocus(screen, roleId, overlay, openRowMenu) {
     if (parent) requestFocus(parent.id);
   };
   const context = {
-    register, requestFocus, focused: focused?.id || 'tabs', cursors: cursors.current,
+    register, registerHint, requestFocus, focused: focused?.id || 'tabs', cursors: cursors.current,
     staticZones: new Set(currentZones.filter((zone) => zone.staticPanel).map((zone) => zone.id)),
     cursorScope: JSON.stringify([roleId, screen]), overlay: Boolean(overlay), openRowMenu,
   };
@@ -87,7 +97,7 @@ export function useClientFocus(screen, roleId, overlay, openRowMenu) {
     }
     subtabs?.handler.current?.(input, key);
   };
-  return { context, focused, changeZone, moveVertical, moveUpLevel, handleSibling };
+  return { context, focused, hint: hints[focused?.id], changeZone, moveVertical, moveUpLevel, handleSibling };
 }
 
 function keysFor(key = '') {

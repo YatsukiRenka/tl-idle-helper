@@ -843,8 +843,10 @@ export class GameState {
   rewardSaleCandidates() {
     const settings = autoSaleSettings(this.character.role);
     if (!settings.enabled || !settings.autoSellOnDrop) return [];
-    return matchingEquipmentForAutoSale(this.character, settings)
-      .filter((item) => !this.autoSaleProtected?.(item));
+    const candidates = matchingEquipmentForAutoSale(this.character, settings);
+    if (!candidates.length) return candidates;
+    const protectedItem = this.autoSaleProtection?.(this.character);
+    return protectedItem ? candidates.filter((item) => !protectedItem(item)) : candidates;
   }
 
   autoSellAfterReward() {
@@ -937,7 +939,8 @@ export class GameState {
       if (packet.success && data) {
         const browsing = data.action === 'BROWSE';
         let myParty = this.qinhuang.myParty;
-        if (browsing || Object.hasOwn(data, 'myParty'))
+        if (data.action === 'LEAVE') myParty = null;
+        else if (browsing || Object.hasOwn(data, 'myParty'))
           myParty = data.myParty?.id ? data.myParty : null;
         this.qinhuang = {
           parties: browsing ? data.parties || [] : data.parties ?? this.qinhuang.parties,
@@ -1063,6 +1066,9 @@ export function createPage(state, connection) {
     },
     stores() {
       return new Map([['character', state.character], ['shop', state.shop]]);
+    },
+    qinhuang() {
+      return state.qinhuang;
     },
     components() {
       return [];

@@ -1,4 +1,5 @@
 import { TLPolicy } from '../core/policy.mjs';
+import { buildSettingsCandidates } from './settings-candidates.mjs';
 
 const PAGE_SIZE = 50;
 const STORE_PAGE_CACHE_LIMIT = 8;
@@ -177,6 +178,8 @@ export function createAutopilotView(controller, logStore, { getConfigImport = ()
     }
     planRole = role;
     const statistics = controller.statsRoleId === role ? controller.stats?.summary() ?? null : null;
+    const runtimeState = state?.isLoaded ? controller.bridge?.state?.() ?? null : null;
+    const configEditor = buildSettingsCandidates(runtimeState, controller.prefs, state);
     if (statistics?.maps?.length) {
       const maps = new Map(state.character.maps.map(({ id, name }) => [id, name]));
       statistics.maps = statistics.maps.map((entry) => ({ ...entry, mapName: maps.get(entry.mapId) ?? null }));
@@ -191,6 +194,7 @@ export function createAutopilotView(controller, logStore, { getConfigImport = ()
       plan: status.enabled ? null : plan,
       statistics,
       config: controller.prefs,
+      configEditor,
       configImport: getConfigImport(role),
     };
   };

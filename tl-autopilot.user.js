@@ -22,6 +22,7 @@
   'use strict';
   const TLPolicy = (() => {
     const GAME_DAY_OFFSET = 8 * 60 * 60 * 1000;
+    const MAX_TIMER_MS = 2147483647;
     function gameDay(time = Date.now()) {
       // Daily budgets follow the game's UTC+8 clock, regardless of host timezone.
       return new Date(new Date(time).getTime() + GAME_DAY_OFFSET).toISOString().slice(0, 10);
@@ -80,15 +81,21 @@
       21: 'poisonIgnoreDef',
       22: 'holyIgnoreDef',
     };
-    const STAT_KEYS = Object.keys(WEIGHTS);
+    const IGNORE_RESISTANCE_WEIGHTS = { iceIgnoreDef: 'iceAtk', fireIgnoreDef: 'fireAtk',
+      poisonIgnoreDef: 'poisonAtk', holyIgnoreDef: 'holyAtk' };
+    const STAT_KEYS = [...Object.keys(WEIGHTS), ...Object.keys(IGNORE_RESISTANCE_WEIGHTS)];
     const ENHANCE = [0, 10, 20, 30, 45, 65, 90, 120, 155, 195],
       ENHANCE_RATE = [0, 100, 90, 90, 80, 65, 50, 35, 25, 15];
     const GEM_TYPES = {
       attack: ['希望宝石', '智慧宝石', '玄微宝石', '幻冥宝石'],
       defense: ['生命宝石', '魅力宝石', '命运宝石', '天机宝石'],
     };
-    const ATTACK_SLOTS = [1, 6, 8, 7, 11],
-      DEFENSE_SLOTS = [3, 10, 2, 9, 4, 5];
+    function gemFitsSlot(gemType, slotType) {
+      const slot = num(slotType);
+      if (gemType === '胜利宝石') return [1, 4, 6, 7, 8, 11, 12, 13].includes(slot);
+      if (GEM_TYPES.attack.includes(gemType)) return [1, 6, 7, 8, 11, 12, 13].includes(slot);
+      return GEM_TYPES.defense.includes(gemType) && [2, 3, 4, 5, 9, 10, 13].includes(slot);
+    }
     const NPC = {
       petKeeper: 'npc_pet_keeper',
       arena: 'npc_biwu',
@@ -354,7 +361,7 @@
       return changes;
     }
     // Storage keys a full export carries. Equipment lock ownership and pending withdrawals belong to the local account and site.
-    const transferKey = key => !/^(?:(?:running|lastPause|reloads|adaptiveTimeout|autoLocked|warehouseNeeds)(?::|$)|lease:|(?:updates|panel|role)$|keep-awake)/.test(key);
+    const transferKey = key => !/^(?:(?:running|lastPause|reloads|adaptiveTimeout|autoLocked|warehouseNeeds|towerRun|towerStop|towerRecovery)(?::|$)|lease:|(?:updates|panel|role)$|keep-awake)/.test(key);
     const transferRoleKey = key => /^config:\d+$/.test(key);
     const transferRoleId = value => {
       if (typeof value !== 'number' && typeof value !== 'string') return 0;
@@ -364,7 +371,17 @@
     function transferScope(file) {
       const scope = file.data.config?.roleConfig ?? file.config?.roleConfig;
       if (scope === 'per-role' || scope === 'shared') return scope;
-      return Object.keys(file.data).some(transferRoleKey) ? 'per-role' : 'shared';
+      if (Object.keys(file.data).some(transferRoleKey)) return 'per-role';
+      return hasConfigSettings(file.data.config) ? 'shared' : hasConfigSettings(file.config) ? 'per-role' : 'shared';
+    }
+    function localTransferScope(data) {
+      if (data.config?.roleConfig === 'per-role') return 'per-role';
+      if (data.config?.roleConfig === 'shared') return 'shared';
+      if (Object.keys(data).some(transferRoleKey)) return 'per-role';
+      return 'shared';
+    }
+    function pristineSettings(settings) {
+      return !settings || configChanges(DEFAULTS, config(settings)).length === 0;
     }
     function transferSourceSettingsEntry(file, role) {
       if (file.kind !== 'full') return null;
@@ -372,6 +389,8 @@
       const scope = transferScope(file);
       if (scope === 'shared' && hasConfigSettings(data.config))
         return { settings: data.config, source: 'shared' };
+      if (scope === 'shared' && portable?.roleConfig === 'shared' && hasConfigSettings(portable))
+        return { settings: portable, source: 'shared' };
       if (!id) return null;
       if (scope === 'per-role' && hasConfigSettings(data['config:' + id]))
         return { settings: data['config:' + id], source: 'role' };
@@ -436,69 +455,205 @@
     }
     const sameJSON = (a, b) => JSON.stringify(a) === JSON.stringify(b);
     // A full import merges into this browser's storage (`local`, keys without the prefix): nothing local is removed and
-    // what only the file holds comes in. Per role on both sides, differing settings and differing records are listed;
-    // each replaces the local copy only when chosen. Data of no role that differs stays local.
-    function transferMerge(local, file, current) {
+    // what only the file holds comes in. Pristine local settings yield to file settings; customized settings and
+    // differing records replace the local copy only when chosen.
+    function transferMerge(local, file, current, choices = {}) {
       const { data } = file, target = transferRoleId(current);
       const rolesOf = (source, extra) => new Set([...Object.keys(source).filter(transferKey).map(transferKeyRole), ...extra]
         .map(transferRoleId).filter(Boolean));
-      // The current role counts as local once this browser has saved settings.
-      const mine = rolesOf(local, transferObject(local.config) ? [target] : []);
+      const sourceScope = transferScope(file), destinationScope = localTransferScope(local);
+      const selectedRoles = [...array(choices.settings), ...array(choices.roleSettings)];
+      const selectedRoleIds = new Set(selectedRoles.map(transferRoleId).filter(Boolean));
+      const localRoles = rolesOf(local, [target]);
+      const mine = rolesOf(local, [target, ...selectedRoles]);
       const theirs = rolesOf(data, [file.meta?.roleId, ...(file.logs || []).map(entry => entry?.role)]);
-      // A shared full export can be saved before the source has loaded any character.
-      const shared = !theirs.size && transferSourceSettings(file, 0);
-      if (shared && target) theirs.add(target);
+      const sourceShared = sourceScope === 'shared' ? transferSourceSettings(file, 0) : null;
+      const shared = Boolean(sourceShared && !theirs.size);
+      if (sourceShared && target) theirs.add(target);
       const recordKeys = Object.keys(data).filter(key => transferKey(key) && !settingsKey(key) && !logCacheKey(key));
       const added = recordKeys.filter(key => !Object.hasOwn(local, key));
       const differing = recordKeys.filter(key => Object.hasOwn(local, key) && !sameJSON(local[key], data[key]));
       const roles = [...new Set([...mine, ...theirs])].sort((a, b) => a - b).map(role => {
-        const before = mine.has(role) ? localSettings(local, role) : null;
-        const source = theirs.has(role) && transferSourceSettings(file, role);
+        const localRoleExists = localRoles.has(role);
+        // Compare new per-role rows with their inherited template while keeping them new for choice handling.
+        const effectiveBefore = localRoleExists || selectedRoleIds.has(role) ||
+          sourceScope === 'per-role' || destinationScope === 'per-role'
+          ? localSettings(local, role) : null;
+        const before = localRoleExists ? effectiveBefore : null;
+        const source = sourceScope === 'shared' && sourceShared
+          ? sourceShared
+          : theirs.has(role) && transferSourceSettings(file, role);
         const after = source ? config(source) : null;
-        const settings = before && after ? configChanges(before, after) : [];
+        const localEffectiveDefaults = pristineSettings(effectiveBefore);
+        const localDefaults = !localRoleExists || localEffectiveDefaults;
+        const settings = after
+          ? configChanges(effectiveBefore || DEFAULTS, after)
+          : [];
         const records = differing.filter(key => transferKeyRole(key) === role);
-        const status = !mine.has(role) ? 'new' : !theirs.has(role) ? 'local' : settings.length || records.length ? 'conflict' : 'same';
+        const status = !after ? localRoleExists ? 'local' : 'new'
+          : records.length ? 'conflict'
+            : settings.length ? localDefaults ? 'default' : 'conflict'
+              : localRoleExists ? 'same' : 'new';
         const addedRecords = added.filter(key => transferKeyRole(key) === role);
-        return { role, current: role === target, status, before, after, settings, records, addedRecords };
+        return { role, current: role === target, status, before, effectiveBefore, after,
+          settings,
+          settingsConflict: Boolean(after && localRoleExists && settings.length && !localDefaults &&
+            !(sourceScope === 'shared' && destinationScope === 'shared')),
+          localDefaults,
+          localEffectiveDefaults,
+          sourceScope, source: source ? (sourceScope === 'shared' ? 'shared' : transferSourceSettingsEntry(file, role)?.source) : null,
+          records, addedRecords };
       });
-      return { roles, kept: differing.filter(key => !transferKeyRole(key)).length, shared };
+      const localGlobal = transferObject(local.config) ? local.config : null;
+      const sharedSettings = sourceShared && destinationScope === 'shared'
+        ? transferSettingsDecision(localGlobal, sourceShared, 'shared') : null;
+      const template = sourceShared && destinationScope === 'per-role'
+        ? transferSettingsDecision(localGlobal, sourceShared, 'per-role') : null;
+      return { roles, kept: differing.filter(key => !transferKeyRole(key)).length, shared,
+        settingsScope: sourceScope, localScope: destinationScope, sharedSettings, template };
+    }
+    function transferSettingsDecision(before, source, scope) {
+      const local = before ? config({ ...before, roleConfig: scope }) : config({ roleConfig: scope });
+      const after = config({ ...source, roleConfig: scope });
+      const localDefaults = pristineSettings(before ? config(before) : null);
+      const settings = configChanges(local, after);
+      const status = !settings.length ? 'same' : localDefaults ? 'default' : 'conflict';
+      return { before: local, after, settings, localDefaults, status };
     }
     // A shared destination stores per-role copies when the merged roles end up with different settings.
-    function transferMergeData(local, file, current, choices = {}) {
-      const { roles, shared } = transferMerge(local, file, current);
+    function transferMergeData(local, file, current, choices = {}, { durableLogs } = {}) {
+      const plan = transferMerge(local, file, current, choices);
+      const { roles, shared } = plan;
+      const cacheDurableLogs = Array.isArray(durableLogs) ? [...durableLogs, ...array(file.logs)] : null;
       const pick = new Set(array(choices.settings).map(Number)), take = new Set(array(choices.records).map(Number));
+      const explicitRoleSettings = Array.isArray(choices.roleSettings);
+      const rolePick = new Set(explicitRoleSettings ? choices.roleSettings.map(transferRoleId).filter(Boolean) : []);
       const out = Object.create(null);
       for (const [key, value] of Object.entries(file.data)) {
         if (!transferKey(key) || settingsKey(key)) continue;
         const mine = Object.hasOwn(local, key) ? local[key] : undefined, role = transferKeyRole(key);
-        if (logCacheKey(key) && Array.isArray(value) && Array.isArray(mine)) {
-          const missing = logMissing(value.filter(transferObject), mine.filter(transferObject));
-          if (missing.length) out[key] = [...missing, ...mine].sort((a, b) => num(b?.at) - num(a?.at)).slice(0, 60);
+        if (logCacheKey(key)) {
+          if (!Array.isArray(value)) continue;
+          if (mine === undefined) {
+            const incoming = value.filter(transferObject).slice(0, 60);
+            if (incoming.length) out[key] = incoming;
+            continue;
+          }
+          if (!Array.isArray(mine)) continue;
+          const saved = mine.filter(transferObject);
+          const malformedLocal = mine.filter(entry => !transferObject(entry));
+          const incoming = value.filter(transferObject);
+          const missing = logMissing(incoming, saved);
+          if (!missing.length) continue;
+          const cacheAdditions = missing;
+          const retainedObjects = Array.isArray(cacheDurableLogs) ? logMissing(saved, cacheDurableLogs) : saved;
+          const retained = [...malformedLocal, ...retainedObjects];
+          const combined = [...cacheAdditions, ...saved].sort((a, b) => num(b?.at) - num(a?.at));
+          const additions = logMissing(combined, retainedObjects).slice(0, Math.max(0, 60 - retained.length));
+          const merged = [...retained, ...additions].sort((a, b) => num(b?.at) - num(a?.at));
+          if (additions.length && !sameJSON(merged, mine)) out[key] = merged;
         } else if (mine === undefined || role && take.has(role) && !sameJSON(mine, value)) out[key] = value;
       }
-      const localGlobal = transferObject(local.config) ? local.config : null;
-      const before = localGlobal?.roleConfig === 'per-role' ? 'per-role' : 'shared';
-      if (!roles.some(role => role.after)) {
-        if (shared && !localGlobal) out.config = config(shared);
-        return { data: out, scope: { before, after: before } };
+      const localGlobal = transferObject(local.config) ? config(local.config) : null;
+      const before = plan.localScope;
+      const fileScope = plan.settingsScope;
+      const sourceShared = fileScope === 'shared' ? transferSourceSettings(file, 0) : null;
+      const importedSettings = (settings, scope) => {
+        if (!settings) return null;
+        const { roleConfig, ...values } = config({ ...settings, roleConfig: scope });
+        return values;
+      };
+      const changed = (left, right) => configChanges(left || DEFAULTS, right || DEFAULTS).length > 0;
+
+      if (sourceShared && before === 'shared') {
+        if (Array.isArray(choices.roleSettings)) {
+          const selected = rolePick;
+          const template = localGlobal || config({ roleConfig: 'per-role' });
+          const source = config({ ...sourceShared, roleConfig: 'per-role' });
+          const roleIds = new Set([...roles.map(entry => entry.role), ...selected]);
+          const selectedChanged = [...selected].some(role => {
+            const currentSettings = localSettings(local, role) || localGlobal || config({ roleConfig: 'shared' });
+            return changed(currentSettings, source);
+          });
+          if (!selectedChanged) return { data: out, scope: { before, after: before } };
+          out.config = { ...template, roleConfig: 'per-role' };
+          for (const role of roleIds) {
+            const existingRole = local['config:' + role];
+            const currentSettings = localSettings(local, role) || localGlobal || config({ roleConfig: 'shared' });
+            if (selected.has(role) && changed(currentSettings, source))
+              out['config:' + role] = importedSettings(source, 'per-role');
+            else if (existingRole && changed(config({ ...existingRole, roleConfig: 'per-role' }), currentSettings))
+              out['config:' + role] = importedSettings(currentSettings, 'per-role');
+          }
+          return { data: out, scope: { before, after: 'per-role' } };
+        }
+        const localSettingsValue = localGlobal || config({ roleConfig: 'shared' });
+        const source = config({ ...sourceShared, roleConfig: 'shared' });
+        const legacyChoice = choices.shared === undefined && roles.some(({ role }) => pick.has(role));
+        const takeShared = pristineSettings(localGlobal) || choices.shared === true || legacyChoice;
+        if (takeShared && changed(localSettingsValue, source)) out.config = source;
+        return { data: out, scope: { before, after: 'shared' } };
       }
+
+      if (sourceShared && before === 'per-role') {
+        const template = localGlobal || config({ roleConfig: 'per-role' });
+        const source = config({ ...sourceShared, roleConfig: 'per-role' });
+        const takeTemplate = choices.template === true || !explicitRoleSettings && pristineSettings(localGlobal);
+        if (takeTemplate && changed(template, source)) out.config = { ...source, roleConfig: 'per-role' };
+        const selected = new Set([...pick, ...rolePick]);
+        for (const entry of roles) {
+          if (!entry.after || !entry.role) continue;
+          const own = Object.hasOwn(local, 'config:' + entry.role);
+          const beforeRole = entry.before || template;
+          const roleSelected = explicitRoleSettings ? rolePick.has(entry.role) : selected.has(entry.role);
+          const keepCustomLocal = choices.keepSettings === true && !entry.localEffectiveDefaults;
+          const useFile = explicitRoleSettings ? roleSelected :
+            (!keepCustomLocal && entry.localDefaults) || roleSelected;
+          const currentRole = own
+            ? config({ ...local['config:' + entry.role], roleConfig: 'per-role' }) : beforeRole;
+          if (useFile) {
+            if ((!own && takeTemplate) || !changed(currentRole, source)) continue;
+            out['config:' + entry.role] = importedSettings(source, 'per-role');
+          } else if (!explicitRoleSettings && takeTemplate && !own && entry.before &&
+              !entry.localDefaults && changed(beforeRole, source)) {
+            out['config:' + entry.role] = importedSettings(beforeRole, 'per-role');
+          }
+        }
+        return { data: out, scope: { before, after: 'per-role' } };
+      }
+
+      if (!roles.some(role => role.after)) return { data: out, scope: { before, after: before } };
       const finals = new Map();
-      for (const { role, status, before, after } of roles) {
-        const chosen = status === 'new' || pick.has(role) ? after || before : before || after;
+      for (const entry of roles) {
+        const { role, after } = entry;
+        const localSettingsValue = entry.before || entry.effectiveBefore;
+        const keepCustomLocal = choices.keepSettings === true && !entry.localEffectiveDefaults;
+        const useFile = explicitRoleSettings ? rolePick.has(role) :
+          (!keepCustomLocal && entry.localDefaults) || pick.has(role);
+        const chosen = after && useFile ? after
+          : localSettingsValue || (!explicitRoleSettings ? after : null);
         if (chosen) finals.set(role, chosen);
       }
-      const sharedSource = Boolean(transferSourceSettings(file, 0));
-      const sharedForCurrent = sharedSource && roles.some(role => role.current && role.after);
       const list = [...finals.values()], base = config(localGlobal);
       // Before login the destination's current role may be unlisted. Keep its existing template as the fallback.
-      const preserveTemplate = !sharedForCurrent && list.some(prefs => configChanges(base, prefs).length);
-      const perRole = before === 'per-role' || preserveTemplate || !localGlobal && !sharedSource ||
+      const preserveTemplate = list.some(prefs => configChanges(base, prefs).length);
+      const perRole = before === 'per-role' || preserveTemplate || !localGlobal ||
         list.some(prefs => configChanges(list[0], prefs).length);
-      if (!perRole) out.config = { ...list[0], roleConfig: 'shared' };
+      if (!perRole) {
+        const result = { ...list[0], roleConfig: 'shared' };
+        if (!localGlobal || changed(localGlobal, result)) out.config = result;
+      }
       else {
         // Keep the destination's template for unlisted or unconfigured roles.
-        out.config = { ...base, roleConfig: 'per-role' };
+        const template = { ...base, roleConfig: 'per-role' };
+        if (!localGlobal || before !== 'per-role' || changed(localGlobal, template)) out.config = template;
         for (const [role, prefs] of finals) {
+          const existing = local['config:' + role];
+          const previous = before === 'per-role' && existing
+            ? config({ ...existing, roleConfig: 'per-role' }) : config(template);
+          const staleOverrideDiffers = before === 'shared' && existing &&
+            changed(config({ ...existing, roleConfig: 'per-role' }), prefs);
+          if (!changed(previous, prefs) && !staleOverrideDiffers) continue;
           const { roleConfig, ...values } = prefs;
           out['config:' + role] = values;
         }
@@ -626,8 +781,8 @@
       p.hidden.maxLevel = Math.max(1, Math.min(100, integer(p.hidden.maxLevel)));
       if (!['auto', 'ice', 'fire', 'poison', 'holy'].includes(p.hidden.claimElement))
         p.hidden.claimElement = 'auto';
-      p.tickMs = Math.max(700, integer(p.tickMs, 1000));
-      p.requestTimeoutMs = Math.max(6000, integer(p.requestTimeoutMs, 10000));
+      p.tickMs = Math.max(700, Math.min(MAX_TIMER_MS, integer(p.tickMs, 1000)));
+      p.requestTimeoutMs = Math.max(6000, Math.min(MAX_TIMER_MS, integer(p.requestTimeoutMs, 10000)));
       p.warehouse.minQuality = Math.min(5, Math.max(1, integer(p.warehouse.minQuality, 3)));
       p.gems.maxLevel = Math.min(6, Math.max(1, integer(p.gems.maxLevel, 3)));
       const lockMinQuality = Number(p.lock.minQuality);
@@ -822,6 +977,8 @@
       for (const name of PROFILE_IDS)
         for (const id of array(profile?.loadouts?.[name])) reasons.set(num(id), longLabel(name) + '的装备');
       for (const id of array(profile?.pending)) reasons.set(num(id), longLabel(profile.worn) + '的装备');
+      if (s.towerProtectedEquipIds?.length)
+        for (const id of array(s.towerProtectedEquipIds)) reasons.set(num(id), '浮屠原装备尚未恢复');
       return reasons;
     }
     function sellPlanFrom(s, prefs, ledger, now, onLocked) {
@@ -987,7 +1144,8 @@
       return lookup(gemInfos, id) || array(eq?.gemInfos).find((g) => num(g?.id) === num(id));
     }
     function scoreStats(values, weights = WEIGHTS) {
-      return Object.entries(values).reduce((sum, [k, n]) => sum + num(n) * num(weights[k]), 0);
+      return Object.entries(values).reduce((sum, [k, n]) =>
+        sum + num(n) * num(weights[k] ?? weights[IGNORE_RESISTANCE_WEIGHTS[k]]), 0);
     }
     const SCORE_UNIT = 10000;
     let scoringPass = null;
@@ -1047,7 +1205,7 @@
     function characterScoreFrom(stats, state, prefs) {
       if (!array(state?.monsters).length) return null;
       const weights = gearWeights(state, prefs), ctx = combatContext(state, prefs);
-      const values = Object.fromEntries(Object.keys(WEIGHTS).map((k) => [k, num(stats?.[k])]));
+      const values = Object.fromEntries(STAT_KEYS.map((k) => [k, num(stats?.[k])]));
       if (!ctx) return scoreStats(values, weights);
       const key = wornSignature(state) + ':' + scoringKey([values, weights]);
       return scoreMemo(ctx, 'character', key, () => {
@@ -1153,7 +1311,7 @@
     function equipmentValues(items, state, ctx) {
       const old = wornBaseline(state, ctx), next = sumEquipment(items, state);
       const sets = setEffects(items, state), jade = bloodJadeSet(items), values = { ...ctx.me };
-      for (const k of Object.keys(WEIGHTS)) {
+      for (const k of STAT_KEYS) {
         // The blood jade set bonus scales the attack sum with the equipment in it; 1 keeps the old arithmetic exact.
         const [now, was] = BLOOD_JADE_SET.includes(k) ? [jade, old.jade] : [1, 1], mult = ctx.statMult[k] ?? 1;
         // The client's order (its M1, 2026-11-29): a set's 外攻 and 内攻 join the gear before the blood jade bonus and
@@ -1266,8 +1424,11 @@
         main += denominator ? atk * atk / denominator : 0;
       }
       main *= 1 + 0.005 * (la - ld);
-      for (const [element, attack, defense] of ELEMENT_STATS)
-        elem += Math.max(0, num(a[attack]) - num(d[defense])) * ELEMENT_RATE * (mult[element] ?? 1);
+      for (const [element, attack, defense, ignore] of ELEMENT_STATS) {
+        const baseResistance = num(d[defense]),
+          resistance = baseResistance - Math.min(Math.max(0, baseResistance), num(a[ignore]));
+        elem += Math.max(0, num(a[attack]) - resistance) * ELEMENT_RATE * (mult[element] ?? 1);
+      }
       result.main = main;
       result.elem = elem;
       return result;
@@ -1288,7 +1449,7 @@
     }
     const elements = ['ice', 'fire', 'poison', 'holy'];
     const MAIN_STATS = [['extAtk', 'extDef'], ['intAtk', 'intDef']],
-      ELEMENT_STATS = elements.map((e) => [e, e + 'Atk', e + 'Def']), EMPTY_MULT = {};
+      ELEMENT_STATS = elements.map((e) => [e, e + 'Atk', e + 'Def', e + 'IgnoreDef']), EMPTY_MULT = {};
     const calcType = (effect) => String(effect.calc || '').toUpperCase();
     const effectValue = (effect, level) => num(effect.base) + num(effect.grow) * (level - 1);
     function skillTargets(s, state) {
@@ -1464,7 +1625,7 @@
         cache.set(prefs, { key, ctx: shared });
         return shared;
       }
-      const me = Object.fromEntries(Object.keys(WEIGHTS).map((k) =>
+      const me = Object.fromEntries(STAT_KEYS.map((k) =>
         [k, num(state.finalAttributes[k])]));
       me.level = num(state.role?.level);
       me.weaponId = weaponId(array(state.equipments).filter((e) => !!e.isEquipped));
@@ -1920,7 +2081,19 @@
       array(s.bagItems)
         .filter((b) => materialId(b) === num(id) && materialUsable(s, b))
         .reduce((n, b) => n + integer(b.count), 0);
-    function gemUsable(s, bag) {
+    function gemUsable(bag, s) {
+      const t = bag?.itemTmpl;
+      return bagUsable(s, bag, 1, !!s) && !!t.gemType && num(t.gemLevel) >= 1 && t.gemEnabled !== false &&
+        (t.gemAttributes == null ? !!GEM_ATTR[num(t.subType)] : Object.keys(gemAttributeStats(t)).length > 0);
+    }
+    function gemSynthUsable(bag, s) {
+      return gemUsable(bag, s) && bag.itemTmpl.gemAttributes == null &&
+        Number.isInteger(num(bag.itemTmpl.gemLevel)) && num(bag.itemTmpl.gemLevel) < 6;
+    }
+    function standardGemType(type) {
+      return GEM_TYPES.attack.includes(type) || GEM_TYPES.defense.includes(type);
+    }
+    function legacyWorkshopGem(s, bag) {
       const t = bag?.itemTmpl;
       return (
         bagUsable(s, bag) &&
@@ -1928,7 +2101,7 @@
         num(t.gemLevel) <= 6 &&
         Number.isInteger(num(t.gemLevel)) &&
         !!GEM_ATTR[num(t.subType)] &&
-        GEM_TYPES.attack.concat(GEM_TYPES.defense).includes(t.gemType)
+        standardGemType(t.gemType)
       );
     }
     const gemTemplate = (s, id) => lookup(s.gemInfos, id) || bagItem(s, id)?.itemTmpl || null;
@@ -1969,6 +2142,10 @@
       if ([5052, 5053].includes(id) || !itemRange(bag.itemTmpl, '宝石')) return '';
       return fn === 4 ? 'remove' : fn === 5 ? 'polish' : '';
     }
+    function manualInlayCharm(s, bag) {
+      return charmUsable(s, bag) && num(bag.itemTmpl.functionType) === 1 &&
+        ![5058, 5059, 5069, 5060].includes(materialId(bag));
+    }
     function charmCompatible(s, bag, kind, gem) {
       const embedded =
         kind === 'remove' &&
@@ -1977,11 +2154,14 @@
           (num(gem.itemTmpl.gemLevel) >= 1 &&
             num(gem.itemTmpl.gemLevel) <= 6 &&
             !!GEM_ATTR[num(gem.itemTmpl.subType)]));
+      const usable = kind === 'synth' ? gemSynthUsable(gem, s)
+        : kind === 'inlay' ? gemUsable(gem, s) : legacyWorkshopGem(s, gem);
+      const matchesKind = kind === 'inlay' ? manualInlayCharm(s, bag) : gemCharmKind(s, bag) === kind;
       if (
-        gemCharmKind(s, bag) !== kind ||
-        !(embedded || gemUsable(s, gem)) ||
+        !matchesKind ||
+        !(embedded || usable) ||
         (kind === 'remove' && materialId(bag) === 5055 && requiresAdvancedGemRemoval(gem)) ||
-        !materialSupports(bag, '宝石', num(gem.itemTmpl.gemLevel))
+        (kind !== 'inlay' && !materialSupports(bag, '宝石', num(gem.itemTmpl.gemLevel)))
       )
         return false;
       return kind !== 'synth' || materialId(bag) === (num(gem.itemTmpl.gemLevel) <= 4 ? 5058 : 5059);
@@ -2043,9 +2223,15 @@
       const p = config(prefs), payload = a.payload || {},
         bagEquipment = (id) => array(s.equipments).find((e) => String(e.id) === String(id)),
         storedEquipment = (id) => array(s.warehouseEquips).find((e) => String(e.id) === String(id)),
-        reasons = [];
+        reasons = [], towerIds = s?.towerProtectedEquipIds,
+        marketListing = a.type === 'MARKET_COMMAND' && ['create', 'offer'].includes(payload.action),
+        towerProtected = towerIds?.length && (a.type === 'WAREHOUSE_DEPOSIT' || a.type === 'SHOP_SELL' ||
+          a.type === 'SHOP_SELL_BATCH' || a.type === 'SMITHY_SMELT_START' || marketListing)
+          ? new Set(array(towerIds).map(num)) : null;
       const add = (eq, reason, { allowAutoMove = false, protectAuto = false } = {}) => {
         if (!eq) return;
+        if (towerProtected?.has(num(eq.id)))
+          reasons.push('浮屠原装备尚未恢复，' + reason);
         const protectedByRule = protectAuto && autoLockReason(eq, s, p, ledger);
         if (protectedByRule) reasons.push('装备符合自动锁定条件：' + protectedByRule);
         else if (eq.isLocked && !(allowAutoMove && autoLockedByScript(eq, s)))
@@ -2069,7 +2255,7 @@
       if (['SMITHY_INSCRIBE', 'YANHOU_REROLL', 'YANHOU_BLOOD_JADE'].includes(a.type))
         add(bagEquipment(payload.roleEquipId), '不修改装备');
       if (a.type === 'ARTIFACT_ADVANCE') add(bagEquipment(payload.equipId), '不进阶', { protectAuto: true });
-      if (a.type === 'MARKET_COMMAND' && payload.action === 'create')
+      if (marketListing)
         for (const asset of array(payload.assets))
           if (asset?.kind === 'EQUIP') add(bagEquipment(asset.id), '不上架', { protectAuto: true });
       return reasons.length ? { ok: false, reason: reasons[0] } : null;
@@ -2090,12 +2276,11 @@
           const amounts = new Map();
           for (const id of ids) amounts.set(num(id), (amounts.get(num(id)) || 0) + 1);
           const bags = [...amounts].map(([id, count]) => ({ bag: byId(id), count }));
-          if (bags.some(({ bag, count }) => !gemUsable(s, bag) || !bagUsable(s, bag, count)))
+          if (bags.some(({ bag, count }) => !gemSynthUsable(bag, s) || !bagUsable(s, bag, count)))
             return fail('合成宝石不存在、等级不可用或数量不足');
           const first = bags[0].bag,
             t = first.itemTmpl;
           if (
-            num(t.gemLevel) >= 6 ||
             bags.some(
               ({ bag }) =>
                 materialId(bag) !== materialId(first) ||
@@ -2115,7 +2300,7 @@
         if (a.type === 'GEM_POLISH') {
           const gem = byId(payload.gemBagItemId);
           if (
-            !gemUsable(s, gem) ||
+            !legacyWorkshopGem(s, gem) ||
             !['智慧宝石', '魅力宝石'].includes(gem.itemTmpl.gemType) ||
             String(gem.itemTmpl.name || '').startsWith('纯净')
           )
@@ -2149,17 +2334,12 @@
             ? ok
             : fail('打孔材料数量、使用等级或装备适用范围不匹配');
         }
-        const types = ATTACK_SLOTS.includes(num(template(eq).slotType))
-          ? GEM_TYPES.attack
-          : DEFENSE_SLOTS.includes(num(template(eq).slotType))
-            ? GEM_TYPES.defense
-            : [];
         if (a.type === 'GEM_INLAY') {
           const gem = byId(payload.gemBagItemId);
           if (
             !holes.includes(0) ||
-            !gemUsable(s, gem) ||
-            !types.includes(gem.itemTmpl.gemType) ||
+            !gemUsable(gem, s) ||
+            !gemFitsSlot(gem.itemTmpl.gemType, template(eq).slotType) ||
             !materialSupports(gem, '装备', level)
           )
             return fail('镶嵌需要开放孔位、足够宝石及适用部位/等级');
@@ -2167,7 +2347,7 @@
           if (current.some((g) => !g) || !canInlayGemType(s, holes, gem.itemTmpl))
             return fail('已镶宝石数据不完整或与新宝石类型重复');
           const charm = byId(payload.charmBagItemId);
-          return charmCompatible(s, charm, 'inlay', gem) && materialSupports(charm, '装备', level)
+          return charmCompatible(s, charm, 'inlay', gem)
             ? ok
             : fail('镶嵌符数量、用途或适用等级不匹配');
         }
@@ -2361,10 +2541,11 @@
       );
     }
     const RINGS_MAP_IDS = [20100, 20101, 20102];
+    const TOWER_MAP_ID = 20070, TOWER_TOWN_ID = 4;
     const ASSAULT_PROFILES = {
       rings: { label: '三环', longLabel: '攻坚方案·新三环', maps: RINGS_MAP_IDS, reference: ringsTargets,
         survival: (s) => s.profileStats?.rings?.survival, waiting: '三环：等待怪物数据（56 级开放）' },
-      tower: { label: '浮屠', longLabel: '攻坚方案·无相浮屠', maps: [20070], reference: towerTargets,
+      tower: { label: '浮屠', longLabel: '攻坚方案·无相浮屠', maps: [TOWER_MAP_ID], reference: towerTargets,
         survival: () => ({ weight: 1 }), waiting: '浮屠：等待试炼数据' },
     };
     const ASSAULT_IDS = Object.keys(ASSAULT_PROFILES), PROFILE_IDS = ['farm', ...ASSAULT_IDS];
@@ -2478,6 +2659,138 @@
       return ringsPlan(s, p, daily, now, { ignoreRefresh: true })?.payload.action === 'enter' ? 'rings' : 'farm';
     }
     const gearChange = (a) => a.family === 'gear' && ['EQUIP_ITEM', 'WAREHOUSE_WITHDRAW'].includes(a.type);
+    function profileWearAction(s, eq, inBag, profile, outgoing) {
+      const off = inBag ? takeOffFirst(s, eq, outgoing?.id) : {};
+      return action(inBag ? 'EQUIP_ITEM' : 'WAREHOUSE_WITHDRAW', { roleEquipId: num(eq.id) },
+        longLabel(profile) + '：' + (inBag ? '穿戴' : '取出') + '「' + template(eq).name + '」' +
+          (off.unequipName ? '（换下「' + off.unequipName + '」）' : ''),
+        'gear', { inBattle: true, profileSwitch: profile, ...off });
+    }
+    const towerInside = (s) => !!s?.trial?.run || num(s?.role?.mapId) === TOWER_MAP_ID;
+    const towerFeeKnown = (s) => s?.trial?.entryFee != null && Number.isSafeInteger(num(s.trial.entryFee, NaN)) && num(s.trial.entryFee) >= 0;
+    const TOWER_ACTIVITY_LABELS = { zl: '珍珑棋局', camp: '伪宋军', bear: '熊林' };
+    function towerActivityName(s, activity) {
+      const mapId = num(s?.role?.mapId), mapName =
+        String(roleMap(s)?.name || s?.role?.mapName || '').trim();
+      const value = typeof activity === 'string' ? activity : activity?.name;
+      const name = typeof value === 'string' ? value.trim() : '';
+      const activityName = TOWER_ACTIVITY_LABELS[name] || name;
+      if ([20050, 20051, 20052].includes(mapId)) return mapName || activityName;
+      if (activityName) return activityName;
+      if (activity && num(activity.mapId) === mapId && mapName) return mapName;
+      return '';
+    }
+    function towerExclusiveReason(s, { party, activity, arenaPending, invasionVisit } = {}) {
+      const mapId = num(s?.role?.mapId);
+      if (s?.rings?.run || RINGS_MAP_IDS.includes(mapId)) return '新三环进行中';
+      if (s?.arenaMatch?.active || arenaPending) return '比武进行中';
+      if (s?.qinhuang?.myParty) return '秦皇地宫队伍进行中，请先离队';
+      if (party || s?.party?.id || s?.partyId || s?.role?.partyId) return '队伍进行中，请先离队';
+      const mapName = towerActivityName(s, activity);
+      if (mapName) return mapName + '进行中';
+      const invasion = invasionVisit || s?.invasionVisit;
+      if ([20050, 20051, 20052].includes(mapId))
+        return num(invasion?.mapId) === mapId ? '宵小入侵进行中' : '活动战斗进行中';
+      if (invasion) return '宵小入侵进行中';
+      if (activity) return '活动进行中';
+      return '';
+    }
+    function towerStartReason(s, context = {}, checkFee = true) {
+      const { enabled, ready, active, manual } = context;
+      if (active) return '浮屠一轮正在进行';
+      if (enabled) return '托管运行中，暂停后可用';
+      if (!ready || !s?.role?.id) return '角色未在线或数据尚未加载';
+      if (num(s.role.level) < 50) return '等级不足 50';
+      const exclusive = towerExclusiveReason(s, context);
+      if (exclusive) return exclusive;
+      if (manual) return '有手动操作尚未完成';
+      if (checkFee && !towerInside(s) && towerFeeKnown(s) && num(s.role.money) < num(s.trial.entryFee))
+        return '铜钱不足（需 ' + coins(s.trial.entryFee) + '）';
+      return '';
+    }
+    const profilePieces = (s) => array(s?.equipments).filter((e) => e.isEquipped && num(template(e).slotType) !== 12);
+    const pieceIds = (pieces) => pieces.map((e) => num(e.id));
+    const canMoveProfilePiece = (e, s) => !e.isLocked || autoLockedByScript(e, s);
+    function towerLoadout(s, p, saved) {
+      const original = profilePieces(s), currentIds = pieceIds(original), bag = array(s.equipments);
+      const eligible = (e) => profileWearable(e, s, p) && num(template(e).slotType) > 0 && canMoveProfilePiece(e, s);
+      const pool = bag.filter(eligible).concat(p.gear.fromWarehouse
+        ? array(s.warehouseEquips).filter((e) => !e.isLocked && eligible(e)) : []);
+      let worn = original;
+      const presets = array(saved).map(num);
+      for (const id of presets) {
+        if (worn.some((e) => num(e.id) === id)) continue;
+        const eq = pool.find((e) => num(e.id) === id),
+          option = eq && gearOptions(eq, worn, s).find(({ replaced }) => !replaced || !presets.includes(num(replaced.id)));
+        if (option) worn = option.rest.concat(eq);
+      }
+      const usefulPreset = worn.some((eq) => presets.includes(num(eq.id)));
+      const view = profileView(s, p, 'tower'), ctx = !usefulPreset && assaultAvailable(s, p, 'tower') && combatContext(view.state, view.prefs);
+      if (ctx) {
+        const candidates = pool.filter((e) => !e.isEquipped);
+        for (let step = 0; step < 15 && candidates.length; step++) {
+          const base = combatValue(equipmentValues(worn, view.state, ctx), ctx);
+          let best = null, score = base;
+          for (const eq of candidates) {
+            if (worn.includes(eq)) continue;
+            for (const { rest } of gearOptions(eq, worn, s)) {
+              const next = rest.concat(eq), nextScore = combatValue(equipmentValues(next, view.state, ctx), ctx);
+              if (nextScore > score && (base <= 0 || nextScore >= base * (1 + p.gear.minGainPercent / 100))) {
+                best = next;
+                score = nextScore;
+              }
+            }
+          }
+          if (!best) break;
+          worn = best;
+        }
+      }
+      const ids = pieceIds(worn);
+      return { ids, changes: ids.filter((id) => !currentIds.includes(id)).length,
+        available: usefulPreset || !!ctx, partial: presets.some((id) => !ids.includes(id)) };
+    }
+    function towerGearMove(s, p, desired, profile, restore, unidentified = []) {
+      if (towerInside(s)) return { move: null, partial: false };
+      const bag = array(s.equipments), worn = profilePieces(s), wanted = desired.map(num);
+      const missing = wanted.filter((id) => !worn.some((e) => num(e.id) === id));
+      const bagFull = restore && bag.filter(e => !e.isEquipped).length >=
+        num(s.inventoryCapacity?.equip ?? DEFAULT_INVENTORY_CAPACITY);
+      let blocker = '';
+      for (const id of missing) {
+        if (unidentified.includes(id)) continue;
+        const inBag = bag.find((e) => num(e.id) === id),
+          eq = inBag || ((restore || p.gear.fromWarehouse) && array(s.warehouseEquips).find((e) => num(e.id) === id));
+        if (!eq) continue;
+        if (!canMoveProfilePiece(eq, s) || !inBag && eq.isLocked) {
+          blocker ||= '原装备「' + (template(eq).name || id) + '」被手动锁定，解锁后自动换回';
+          continue;
+        }
+        if (!profileWearable(eq, s, p)) continue;
+        const option = gearOptions(eq, worn, s).find(({ replaced }) => !replaced || !wanted.includes(num(replaced.id)));
+        if (!option) continue;
+        const move = profileWearAction(s, eq, inBag, profile, option.replaced);
+        if (!bagFull || inBag && !move.unequipFirst) return { move, partial: false };
+        blocker ||= '装备背包已满，腾出空位后自动换回';
+      }
+      const extras = worn.filter((e) => !wanted.includes(num(e.id)));
+      if (restore && !missing.length) {
+        const extra = extras.find((e) => canMoveProfilePiece(e, s));
+        if (extra && !bagFull) return { move: action('EQUIP_ITEM', { roleEquipId: num(extra.id) },
+          '换下「' + template(extra).name + '」', 'gear', { towerTakeOff: true }), partial: false };
+        if (extra) blocker ||= '装备背包已满，腾出空位后自动换回';
+      }
+      return { move: null, partial: !!(missing.length || unidentified.length || restore && extras.length),
+        ...(restore && blocker && { blocker }) };
+    }
+    function towerSettlementText(run, settlement) {
+      const start = num(settlement?.startFloor, run.startFloor), floor = num(settlement?.deathFloor) || run.floor || start,
+        cleared = num(settlement?.cleared, run.cleared || 0);
+      const sand = num(settlement?.normalSand) + num(settlement?.historySand) + num(settlement?.firstSand),
+        jade = num(settlement?.normalJade) + num(settlement?.firstJade) + num(settlement?.weeklyJade);
+      return `浮屠结束：第 ${start} 层进入，止于第 ${floor} 层，通关 ${cleared} 层；` +
+        (settlement ? `寒铁砂 ${sand}，百淬神玉 ${jade}` : '未收到结算奖励数据') +
+        (settlement?.refunded ? '；门票已退回' : '');
+    }
     function ringPotion(s, attr, missing, prefix) {
       if (!(missing > 0)) return null;
       const choices = array(s.bagItems).filter(b => bagUsable(s, b))
@@ -3911,7 +4224,7 @@
       return false;
     }
     function workshopKeepsItem(s, p, bag, id) {
-      if (p.gems.enabled && (gemUsable(s, bag) || gemCharmKind(s, bag) || drillBag(s, bag))) return true;
+      if (p.gems.enabled && (legacyWorkshopGem(s, bag) || gemCharmKind(s, bag) || drillBag(s, bag))) return true;
       if (p.smithy.enabled && ((p.smithy.enhance && [5050, 5051].includes(id)) ||
           (p.smithy.repair && id >= 5032 && id <= 5043) ||
           (p.smithy.forge && id >= 5044 && id <= 5049))) return true;
@@ -4564,12 +4877,8 @@
           gearChosenId = id;
           // A full ring or amulet pair gives up an item the profile does not list.
           const loadout = array(s.gearProfile.loadouts?.[s.gearProfile.worn]).map(num),
-            outgoing = wornOfSlot(s.equipments, template(eq).slotType).find((e) => !loadout.includes(num(e.id))),
-            off = bag ? takeOffFirst(s, eq, outgoing?.id) : {};
-          add(action(bag ? 'EQUIP_ITEM' : 'WAREHOUSE_WITHDRAW', { roleEquipId: id },
-            longLabel(s.gearProfile.worn) + '：' + (bag ? '穿戴' : '取出') + '「' + template(eq).name + '」' +
-              (off.unequipName ? '（换下「' + off.unequipName + '」）' : ''),
-            'gear', { inBattle: true, profileSwitch: s.gearProfile.worn, ...off }));
+            outgoing = wornOfSlot(s.equipments, template(eq).slotType).find((e) => !loadout.includes(num(e.id)));
+          add(profileWearAction(s, eq, bag, s.gearProfile.worn, outgoing));
         }
       // A manual profile switch (profileRun) picks by the profile's score even during a field check, which it ends.
       } else if (p.gear.enabled && (!s.gearCheck || s.profileRun) && !profileLocked(s)) {
@@ -4646,7 +4955,7 @@
             grouped = new Map();
           const collect = (items, location) => {
             for (const b of items)
-              if (gemUsable(s, b) && num(b.itemTmpl.gemLevel) < p.gems.maxLevel) {
+              if (gemSynthUsable(b, s) && standardGemType(b.itemTmpl.gemType) && num(b.itemTmpl.gemLevel) < p.gems.maxLevel) {
                 const group = grouped.get(materialId(b)) || { bag: [], warehouse: [] };
                 group[location].push(b);
                 grouped.set(materialId(b), group);
@@ -5153,7 +5462,6 @@
       const bound = (a, b) => Number(!!b.isBound) - Number(!!a.isBound);
       const bags = array(s.bagItems).filter((b) => materialUsable(s, b)).sort(bound);
       const charms = array(s.bagItems).filter((b) => charmUsable(s, b)).sort(bound);
-      const gems = array(s.bagItems).filter((b) => gemUsable(s, b)).sort(bound);
       const eqs = array(s.equipments), equipped = eqs.filter((e) => e.isEquipped)
         .sort((a, b) => num(template(a).slotType) - num(template(b).slotType));
       const id = materialId, level = (b) => num(b?.itemTmpl?.gemLevel);
@@ -5173,14 +5481,10 @@
         return material ? result([eq, material]) : result([], '没有可用的打孔材料或装备');
       }
       if (mode === 'GEM_INLAY') {
+        const gems = array(s.bagItems).filter((b) => gemUsable(b, s));
         const fitting = (e) => {
-          const holes = slots(e),
-            types = ATTACK_SLOTS.concat(12).includes(num(template(e).slotType))
-              ? GEM_TYPES.attack
-              : DEFENSE_SLOTS.includes(num(template(e).slotType))
-                ? GEM_TYPES.defense
-                : [];
-          const list = gems.filter((b) => types.includes(b.itemTmpl.gemType) && canInlayGemType(s, holes, b.itemTmpl));
+          const holes = slots(e), slot = template(e).slotType;
+          const list = gems.filter((b) => gemFitsSlot(b.itemTmpl.gemType, slot) && canInlayGemType(s, holes, b.itemTmpl));
           return list.sort(gemScoreOrder(s, p, bound, list));
         };
         const eq = current.selectedEquip && slots(current.selectedEquip).includes(0) ? current.selectedEquip : equipped.find((e) => slots(e).includes(0) && fitting(e).length);
@@ -5189,7 +5493,9 @@
       }
       if (mode === 'GEM_SYNTH') {
         const selected = array(current.selectedSynthGems), groups = new Map();
-        for (const b of gems.filter((b) => level(b) < 6)) groups.set(id(b), (groups.get(id(b)) || []).concat(b));
+        if (selected.some((b) => !gemSynthUsable(b, s) || id(b) !== id(selected[0]))) return result([]);
+        for (const b of array(s.bagItems).filter((b) => gemSynthUsable(b, s)).sort(bound))
+          groups.set(id(b), (groups.get(id(b)) || []).concat(b));
         const total = (group) => group.reduce((n, b) => n + num(b.count), 0);
         const group = selected.length ? groups.get(id(selected[0])) : [...groups.values()].filter((g) => total(g) >= 2)
           .sort((a, b) => Math.min(5, total(b)) - Math.min(5, total(a)) || level(a[0]) - level(b[0]) || id(a[0]) - id(b[0]))[0];
@@ -5213,7 +5519,7 @@
         return result([preferred]);
       }
       if (mode === 'GEM_POLISH') {
-        const gem = gems.filter((b) => ['智慧宝石', '魅力宝石'].includes(b.itemTmpl.gemType) && !String(b.itemTmpl.name).startsWith('纯净')).sort((a, b) => level(b) - level(a))[0];
+        const gem = array(s.bagItems).filter((b) => legacyWorkshopGem(s, b) && ['智慧宝石', '魅力宝石'].includes(b.itemTmpl.gemType) && !String(b.itemTmpl.name).startsWith('纯净')).sort((a, b) => level(b) - level(a) || bound(a, b))[0];
         return result(gem ? [gem, charms.find((b) => id(b) === 5060 || b.itemTmpl.functionType === 5)] : []);
       }
       if (mode === 'SMITHY_APPRAISAL') return result([eqs.filter((e) => [1, 12].includes(num(template(e).slotType)) && num(template(e).reqLevel) >= 50 && !e.isAppraisal).sort((a, b) => Number(!!b.isEquipped) - Number(!!a.isEquipped))[0]], '没有未鉴定的50级以上武器');
@@ -5236,7 +5542,6 @@
       const worn = (a, b) => Number(!!b.isEquipped) - Number(!!a.isEquipped);
       const level = (b) => num(b.itemTmpl?.gemLevel), id = materialId;
       const bags = array(s.bagItems).filter((b) => materialUsable(s, b)).sort(bound);
-      const gems = array(s.bagItems).filter((b) => gemUsable(s, b)).sort(bound);
       const eqs = array(s.equipments).toSorted((a, b) => worn(a, b) || num(template(a).slotType) - num(template(b).slotType));
       const eq = current.selectedEquip;
       if (mode === 'SMITHY_REPAIR') {
@@ -5254,20 +5559,17 @@
       }
       if (kind === 'material' && mode === 'GEM_DRILL') return bags.filter((b) => num(b.itemTmpl.functionType) === 2 && (!eq || materialSupports(b, '装备', num(template(eq).reqLevel))));
       if (kind === 'gem' && mode === 'GEM_INLAY') {
-        const holes = eq && slots(eq),
-          types = eq && (ATTACK_SLOTS.concat(12).includes(num(template(eq).slotType))
-            ? GEM_TYPES.attack
-            : DEFENSE_SLOTS.includes(num(template(eq).slotType))
-              ? GEM_TYPES.defense
-              : []);
-        const list = gems.filter((b) => !eq || (types.includes(b.itemTmpl.gemType) && canInlayGemType(s, holes, b.itemTmpl)));
+        const holes = eq && slots(eq), slot = eq && template(eq).slotType;
+        const list = array(s.bagItems).filter((b) => gemUsable(b, s) &&
+          (!eq || (gemFitsSlot(b.itemTmpl.gemType, slot) && canInlayGemType(s, holes, b.itemTmpl))));
         return list.sort(gemScoreOrder(s, p, bound, list));
       }
       if (kind === 'gem' && mode === 'GEM_SYNTH') {
+        const gems = array(s.bagItems).filter((b) => gemSynthUsable(b, s));
         const total = (b) => gems.filter((v) => id(v) === id(b)).reduce((n, v) => n + num(v.count), 0);
-        return gems.filter((b) => level(b) < 6).sort((a, b) => Number(total(b) >= 2) - Number(total(a) >= 2) || Math.min(5, total(b)) - Math.min(5, total(a)) || level(a) - level(b) || id(a) - id(b) || bound(a, b));
+        return gems.sort((a, b) => Number(total(b) >= 2) - Number(total(a) >= 2) || Math.min(5, total(b)) - Math.min(5, total(a)) || level(a) - level(b) || id(a) - id(b) || bound(a, b));
       }
-      if (kind === 'gem' && mode === 'GEM_POLISH') return gems.filter((b) => ['智慧宝石', '魅力宝石'].includes(b.itemTmpl.gemType) && !String(b.itemTmpl.name).startsWith('纯净')).sort((a, b) => level(b) - level(a) || bound(a, b));
+      if (kind === 'gem' && mode === 'GEM_POLISH') return array(s.bagItems).filter((b) => legacyWorkshopGem(s, b) && ['智慧宝石', '魅力宝石'].includes(b.itemTmpl.gemType) && !String(b.itemTmpl.name).startsWith('纯净')).sort((a, b) => level(b) - level(a) || bound(a, b));
       if (kind === 'charm') {
         const fn = { GEM_INLAY: 1, GEM_SYNTH: 3, GEM_REMOVE: 4, GEM_POLISH: 5 }[mode];
         const known = { GEM_INLAY: [5053, 5052], GEM_SYNTH: [5058, 5059], GEM_REMOVE: [5055, 5069], GEM_POLISH: [5060] }[mode] || [];
@@ -5286,13 +5588,123 @@
       if (mode === 'TAILOR_ADD_MATERIAL') return bags.filter((b) => id(b) >= 5008 && id(b) <= 5015 || id(b) >= 5017 && id(b) <= 5024).sort((a, b) => (id(b) >= 5017 ? id(b) - 5017 : id(b) - 5008) - (id(a) >= 5017 ? id(a) - 5017 : id(a) - 5008) || bound(a, b));
       return [];
     }
+    function settingsCandidates(s, prefs) {
+      const p = config(prefs), result = {
+        'battle.mapId': mapChoices([]).map(([id, name]) => ({ id: num(id), name })),
+        'gear.profile': [
+          { id: 'auto', name: '自动' },
+          { id: 'farm', name: profileLabel('farm') },
+        ],
+      };
+      if (!num(s?.role?.id)) return result;
+      const rows = (values) => {
+        const candidates = new Map();
+        for (const value of values) {
+          const id = num(value?.id), name = String(value?.name || '').trim();
+          if (Number.isSafeInteger(id) && id > 0 && name && !candidates.has(id))
+            candidates.set(id, { id, name });
+        }
+        return [...candidates.values()].sort((a, b) => a.id - b.id);
+      };
+      const equipmentRows = () => [...array(s.equipments), ...array(s.warehouseEquips)].filter(Boolean).map((equipment) => {
+        const id = equipmentTemplateId(equipment), item = equipment?.equipTmpl || lookup(s.allEquipTemplates, id) || template(equipment);
+        return { id, name: item?.name };
+      });
+      const materialRows = () => [...array(s.bagItems), ...array(s.warehouseItems)]
+        .filter((item) => MATERIAL_TYPES.includes(num(item?.itemTmpl?.type, 3)))
+        .map((item) => ({ id: materialId(item), name: item?.itemTmpl?.name }));
+      const forgeRows = () => {
+        const sectionIds = new Set([
+          ...array(s.bagItems).map(materialId),
+          ...(p.smithy.fromWarehouse ? array(s.warehouseItems).map(materialId) : []),
+        ].filter((id) => id >= 5044 && id <= 5049));
+        const candidates = [];
+        for (const id of sectionIds) {
+          const section = materialBag(s, id);
+          let preview = section
+            ? s.forgePreviews?.[num(section.id)] ?? s.forgePreviews?.['item:' + id]
+            : null;
+          if (!section && p.smithy.fromWarehouse && array(s.warehouseItems).some((item) =>
+            materialId(item) === id && materialUsable(s, item)))
+            preview = s.forgePreviews?.['item:' + id];
+          for (const entry of array(preview)) {
+            const item = entry?.tmpl || entry?.equipTmpl || lookup(s.allEquipTemplates, entry?.id);
+            if (item && num(item.id) === num(entry?.id) && num(item.reqLevel) > 0 &&
+                num(item.slotType) >= 1 && num(item.slotType) <= 11)
+              candidates.push({ id: item.id, name: item.name });
+          }
+        }
+        return candidates;
+      };
+      const craftRows = () => {
+        const ids = new Set(TAILOR_DEFENSE.concat(TAILOR_JEWELRY));
+        for (const set of array(s.equipSets)) {
+          if (EXCHANGE_SETS.includes(set?.name))
+            for (const id of array(parse(set.equipTmplIds, []))) ids.add(num(id));
+        }
+        return [...ids].map((id) => {
+          const item = lookup(s.allEquipTemplates, id);
+          return item && num(item.id) === id && num(item.reqLevel) > 0 && num(item.reqLevel) <= num(s.role.level)
+            ? { id, name: item.name } : null;
+        }).filter(Boolean);
+      };
+
+      if (Array.isArray(s.maps))
+        result['battle.mapId'] = mapChoices(s.maps).map(([id, name]) => ({ id: num(id), name }));
+      result['gear.profile'] = [
+        ...result['gear.profile'],
+        ...ASSAULT_IDS.filter((id) => assaultAvailable(s, p, id))
+          .map((id) => ({ id, name: profileLabel(id) })),
+      ];
+      if (Array.isArray(s.bagItems) && (array(s.potionTemplates).length || array(s.bagItems).some((item) =>
+        item?.itemTmpl && ['HP', 'MP'].some((attr) => potionEffect(item.itemTmpl, attr) > 0)))) {
+        result['potions.hpPriority'] = rows(potionChoices(s, 'HP'));
+        result['potions.mpPriority'] = rows(potionChoices(s, 'MP'));
+      }
+      const loadedSkillBook = Array.isArray(s.characterSkills?.hearts);
+      const loadedLegacySkills = array(s.skills).some((skill) => skill?.skillDetail);
+      if (loadedSkillBook || loadedLegacySkills) {
+        const skillNames = new Map(array(s.characterSkills?.skills)
+          .map((entry) => [num(entry?.definition?.id), entry?.definition?.name]));
+        result['growth.skillPriority'] = rows(upgradeEntries(s).flatMap((entry) => {
+          const ranks = array(entry.ranks);
+          return ranks.map((id, index) => ({ id, name: num(id) === num(entry.id) || ranks.length === 1 && index === 0
+            ? entry.name : skillNames.get(num(id)) }));
+        }));
+      }
+      if (Array.isArray(s.equipments) && Array.isArray(s.warehouseEquips))
+        result['sell.keepTemplateIds'] = rows(equipmentRows());
+      if (Array.isArray(s.bagItems) && Array.isArray(s.warehouseItems))
+        result['sell.materialIds'] = rows(materialRows());
+      if (Array.isArray(s.bagItems) && Array.isArray(s.warehouseItems) && s.forgePreviews && typeof s.forgePreviews === 'object') {
+        const sections = [...new Set([
+          ...array(s.bagItems).filter((item) => materialId(item) >= 5044 && materialId(item) <= 5049 && materialUsable(s, item))
+            .map(materialId),
+          ...(p.smithy.fromWarehouse ? array(s.warehouseItems)
+            .filter((item) => materialId(item) >= 5044 && materialId(item) <= 5049 && materialUsable(s, item))
+            .map(materialId) : []),
+        ])];
+        const previewsLoaded = sections.every((id) => {
+          const section = materialBag(s, id);
+          return Array.isArray(section
+            ? s.forgePreviews[num(section.id)] ?? s.forgePreviews['item:' + id]
+            : s.forgePreviews['item:' + id]);
+        });
+        if (previewsLoaded) result['smithy.artifactIds'] = rows(forgeRows());
+      }
+      if ((s.allEquipTemplates instanceof Map && s.allEquipTemplates.size > 0 ||
+          Array.isArray(s.allEquipTemplates) && s.allEquipTemplates.length > 0) && Array.isArray(s.equipSets))
+        result['craft.targetIds'] = rows(craftRows());
+      return result;
+    }
     return {
       gameDay,
       logFilter, logPrune, logSize, logText, logCutoff, logSummary, logCombine, logMissing, logTime,
-      fillPicks, slotChoices, charmUsable, charmCompatible,
+      fillPicks, slotChoices, charmUsable, charmCompatible, gemFitsSlot, gemUsable, gemSynthUsable,
       WAREHOUSE_CAPACITY,
       mapChoices,
       DEFAULTS,
+      MAX_TIMER_MS,
       eventHotkey,
       WEIGHTS,
       GEM_ATTR,
@@ -5316,7 +5728,7 @@
       upkeepAction, upkeepRead,
       tradeOwnReads, tradeReads, tradePlans, tradeSells, TRADE_MAX_LISTINGS, tradeLotPrice, tradeBalance, tradeFunds, tradeProgress, tradeBought, tradeDone,
       transferFile, configChanges, hasConfigSettings, transferKey, transferRoleKey, transferSettings, transferSummary,
-      transferSettingsInfo,
+      transferSettingsInfo, transferScope,
       transferKind, transferKeyRole, transferMerge, transferMergeData,
       CRIT_BASE, CRIT_RATE, CRIT_FLOOR, CRIT_DEF_OFFSET, CRIT_DEF_RATE, CRIT_DEF_DIVISOR, critMultiplier,
       CRIT_CHANCE_CAP, CRIT_MULT_CAP, critChance,
@@ -5341,6 +5753,8 @@
       roleMap,
       townFor,
       RINGS_MAP_IDS, ASSAULT_PROFILES, ASSAULT_IDS, PROFILE_IDS, longLabel, mapProfile, keptFloors,
+      TOWER_MAP_ID, TOWER_TOWN_ID, towerInside, towerFeeKnown, towerStartReason, towerExclusiveReason, towerLoadout, towerGearMove,
+      towerSettlementText, profilePieces, pieceIds,
       assaultTargets, assaultWeight, assaultAvailable, profileView, gearProfileTarget,
       combatSignature, profileLabel, profileLocked, profileWearable, gearChange, RING_NAMES, ringStage, ringsStatus, ringsPlan, ringsPrepare,
       invasionPlan, invasionDaily, invasionStatus, petOwnerBuffs,
@@ -5360,6 +5774,7 @@
       potionPick,
       potionThreshold,
       potionOrder,
+      settingsCandidates,
       skillCost, upgradeEntries, skillCandidates, skillAction,
       synthRate, synthUnits,
       petScreenable, claimedLocked, petRoomBlocked, PET_FULL_TEXT,
@@ -5382,11 +5797,628 @@
   })();
   if (typeof module !== 'undefined' && module.exports) module.exports = TLPolicy;
 
+const choices = entries => Object.freeze(entries.map(entry => Object.freeze(entry)));
+
+const qualityChoices = choices([
+  [1, '白色（1）'],
+  [2, '蓝色（2）'],
+  [3, '紫色（3）'],
+  [4, '橙色（4）'],
+  [5, '红色（5）'],
+]);
+
+const warehouseKeyChoices = choices(TLPolicy.warehouseKeys.map(keys => [keys, keys.split('+')
+  .map(key => key[0].toUpperCase() + key.slice(1)).concat('右键').join(' + ')]));
+
+const tradeCategoryChoices = choices(Object.entries(TLPolicy.TRADE_CATEGORIES)
+  .map(([key, name]) => [key, name + '（大类）']));
+const scoreTypeChoices = choices([
+  ['combat', '实战评分'],
+  ['power', '游戏内战力'],
+]);
+
+const settingChoices = {
+  'battle.smartGoal': choices([
+    ['exp', '经验最高（按单倍经验比较）'],
+    ['gold', '净金币最高（击杀金币 + 出售 − 药费）'],
+  ]),
+  'welfare.currency': choices([
+    ['GOLD', '金币 · 10金/倍'],
+    ['YUANBAO', '元宝 · 100/倍（奖金为赠送元宝）'],
+  ]),
+  'welfare.pick': choices([
+    ['random', '每注随机'],
+    ['fixed', '固定号码'],
+  ]),
+  'rings.exchange': choices([
+    ['off', '不兑换'],
+    ['ring', '只换重楼戒'],
+    ['jade', '只换重楼玉'],
+    ['ringFirst', '先戒后玉'],
+    ['jadeFirst', '先玉后戒'],
+  ]),
+  'hidden.claimElement': choices([
+    ['auto', '自动（当前最高的属性攻击）'],
+    ['ice', '冰攻'],
+    ['fire', '火攻'],
+    ['poison', '毒攻'],
+    ['holy', '玄攻'],
+  ]),
+  'pets.releaseQuality': choices([
+    ['off', '不按品级放生'],
+    ['普通', '普通'],
+    ['优秀', '优秀'],
+    ['杰出', '杰出'],
+  ]),
+  'potions.order': choices([
+    ['fit', '按缺口智能选择（推荐）'],
+    ['weak', '低级药优先（先清库存）'],
+    ['strong', '药效优先'],
+    ['smart', '智能（实测消耗下最省金币的药）'],
+  ]),
+  'market.bagScoreType': scoreTypeChoices,
+  'market.scoreType': scoreTypeChoices,
+  'market.sort': choices([
+    ['off', '关'],
+    ['power', '战斗力从高到低'],
+    ['combat', '实战评分从高到低'],
+    ['gain', '实战提升从高到低'],
+  ]),
+  'sell.maxQuality': choices([[0, '不按品质出售（0）'], ...qualityChoices]),
+  'warehouse.minQuality': qualityChoices,
+  'lock.minQuality': choices([['off', '不按品质锁定'], ...qualityChoices]),
+  'convenience.depositKeys': warehouseKeyChoices,
+  'convenience.sellKeys': warehouseKeyChoices,
+  roleConfig: choices([
+    ['shared', '所有角色共用一份'],
+    ['per-role', '每个角色各存一份'],
+  ]),
+  'disguise.style': choices([
+    ['baidu', '百度'],
+    ['google', '谷歌'],
+    ['blank', '空白页'],
+  ]),
+  'logs.level': choices([
+    ['all', '全部'],
+    ['notice', '成功和警告'],
+    ['warning', '仅警告'],
+  ]),
+  'gear.scoring': choices([
+    ['combat', '实战评分（按伤害公式，推荐）'],
+    ['linear', '固定权重（同游戏战力）'],
+  ]),
+  'gear.targets': choices([
+    ['pool', '可进入的最高 6 张挂机地图（推荐）'],
+    ['map', '只看最近挂机的地图'],
+  ]),
+};
+
+const SETTING_CHOICES = Object.freeze(settingChoices);
+
+const TRADE_RULE_CHOICES = Object.freeze({
+  itemCategories: tradeCategoryChoices,
+  currency: TLPolicy.TRADE_CURRENCIES,
+  sellPriceMode: choices([
+    ['lot', '每单价格'],
+    ['unit', '物品单价'],
+  ]),
+  buyMode: choices([
+    ['continuous', '持续采购'],
+    ['count', '指定数量'],
+  ]),
+});
+
+const SETTING_GROUP_LABELS = Object.freeze({
+  roleConfig: '角色配置', fill: '角色填充', resumeAfterReload: '重载后恢复', keepAwake: '防止休眠',
+  tickMs: '恢复与调度', requestTimeoutMs: '恢复与调度', disguise: '仅网页版', logs: '日志', storage: '仅网页版', budget: '资源预算',
+  battle: '战斗', activities: '日常活动', welfare: '快活叁福彩', pets: '珍兽', arena: '比武天梯', rings: '新三环', invasion: '宵小入侵',
+  hidden: '暗器养成', potions: '自动回复', growth: '人物与技能', gear: '装备方案', market: '物品展示', convenience: '便捷操作',
+  sell: '自动售卖', warehouse: '自动存入仓库', shop: '金币补药', trade: '商会自动交易', gems: '宝石策略', smithy: '铁匠与神器', craft: '裁缝与御赐套装',
+  lock: '自动锁定', reconnect: '恢复与调度', updates: '仅网页版', webOnly: '仅网页版',
+});
+
+const settingLabels = {
+  'battle.enabled': '自动开始战斗',
+  'battle.mapId': '挂机地图',
+  'battle.party': '秦皇地宫自动组队',
+  'battle.levelOffset': '选图等级差',
+  'battle.smart': '智能选图',
+  'battle.smartGoal': '智能选图目标',
+  'battle.smartMaps': '候选地图数',
+  'battle.smartMinutes': '每图试打',
+  'battle.smartHours': '复查间隔',
+  'battle.queueSkills': '自动预约招式',
+  'battle.recoverDeath': '阵亡后返城重新选择',
+  'battle.deathDowngrade': '阵亡后降低选图等级',
+  'battle.maxDeathsPerHour': '每小时阵亡上限',
+  'activities.enabled': '自动完成日常',
+  'activities.zl': '珍珑棋局',
+  'activities.zlRuns': '珍珑每日最多进入',
+  'activities.camp': '伪宋军领地',
+  'activities.campRuns': '伪宋军每日最多进入',
+  'activities.bear': '熊林',
+  'activities.bearRuns': '熊林每日最多进入',
+  'activities.tianlingClaim': '每日领取天灵丹',
+  'activities.tianlingUse': '自动使用天灵丹',
+  'activities.lotteryDraw': '自动在线抽奖',
+  'activities.lotteryBatch': '攒够多少次抽一次',
+  'activities.materialFair': '领取苏州仙人赐福',
+  'welfare.enabled': '自动投注',
+  'welfare.currency': '币种',
+  'welfare.multiplier': '倍数',
+  'welfare.betsPerDraw': '每期投注',
+  'welfare.dailyCost': '每日投注上限',
+  'welfare.pick': '选号',
+  'welfare.numbers': '固定号码',
+  'arena.enabled': '自动比武',
+  'arena.like': '每日点赞',
+  'arena.claim': '领取名次奖励',
+  'arena.challenge': '自动挑战',
+  'arena.maxPerDay': '每日挑战上限',
+  'arena.maxPowerRatio': '对手战力上限',
+  'arena.refreshMinutes': '比武榜刷新间隔',
+  'arena.rushMinutes': '结算前冲榜时长',
+  'rings.enabled': '自动挑战新三环',
+  'rings.roundsPerDay': '每日挑战轮数',
+  'rings.maxRetries': '每轮失败后重试次数',
+  'rings.prepare': '每环开打前补满气血真气、等技能和珍兽',
+  'rings.claimInbox': '自动领取暂存的神兵符',
+  'rings.exchange': '攒够 300 枚自动兑换',
+  'rings.refreshMinutes': '状态刷新间隔',
+  'invasion.enabled': '自动参加宵小入侵',
+  'invasion.claim': '结算后领取奖励',
+  'invasion.intervalMinutes': '回大理间隔',
+  'invasion.waitSeconds': '每次等待队伍',
+  'invasion.maxRunsPerDay': '每日参战上限',
+  'growth.level': '自动升级人物',
+  'growth.maxLevel': '人物目标等级',
+  'growth.skills': '自动升级技能',
+  'growth.maxSkillLevel': '技能最高等级',
+  'growth.skillBeforeLevel': '技能优先于人物升级',
+  'growth.skillPriority': '优先技能模板ID',
+  'gear.assault.enabled': '启用攻坚方案',
+  'gear.enabled': '按评分自动穿戴',
+  'gear.minGainPercent': '最低评分增益',
+  'gear.allowBinding': '允许穿戴后绑定',
+  'gear.fromWarehouse': '从仓库选择更好的装备',
+  'gear.fieldCheck': '换装后用实测击杀核对',
+  'gear.fieldMinutes': '换装后最少战斗时长',
+  'gear.fieldDropPercent': '换回的击杀降幅',
+  'hidden.enabled': '暗器养成',
+  'hidden.claim': '自动领取暗器',
+  'hidden.claimElement': '初始属攻',
+  'hidden.wash': '自动洗炼属性',
+  'hidden.washQuality': '自动洗炼品质',
+  'hidden.inbox': '领取暂存奖励',
+  'hidden.feed': '用人物经验喂养暗器',
+  'hidden.maxLevel': '暗器目标等级',
+  'hidden.keepExp': '喂养后至少保留经验',
+  'hidden.refreshMinutes': '暗器状态刷新间隔',
+  'pets.enabled': '珍兽托管',
+  'pets.fromWarehouse': '材料不足时从仓库取出',
+  'pets.summon': '自动出战最强珍兽',
+  'pets.claim': '自动领取珍兽掉落',
+  'pets.hatch': '自动孵蛋并筛选',
+  'pets.hatchLock': '自动锁定',
+  'pets.keepMinAverage': '保留的最低资质均值',
+  'pets.hatchMutant': '也孵化变异珍兽蛋',
+  'pets.appraise': '自动鉴定珍兽品质',
+  'pets.release': '自动放生',
+  'pets.breedRelease': '自动放生已繁殖的一代珍兽',
+  'pets.releaseQuality': '自动放生最高品级',
+  'pets.releaseKeepMutant': '排除变异珍兽',
+  'pets.releaseKeepLocked': '排除已锁定珍兽',
+  'pets.feed': '用人物经验喂养出战珍兽',
+  'pets.feedKeepExp': '喂养后至少保留经验',
+  'pets.refreshMinutes': '珍兽状态刷新间隔',
+  'pets.breedClaim': '繁殖完成后自动领取',
+  'pets.breedUnlock': '繁殖领取后自动解锁一代珍兽',
+  'pets.breed': '自动到繁殖大厅找对象',
+  'pets.breedMinAverage': '对方宝宝的最低平均资质',
+  'pets.breedPublish': '没有合适对象时发布自己的宝宝',
+  'market.bagScore': '背包和仓库图标显示评分',
+  'market.bagScoreType': '背包仓库评分类型',
+  'market.bagFilter': '背包和仓库显示部位筛选条',
+  'market.setTag': '套装装备显示角标',
+  'convenience.sortDeposit': '打开仓库时，背包“整理”顺便存入仓库已有的物品',
+  'convenience.ctrlDeposit': '右键整组存取道具或材料',
+  'convenience.depositKeys': '整组存取快捷键',
+  'convenience.sellWarehouse': '快捷出售仓库装备',
+  'convenience.sellKeys': '出售快捷键',
+  'market.tipScore': '详情和人物面板显示实战评分',
+  'market.tipBound': '物品详情显示绑定状态',
+  'market.tipSet': '物品详情显示套装收集情况',
+  'market.showScore': '逛商会显示装备评分',
+  'market.scoreType': '逛商会评分类型',
+  'market.sort': '逛商会按脚本排序',
+  'market.hideUnbuyable': '逛商会隐藏无法购买的商品',
+  'convenience.marketMax': '数量框旁显示“最大”',
+  'convenience.marketStay': '确认上架后留在“我要出售”',
+  'fill.enabled': '显示“一键放入”按钮',
+  'fill.refill': '完成后补回同种符和材料',
+  'convenience.petLevelButton': '珍兽窗口显示“升到30级”',
+  'gems.enabled': '启用宝石托管',
+  'gems.synth': '自动合成',
+  'gems.synthCharm': '使用合成符',
+  'gems.fromWarehouse': '材料不足时从仓库取出',
+  'gems.maxLevel': '宝石目标等级',
+  'gems.minSynthSuccess': '最低合成成功率',
+  'gems.maxPerDay': '每日宝石操作上限',
+  'smithy.enabled': '启用铁匠托管',
+  'smithy.fromWarehouse': '材料不足时从仓库取出',
+  'smithy.appraisal': '自动鉴定50级以上武器',
+  'smithy.enhance': '自动强化穿戴装备',
+  'smithy.targetEnhance': '目标强化等级',
+  'smithy.minEnhanceSuccess': '最低强化成功率',
+  'smithy.smelt': '神器冶炼',
+  'smithy.allowSmeltEquipped': '允许投入当前穿戴武器',
+  'smithy.investChunk': '攒够多少经验投入一次',
+  'smithy.repair': '神节与神符匹配修复',
+  'smithy.forge': '完整神节打造神器',
+  'smithy.artifactIds': '目标神器ID',
+  'smithy.maxPerDay': '每日铁匠操作上限',
+  'craft.enabled': '启用装备打造',
+  'craft.fromWarehouse': '材料不足时从仓库取出',
+  'craft.tailor': '棉布/秘银打造',
+  'craft.exchange': '万灵石兑换套装',
+  'craft.targetIds': '目标装备ID',
+  'craft.minGainPercent': '最低装备评分增益',
+  'craft.maxPerDay': '每日打造/兑换上限',
+  'sell.enabled': '自动出售普通装备',
+  'sell.maxQuality': '出售最高品质',
+  'sell.keepSets': '出售时排除套装装备',
+  'sell.keepFuture': '保留尚未达到等级的装备',
+  'sell.keepBestBackup': '保留各部位最佳备用装',
+  'sell.keepCrafted': '保留托管新打造装备',
+  'sell.keepAppraised': '保留已鉴定装备',
+  'sell.batchMin': '攒够几件再出售',
+  'sell.keepTemplateIds': '永不出售的模板ID',
+  'sell.materialIds': '明确允许出售的材料ID',
+  'sell.maxPerDay': '每日出售操作上限',
+  'warehouse.enabled': '自动将装备存入仓库',
+  'warehouse.minQuality': '存仓最低品质',
+  'warehouse.sets': '套装装备一律存仓',
+  'warehouse.perfect': '自动存入双完美资质装备',
+  'warehouse.items': '自动存入仓库已有的道具和材料',
+  'warehouse.materials': '自动将所有材料存入仓库',
+  'lock.enabled': '启用自动锁定',
+  'lock.worn': '身上穿戴的装备',
+  'lock.profiles': '各装备方案保存的装备',
+  'lock.sets': '套装部件',
+  'lock.invested': '强化、镶嵌宝石或刻铭过的装备',
+  'lock.crafted': '打造的装备和神器',
+  'lock.minQuality': '达到此品质的装备',
+  'shop.enabled': '金币购买等级适用药品',
+  'shop.minimumStock': '少于此数量时补充',
+  'shop.targetStock': '目标库存数量',
+  'shop.maxBatch': '单次购买最大数量',
+  'potions.enabled': '自动配置内置用药',
+  'potions.hpThreshold': '生命回复阈值',
+  'potions.mpThreshold': '内力回复阈值',
+  'potions.autoThreshold': '按实测掉血抬高生命阈值',
+  'potions.autoChoose': '自动按药效选择优先级',
+  'potions.order': '用药顺序',
+  'potions.hpPriority': '指定生命药模板ID',
+  'potions.mpPriority': '指定内力药模板ID',
+  'trade.enabled': '启用商会自动交易',
+  'trade.fromWarehouse': '上架时从仓库取出',
+  'trade.scanSeconds': '查询间隔',
+  'trade.yuanbaoReserve': '元宝保留',
+  'budget.moneyReserve': '保留金币',
+  'budget.moneyPerDay': '每日金币支出额度',
+  'budget.expReserve': '保留经验',
+  'budget.skillExpPerDay': '每日技能经验额度',
+  'budget.smeltExpPerDay': '每日冶炼经验额度',
+  resumeAfterReload: '页面刷新后恢复托管',
+  keepAwake: '托管时持有 Web Lock',
+  'reconnect.enabled': '连接恢复后继续托管',
+  'reconnect.autoReload': '断线或服务器无回应时刷新页面',
+  'reconnect.reloadAfterSeconds': '断线多久后刷新',
+  'reconnect.maxReloadsPerHour': '每小时最多自动刷新',
+  tickMs: '策略检查间隔',
+  requestTimeoutMs: '动作响应超时',
+  roleConfig: '配置保存方式',
+  'storage.indexedDB': '使用浏览器数据库保存日志',
+  'disguise.enabled': '开启伪装',
+  'disguise.hotkey': '快捷键',
+  'disguise.style': '伪装成',
+  'disguise.mute': '伪装时静音',
+  'logs.level': '显示等级',
+  'logs.keepDays': '保存日志天数',
+  'logs.showCount': '面板显示条数',
+  'updates.checkDaily': '开启自动更新',
+  'updates.remind': '发现新版本时提醒',
+  'updates.autoApply': '新版本自动刷新启用',
+  'gear.scoring': '评分方式',
+  'gear.targets': '评分参照怪物',
+  'gear.autoDefense': '自动调整生存权重',
+  'gear.defenseWeight': '生存权重',
+  'gear.assault.autoDefense': '攻坚：自动调整生存权重',
+  'gear.assault.defenseWeight': '攻坚生存权重',
+  'gear.profile': '装备方案',
+  'trade.sell': '出售规则',
+  'trade.buy': '购买规则',
+};
+const gearWeightLabels = {
+  hp: '气血权重', mp: '真气权重', extAtk: '外功攻击权重', intAtk: '内功攻击权重',
+  extDef: '外功防御权重', intDef: '内功防御权重', critRate: '会心权重', precision: '命中权重',
+  critDef: '会防权重', avoidance: '闪避权重', iceAtk: '冰攻击权重', fireAtk: '火攻击权重',
+  poisonAtk: '毒攻击权重', holyAtk: '玄攻击权重', iceDef: '冰抗性权重', fireDef: '火抗性权重',
+  poisonDef: '毒抗性权重', holyDef: '玄抗性权重',
+};
+for (const [key, label] of Object.entries(gearWeightLabels)) settingLabels[`gear.weights.${key}`] = label;
+
+const settingFieldDetails = {
+  disguise: Object.freeze({ webOnly: true }),
+  convenience: Object.freeze({ webOnly: true }),
+  storage: Object.freeze({ webOnly: true }),
+  updates: Object.freeze({ webOnly: true }),
+  fill: Object.freeze({ webOnly: true }),
+  resumeAfterReload: Object.freeze({ label: '页面刷新后恢复托管', webOnly: true }),
+  keepAwake: Object.freeze({ label: '托管时持有 Web Lock', webOnly: true }),
+  'logs.level': Object.freeze({ label: '显示等级', webOnly: true }),
+  'logs.showCount': Object.freeze({ label: '面板显示条数', webOnly: true }),
+  'reconnect.reloadAfterSeconds': Object.freeze({ label: '断线多久后刷新', unit: '秒', webOnly: true }),
+  'logs.keepDays': Object.freeze({ label: '保存日志天数', min: 1, max: 90, step: 1, unit: '天' }),
+  'market.bagFilter': Object.freeze({ label: '背包和仓库显示部位筛选条', webOnly: true }),
+  'market.setTag': Object.freeze({ label: '套装装备显示角标', webOnly: true }),
+  'market.tipBound': Object.freeze({ label: '物品详情显示绑定状态', webOnly: true }),
+  'market.tipSet': Object.freeze({ label: '物品详情显示套装收集情况', webOnly: true }),
+  'market.showScore': Object.freeze({ label: '逛商会显示装备评分', webOnly: true }),
+  'market.scoreType': Object.freeze({ label: '逛商会评分类型', webOnly: true }),
+  'market.sort': Object.freeze({ label: '逛商会按脚本排序', webOnly: true }),
+  'market.hideUnbuyable': Object.freeze({ label: '逛商会隐藏无法购买的商品', webOnly: true }),
+  'convenience.marketMax': Object.freeze({ label: '数量框旁显示“最大”', webOnly: true }),
+  'convenience.marketStay': Object.freeze({ label: '确认上架后留在“我要出售”', webOnly: true }),
+  roleConfig: Object.freeze({
+    label: '配置保存方式',
+    choices: SETTING_CHOICES.roleConfig,
+    help: '同一站点的多角色可共用设置，也可分别保存。',
+  }),
+  'battle.mapId': Object.freeze({ label: '挂机地图' }),
+  'battle.smartGoal': Object.freeze({
+    label: '智能选图目标',
+    choices: SETTING_CHOICES['battle.smartGoal'],
+  }),
+  'welfare.currency': Object.freeze({
+    label: '投注货币',
+    dependsOn: 'welfare.enabled',
+    choices: SETTING_CHOICES['welfare.currency'],
+  }),
+  'welfare.pick': Object.freeze({
+    label: '号码选择',
+    dependsOn: 'welfare.enabled',
+    choices: SETTING_CHOICES['welfare.pick'],
+  }),
+  'potions.order': Object.freeze({
+    label: '用药顺序',
+    dependsOn: 'potions.autoChoose',
+    choices: SETTING_CHOICES['potions.order'],
+  }),
+  'welfare.numbers': Object.freeze({
+    label: '投注号码',
+    help: '3 个 1～25 的不同数字，如 3,8,15',
+    type: 'text',
+    dependsOn: Object.freeze({ path: 'welfare.pick', value: 'fixed' }),
+  }),
+  'growth.skillPriority': Object.freeze({
+    label: '优先技能模板ID',
+    help: '逗号分隔',
+    dependsOn: 'growth.skills',
+  }),
+  'potions.hpPriority': Object.freeze({ label: '指定生命药模板ID' }),
+  'potions.mpPriority': Object.freeze({ label: '指定内力药模板ID' }),
+  'sell.keepTemplateIds': Object.freeze({
+    label: '永不出售的模板ID',
+    help: '可填预览里的模板ID，逗号分隔',
+  }),
+  'sell.materialIds': Object.freeze({ label: '明确允许出售的材料ID' }),
+  'smithy.artifactIds': Object.freeze({
+    label: '目标神器ID',
+    help: '留空时按神器技能在当前属性下的提升自动选择',
+    dependsOn: 'smithy.forge',
+  }),
+  'craft.targetIds': Object.freeze({ label: '目标装备ID', help: '留空自动评分' }),
+  'trade.sell': Object.freeze({ label: '出售规则' }),
+  'trade.buy': Object.freeze({ label: '购买规则' }),
+  'sell.maxQuality': Object.freeze({ choiceFilter: 'include-zero-only-when-selected' }),
+  'battle.levelOffset': Object.freeze({ unit: '级', help: '比角色低多少级选图' }),
+  'battle.smartMaps': Object.freeze({ unit: '张', min: 2, max: 8, dependsOn: 'battle.smart' }),
+  'battle.smartMinutes': Object.freeze({ unit: '分钟', min: 5, max: 60, dependsOn: 'battle.smart' }),
+  'battle.smartHours': Object.freeze({ unit: '小时', min: 1, max: 48, dependsOn: 'battle.smart' }),
+  'battle.maxDeathsPerHour': Object.freeze({ unit: '次', help: '达到后暂停托管，0 不限', dependsOn: 'battle.recoverDeath' }),
+  'activities.zlRuns': Object.freeze({ unit: '次', dependsOn: 'activities.zl' }),
+  'activities.campRuns': Object.freeze({ max: 5, unit: '次', dependsOn: 'activities.camp' }),
+  'activities.bearRuns': Object.freeze({ unit: '次', dependsOn: 'activities.bear' }),
+  'activities.tianlingClaim': Object.freeze({ help: '需回洛阳' }),
+  'activities.tianlingUse': Object.freeze({ help: '没有双倍经验时使用' }),
+  'activities.lotteryDraw': Object.freeze({ help: '需回苏州' }),
+  'activities.lotteryBatch': Object.freeze({ unit: '次', help: '当天次数发完时也会抽', dependsOn: 'activities.lotteryDraw' }),
+  'welfare.multiplier': Object.freeze({ min: 1, max: 5, step: 1, help: '1～5', dependsOn: 'welfare.enabled' }),
+  'welfare.betsPerDraw': Object.freeze({ min: 1, max: 10, step: 1, unit: '注', dependsOn: 'welfare.enabled' }),
+  'welfare.dailyCost': Object.freeze({ step: 1, help: '所选币种，0 为不限', dependsOn: 'welfare.enabled' }),
+  'arena.maxPerDay': Object.freeze({ unit: '次', help: '0 不限', dependsOn: 'arena.challenge' }),
+  'arena.maxPowerRatio': Object.freeze({ unit: '倍', help: '只挑战战力不超过自己 × 此倍数的对手', dependsOn: 'arena.challenge' }),
+  'arena.refreshMinutes': Object.freeze({ unit: '分钟', dependsOn: 'arena.enabled' }),
+  'arena.rushMinutes': Object.freeze({ unit: '分钟', help: '0 关闭', dependsOn: 'arena.challenge' }),
+  'rings.roundsPerDay': Object.freeze({ min: 1, max: 10, unit: '轮', dependsOn: 'rings.enabled' }),
+  'rings.maxRetries': Object.freeze({ min: 0, max: 20, unit: '次', dependsOn: 'rings.enabled' }),
+  'rings.refreshMinutes': Object.freeze({ min: 1, max: 120, unit: '分钟', dependsOn: 'rings.enabled' }),
+  'invasion.intervalMinutes': Object.freeze({ min: 1, max: 120, unit: '分钟', dependsOn: 'invasion.enabled' }),
+  'invasion.waitSeconds': Object.freeze({ min: 0, max: 1800, unit: '秒（0 不等）', dependsOn: 'invasion.enabled' }),
+  'invasion.maxRunsPerDay': Object.freeze({ min: 0, max: 200, unit: '场（0 不限）', dependsOn: 'invasion.enabled' }),
+  'growth.maxLevel': Object.freeze({ unit: '级', dependsOn: 'growth.level' }),
+  'growth.maxSkillLevel': Object.freeze({ unit: '级', dependsOn: 'growth.skills' }),
+  'gear.minGainPercent': Object.freeze({ step: 0.1, unit: '%' }),
+  'gear.fieldMinutes': Object.freeze({ min: 10, max: 180, step: 1, unit: '分钟', dependsOn: 'gear.fieldCheck' }),
+  'gear.fieldDropPercent': Object.freeze({ min: 1, max: 50, step: 0.1, unit: '%', dependsOn: 'gear.fieldCheck' }),
+  'pets.keepMinAverage': Object.freeze({ step: 0.5, help: '宝宝满值 120', dependsOn: 'pets.hatch' }),
+  'pets.breedMinAverage': Object.freeze({ min: 80, max: 120, step: 0.5, unit: '%', dependsOn: 'pets.breed' }),
+  'gems.synth': Object.freeze({ help: '冥石留作琢刻材料，不自动合成' }),
+  'gems.maxLevel': Object.freeze({ max: 6, unit: '级' }),
+  'gems.minSynthSuccess': Object.freeze({ max: 100, unit: '%', dependsOn: 'gems.synth' }),
+  'gems.maxPerDay': Object.freeze({ unit: '次' }),
+  'smithy.targetEnhance': Object.freeze({ max: 9, unit: '级', dependsOn: 'smithy.enhance' }),
+  'smithy.minEnhanceSuccess': Object.freeze({ max: 100, unit: '%', dependsOn: 'smithy.enhance' }),
+  'smithy.investChunk': Object.freeze({ help: '挂机中直接投入，不回城', dependsOn: 'smithy.smelt' }),
+  'smithy.maxPerDay': Object.freeze({ unit: '次' }),
+  'craft.minGainPercent': Object.freeze({ step: 0.1, unit: '%' }),
+  'craft.maxPerDay': Object.freeze({ unit: '次' }),
+  'sell.batchMin': Object.freeze({ min: 1, max: 20, unit: '件', help: '1 = 有就卖' }),
+  'sell.maxPerDay': Object.freeze({ unit: '次' }),
+  'shop.minimumStock': Object.freeze({ unit: '个' }),
+  'shop.targetStock': Object.freeze({ unit: '个' }),
+  'shop.maxBatch': Object.freeze({ unit: '个' }),
+  'potions.hpThreshold': Object.freeze({ min: 10, max: 80, unit: '%' }),
+  'potions.mpThreshold': Object.freeze({ min: 10, max: 80, unit: '%' }),
+  'trade.scanSeconds': Object.freeze({ min: 20, max: 600, unit: '秒' }),
+  'trade.yuanbaoReserve': Object.freeze({ unit: '元宝' }),
+  'budget.moneyReserve': Object.freeze({ unit: '铜' }),
+  'budget.moneyPerDay': Object.freeze({ unit: '铜' }),
+  tickMs: Object.freeze({ min: 700, max: TLPolicy.MAX_TIMER_MS, unit: '毫秒' }),
+  requestTimeoutMs: Object.freeze({ min: 6000, max: TLPolicy.MAX_TIMER_MS, unit: '毫秒' }),
+  'reconnect.reloadAfterSeconds': Object.freeze({ unit: '秒', webOnly: true }),
+};
+
+const settingFieldValues = {};
+for (const [path, label] of Object.entries(settingLabels)) {
+  settingFieldValues[path] = { ...settingFieldDetails[path], label };
+}
+for (const [path, details] of Object.entries(settingFieldDetails)) {
+  if (!settingFieldValues[path]) settingFieldValues[path] = { ...details };
+}
+const idListSettingPaths = new Set([
+  'potions.hpPriority', 'potions.mpPriority', 'growth.skillPriority', 'sell.keepTemplateIds',
+  'sell.materialIds', 'smithy.artifactIds', 'craft.targetIds',
+]);
+const ruleListSettingPaths = new Set(['trade.sell', 'trade.buy']);
+function settingValueKind(path, details) {
+  if (ruleListSettingPaths.has(path)) return 'rule-list';
+  if (idListSettingPaths.has(path)) return 'id-list';
+  const options = details.choices || SETTING_CHOICES[path];
+  if (options?.length) return 'choice';
+  const value = path.split('.').reduce((parent, key) => parent?.[key], TLPolicy.DEFAULTS);
+  return Array.isArray(value) ? 'array' : typeof value;
+}
+const SETTING_FIELDS_BASE = Object.freeze(Object.fromEntries(Object.entries(settingFieldValues)
+  .map(([path, details]) => [path, Object.freeze({ ...details, valueKind: settingValueKind(path, details) })])));
+
+const SETTING_DEPENDENCIES = Object.freeze({
+  'battle.party': Object.freeze({ path: 'battle.mapId', value: 20054 }),
+  'battle.levelOffset': Object.freeze({ path: 'battle.mapId', value: 0 }),
+  'battle.smart': Object.freeze({ path: 'battle.mapId', value: 0 }),
+  'battle.smartGoal': 'battle.smart',
+  'battle.smartMaps': 'battle.smart',
+  'battle.smartMinutes': 'battle.smart',
+  'battle.smartHours': 'battle.smart',
+  'battle.deathDowngrade': 'battle.recoverDeath',
+  'battle.maxDeathsPerHour': 'battle.recoverDeath',
+  'activities.zlRuns': 'activities.zl',
+  'activities.campRuns': 'activities.camp',
+  'activities.bearRuns': 'activities.bear',
+  'activities.lotteryBatch': 'activities.lotteryDraw',
+  'welfare.currency': 'welfare.enabled',
+  'welfare.multiplier': 'welfare.enabled',
+  'welfare.betsPerDraw': 'welfare.enabled',
+  'welfare.dailyCost': 'welfare.enabled',
+  'welfare.pick': 'welfare.enabled',
+  'welfare.numbers': Object.freeze({ path: 'welfare.pick', value: 'fixed' }),
+  'arena.like': 'arena.enabled',
+  'arena.claim': 'arena.enabled',
+  'arena.challenge': 'arena.enabled',
+  'arena.maxPerDay': 'arena.challenge',
+  'arena.maxPowerRatio': 'arena.challenge',
+  'arena.refreshMinutes': 'arena.enabled',
+  'arena.rushMinutes': 'arena.challenge',
+  'rings.roundsPerDay': 'rings.enabled',
+  'rings.maxRetries': 'rings.enabled',
+  'rings.prepare': 'rings.enabled',
+  'rings.claimInbox': 'rings.enabled',
+  'rings.exchange': 'rings.enabled',
+  'rings.refreshMinutes': 'rings.enabled',
+  'invasion.claim': 'invasion.enabled',
+  'invasion.intervalMinutes': 'invasion.enabled',
+  'invasion.waitSeconds': 'invasion.enabled',
+  'invasion.maxRunsPerDay': 'invasion.enabled',
+  'growth.maxLevel': 'growth.level',
+  'growth.maxSkillLevel': 'growth.skills',
+  'growth.skillBeforeLevel': 'growth.skills',
+  'growth.skillPriority': 'growth.skills',
+  'gear.profile': 'gear.enabled',
+  'gear.fieldMinutes': 'gear.fieldCheck',
+  'gear.fieldDropPercent': 'gear.fieldCheck',
+  'gear.assault.autoDefense': 'gear.assault.enabled',
+  'gear.assault.defenseWeight': 'gear.assault.enabled',
+  'hidden.claim': 'hidden.enabled',
+  'hidden.claimElement': 'hidden.claim',
+  'hidden.wash': 'hidden.enabled',
+  'hidden.washQuality': 'hidden.enabled',
+  'hidden.inbox': 'hidden.enabled',
+  'hidden.feed': 'hidden.enabled',
+  'hidden.maxLevel': 'hidden.feed',
+  'hidden.keepExp': 'hidden.feed',
+  'hidden.refreshMinutes': 'hidden.enabled',
+  'pets.fromWarehouse': 'pets.hatch',
+  'pets.hatchLock': 'pets.hatch',
+  'pets.keepMinAverage': 'pets.hatch',
+  'pets.hatchMutant': 'pets.hatch',
+  'pets.breedRelease': 'pets.release',
+  'pets.releaseQuality': 'pets.release',
+  'pets.releaseKeepMutant': 'pets.release',
+  'pets.releaseKeepLocked': 'pets.release',
+  'pets.feedKeepExp': 'pets.feed',
+  'pets.breedUnlock': 'pets.breedClaim',
+  'pets.breedMinAverage': 'pets.breed',
+  'pets.breedPublish': 'pets.breed',
+  'market.bagScoreType': 'market.bagScore',
+  'convenience.depositKeys': 'convenience.ctrlDeposit',
+  'convenience.sellKeys': 'convenience.sellWarehouse',
+  'disguise.hotkey': 'disguise.enabled',
+  'fill.refill': 'fill.enabled',
+  'gems.synthCharm': 'gems.synth',
+  'gems.fromWarehouse': 'gems.synth',
+  'gems.minSynthSuccess': 'gems.synth',
+  'smithy.targetEnhance': 'smithy.enhance',
+  'smithy.minEnhanceSuccess': 'smithy.enhance',
+  'smithy.allowSmeltEquipped': 'smithy.smelt',
+  'smithy.investChunk': 'smithy.smelt',
+  'smithy.artifactIds': 'smithy.forge',
+  'warehouse.minQuality': 'warehouse.enabled',
+  'warehouse.sets': 'warehouse.enabled',
+  'warehouse.perfect': 'warehouse.enabled',
+  'potions.order': 'potions.autoChoose',
+  'reconnect.reloadAfterSeconds': 'reconnect.autoReload',
+  'reconnect.maxReloadsPerHour': 'reconnect.autoReload',
+});
+
+const settingFieldValuesWithDependencies = Object.fromEntries(Object.entries(SETTING_FIELDS_BASE)
+  .map(([path, details]) => [path, SETTING_DEPENDENCIES[path]
+    ? { ...details, dependsOn: SETTING_DEPENDENCIES[path] } : details]));
+const SETTING_FIELDS = Object.freeze(Object.fromEntries(Object.entries(settingFieldValuesWithDependencies)
+  .map(([path, details]) => [path, Object.freeze(details)])));
+
+function settingChoicesFor(path, value) {
+  const choices = SETTING_CHOICES[path];
+  if (SETTING_FIELDS[path]?.choiceFilter === 'include-zero-only-when-selected' && Number(value) !== 0)
+    return choices.filter(([choice]) => choice !== 0);
+  return choices;
+}
+
+function formatSettingPath(path) {
+  const parts = String(path || '').split('.');
+  const label = SETTING_FIELDS[path]?.label || parts.at(-1) || String(path);
+  const group = SETTING_GROUP_LABELS[parts[0]] || '配置';
+  return `${group} · ${label}`;
+}
+
+
   const TLRuntime = (() => {
     const P = TLPolicy,
       PREFIX = 'tl-autopilot-v1',
       CONFIG = PREFIX + ':config',
       RUNNING = PREFIX + ':running';
+    const features = { towerRun: false };
+    const TOWER_DISABLED_MESSAGE = '此版本未开放浮屠一轮';
     // Storage that lives as long as the process.
     function memoryStorage() {
       const data = new Map();
@@ -5555,14 +6587,70 @@
         return null;
       }
     };
-    const safeMessage = (value) =>
-      String(value || '')
-        .replace(
-          /((?:password|passwd|digest|ticket|token|authorization|密码|票据|令牌|摘要)\s*[:=：])\s*[^\s,;；]+/gi,
-          '$1[redacted]',
-        )
-        .replace(/\bBearer\s+[A-Za-z0-9_.\/+\-=]+/gi, 'Bearer [redacted]')
-        .slice(0, 260);
+    function towerEquipmentIdentity(equipment) {
+      const templateId = P.num(equipment?.tmplId || P.template(equipment).id);
+      if (!(templateId > 0)) return null;
+      const structured = value => P.parse(value, value ?? null);
+      const bound = equipment.isBound ?? equipment.bound;
+      return JSON.stringify([templateId, equipment.quality ?? null, equipment.enhanceLevel ?? null,
+        structured(equipment.extraStats), structured(equipment.gemSlots),
+        bound == null ? null : bound === true || P.num(bound) > 0,
+        equipment.creatorId == null ? null : String(equipment.creatorId), equipment.crafterName ?? null],
+      (_, value) => value && typeof value === 'object' && !Array.isArray(value)
+        ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value);
+    }
+    const REDACTED = '[redacted]';
+    const credentialField = /((?:password|passwd|digest|ticket|token|authorization|密码|票据|令牌|摘要|\b(?:secret|credential))["']?\s*[:=：])\s*(?:(["'])(?:\\.|(?!\2)[^\\])*\2[^\s,;；}\]]*|Bearer\s+[A-Za-z0-9_.\/+\-=]+|[^\s,;；]+)/gi;
+    const bearerField = /\bBearer\s+[A-Za-z0-9_.\/+\-=]+/gi;
+    function redactCredentialText(text, { values = [], mask = REDACTED } = host.logCredentials?.() ?? {}) {
+      const spans = [];
+      for (const match of text.matchAll(credentialField)) {
+        const quote = match[2] || '';
+        const start = match.index + match[1].length;
+        spans.push({ start, end: match.index + match[0].length, fieldMask: quote + REDACTED + quote });
+      }
+      for (const match of text.matchAll(bearerField))
+        spans.push({ start: match.index, end: match.index + match[0].length, fieldMask: 'Bearer ' + REDACTED });
+      // Find exact values in the original text so they cannot erase a field label before it matches.
+      const placeholders = [...text.matchAll(/\[(?:redacted|已隐藏)\]/g)];
+      for (const value of values) {
+        if (typeof value !== 'string' || !value) continue;
+        for (let start = text.indexOf(value); start !== -1; start = text.indexOf(value, start + 1)) {
+          const end = start + value.length;
+          if (!placeholders.some(marker => marker.index <= start && marker.index + marker[0].length >= end))
+            spans.push({ start, end });
+        }
+      }
+      spans.sort((a, b) => a.start - b.start);
+      let redacted = '', cursor = 0;
+      for (let index = 0; index < spans.length; index++) {
+        const { start } = spans[index];
+        let { end, fieldMask } = spans[index];
+        while (spans[index + 1]?.start < end) {
+          const next = spans[++index];
+          end = Math.max(end, next.end);
+          fieldMask ||= next.fieldMask;
+        }
+        redacted += text.slice(cursor, start) + (fieldMask ?? mask);
+        cursor = end;
+      }
+      return redacted + text.slice(cursor);
+    }
+    const safeMessage = (value) => redactCredentialText(String(value || '')).slice(0, 260);
+    const redactImportedLogValue = (value, redactText) => {
+      if (typeof value === 'string') return redactText(value);
+      if (Array.isArray(value)) return value.map((child) => redactImportedLogValue(child, redactText));
+      if (!value || Object.prototype.toString.call(value) !== '[object Object]') return value;
+      return Object.fromEntries(Object.entries(value)
+        .filter(([key]) => !/(?:password|passwd|digest|ticket|token|authorization|secret|credential|密码|票据|令牌|摘要)/i.test(key))
+        .map(([key, child]) => [key, redactImportedLogValue(child, redactText)]));
+    };
+    function redactImportedLogs(entries, credentials = host.logCredentials?.() ?? {}) {
+      const redactText = typeof credentials === 'function'
+        ? (value) => credentials(redactCredentialText(value))
+        : (value) => redactCredentialText(value, credentials);
+      return Array.isArray(entries) ? entries.map((entry) => redactImportedLogValue(entry, redactText)) : [];
+    }
     function createLogStore(factory = host.indexedDB, KeyRange = host.IDBKeyRange) {
       let database = null, opening = null;
       const transaction = (mode, run) => new Promise((resolve, reject) => {
@@ -5688,6 +6776,9 @@
     const SESSION_GRACE_MS = 60000, GRACE_TIMEOUT_MS = 30000, TIMEOUT_BURST_MS = 2000,
       TIMEOUT_WINDOW_MS = 600000, TIMEOUT_RELOAD_BACKOFF_MS = 600000;
     const BATTLE_FRAME_FRESH_MS = 5000, BATTLE_START_RETRY_MS = 10000;
+    const TOWER_STATUS_MS = 60000, TOWER_TIMEOUT_MS = 10000, TOWER_FLOOR_GAP_MS = 2000;
+    const TOWER_FLOOR_STALL_MS = 60000;
+    const TOWER_MAX_ATTEMPTS = 3, TOWER_RETRY_WINDOW_MS = TOWER_MAX_ATTEMPTS * (TOWER_STATUS_MS + TOWER_TIMEOUT_MS);
     function createTicker(fn, onFallback) {
       let worker = null, t = 0, ms = 0, mode = 'main';
       if (typeof Worker === 'function')
@@ -5821,6 +6912,7 @@
       return changed;
     }
     function requestAllowed(action) {
+      if (!features.towerRun && action?.towerRequest) return false;
       if (action?.type === 'XIAOXIAO_COMMAND') return ['open', 'join', 'create', 'claim', 'report'].includes(action.payload?.action);
       if (action?.type === 'QINHUANG_COMMAND') return ['BROWSE', 'JOIN', 'CREATE'].includes(action.payload?.action);
       return ALLOWED.has(action?.type) || (action?.type === 'USE_ITEM' &&
@@ -5832,14 +6924,24 @@
     const responseKey = (action) => JSON.stringify([responseType(action),
       responseHasId(action) ? action.requestId ?? action.payload?.requestId ?? null : null]);
     const parallelQuery = (action) => action.readOnly && !action.requiresTown && action.family !== 'rings';
+    function gearAction(action) {
+      const { type, family, payload = {} } = action;
+      return family === 'gear' || payload.roleEquipId != null || payload.sourceEquipId != null ||
+        payload.targetEquipId != null || payload.equipId != null ||
+        ['EQUIP_ITEM', 'SET_EQUIPMENT_LOCK', 'SHOP_SELL_BATCH', 'CRAFT_EQUIP', 'SMITHY_FORGE', 'YUCI_EXCHANGE',
+          'SMITHY_SMELT_INVEST', 'SMITHY_SMELT_COMPLETE', 'SMITHY_REPAIR_ARTIFACT', 'SMITHY_ENHANCE_BATCH'].includes(type) ||
+        (type === 'TRIAL_COMMAND' && ['feed', 'claim', 'washQuality', 'washAttribute'].includes(payload.action)) ||
+        (type === 'MARKET_COMMAND' && P.array(payload.assets).some(asset => asset?.kind === 'EQUIP'));
+    }
+    function requestId() {
+      return globalThis.crypto?.randomUUID?.() || 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+        const r = Math.floor(Math.random() * 16);
+        return (c === 'x' ? r : (r & 3) | 8).toString(16);
+      });
+    }
     function ensureRequestId(action) {
       if ((responseHasId(action) || action.ringsPotion || action.type === 'TRIAL_COMMAND') && action.payload?.requestId == null)
-        action.payload = { ...action.payload, requestId:
-          globalThis.crypto?.randomUUID?.() || 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'
-            .replace(/[xy]/g, (c) => {
-              const r = Math.floor(Math.random() * 16);
-              return (c === 'x' ? r : (r & 3) | 8).toString(16);
-            }) };
+        action.payload = { ...action.payload, requestId: requestId() };
     }
     function matchesResponse(waiter, packet, soleSaleOwner = true) {
       if (waiter.doubleExp && (packet.success ?? packet.code === 200) &&
@@ -5847,6 +6949,12 @@
       if (packet.type === waiter.responseType && waiter.responseType === 'SHOP_SELL_RESPONSE' && waiter.requestId != null) {
         const requestId = packet.data?.requestId ?? packet.requestId;
         return requestId == null ? soleSaleOwner : String(requestId) === String(waiter.requestId);
+      }
+      if (features.towerRun && waiter.towerRequest && packet.type === 'TRIAL_RESPONSE') {
+        const id = packet.data?.requestId ?? packet.requestId,
+          role = packet.data?.roleInfo?.role?.id ?? packet.data?.roleId ?? packet.roleId;
+        if (waiter.roleId && role != null && P.num(role) !== P.num(waiter.roleId)) return false;
+        return id != null ? String(id) === String(waiter.requestId) : !!packet.data?.trial || packet.success === false;
       }
       return packet.type === waiter.responseType && (!responseHasId(waiter) ||
         packet.data?.requestId === waiter.requestId || (waiter.type === 'RINGS_COMMAND' &&
@@ -6085,6 +7193,13 @@
         this.bucket(mapId).wall += Math.max(0, Math.min(5000, this.now() - this.lastTick));
         this.lastTick = this.now();
         this.save();
+      }
+      exclude() {
+        this.mapId = null;
+        this.previous = this.channelFrame = this.channelElapsed = null;
+        this.window = [];
+        this.exp = this.money = undefined;
+        this.lastTick = this.now();
       }
       death(mapId) {
         if (mapId === this.mapId) this.lastDeathAt = this.now();
@@ -6480,6 +7595,7 @@
       attachLane(socket) {
         (this.laneSockets ||= new WeakSet()).add(socket);
         const battle = this.laneName(socket.url) === 'battle';
+        if (battle) this.battleLaneSocket = socket;
         let frame = null;
         socket.addEventListener('message', (ev) => {
           if (typeof ev.data !== 'string') return;
@@ -6490,6 +7606,7 @@
             return;
           }
           if (typeof packet?.type !== 'string') return;
+          if (battle && this.battleLaneSocket !== socket) return;
           if (battle && (packet.type === 'COMBAT_STATE' || packet.type === 'BATTLE_DELTA')) {
             frame = packet.type === 'COMBAT_STATE' ? packet.data : P.applyBattleDelta(frame, packet.data);
             if (!frame) return;
@@ -6502,6 +7619,7 @@
       enterSession(role = this.character()?.role) {
         const id = P.num(role?.id);
         if (id && (!this.sessionReady || id !== this.sessionRoleId)) {
+          if (id !== this.sessionRoleId) this.cache.qinhuang = null;
           this.sessionRoleId = id;
           this.sessionGraceUntil = Date.now() + SESSION_GRACE_MS;
         }
@@ -6658,10 +7776,47 @@
       syncInvasionRole(roleId) {
         if (this.invasionRoleId !== roleId) this.clearInvasion(roleId);
       }
+      blockNativeAction(packet) {
+        let refusal = '';
+        try { refusal = this.onNativeAction?.(packet) || ''; }
+        catch { refusal = '浮屠原装备状态无法确认，已阻止装备处置'; }
+        if (!refusal) return false;
+        try { this.log(refusal, 'warning'); } catch {}
+        return true;
+      }
+      trackNativeAction(packet, socket) {
+        const type = packet.type === 'SHOP_SELL_BATCH'
+          ? 'SHOP_SELL_RESPONSE' : packet.type.replace(/_COMMAND$/, '') + '_RESPONSE';
+        // Rings replies lack an echoed request id and are handled in send order.
+        const requestId = packet.payload?.requestId;
+        const id = packet.type === 'RINGS_COMMAND' || requestId == null ? null : String(requestId);
+        const now = Date.now();
+        this.nativeActions = (this.nativeActions || []).filter(action =>
+          action.until > now && !(id != null && action.type === type && action.id === id));
+        this.nativeActions.push({ type, id, socket, until: now + TOWER_TIMEOUT_MS });
+      }
+      settleNativeAction(packet, socket, otherReply) {
+        if (!this.nativeActions?.length || socket !== this.socket) return;
+        const requestId = packet.data?.requestId ?? packet.requestId;
+        const id = requestId == null ? null : String(requestId);
+        const index = this.nativeActions.findIndex(action => action.until > this.lastMessage &&
+          (action.type === packet.type || packet.type === 'ERROR' && id != null) &&
+          (id != null ? action.id === id :
+            action.id == null && action.socket === socket && !otherReply));
+        if (index >= 0) this.nativeActions.splice(index, 1);
+      }
       observeSend(data, socket = this.socket) {
         if (typeof data === 'string') {
           try {
             const packet = JSON.parse(data);
+            if (features.towerRun && !this.sending && socket === this.socket) {
+              if (this.blockNativeAction(packet)) return false;
+              if (host.page.battleMenuToggle &&
+                  (ALLOWED.has(packet.type) || /^(?:USE_ITEM|QINHUANG_COMMAND|GEM_INLAY|GEM_REMOVE|GEM_POLISH|GEM_TRANSFER|SMITHY_ENHANCE_BATCH)$/.test(packet.type)) &&
+                  packet.type !== 'COMBAT_START') {
+                this.trackNativeAction(packet, socket);
+              }
+            }
             this.manualEquipmentLocks ||= [];
             if (packet.type === 'SET_EQUIPMENT_LOCK' && !this.sending && this.socket === socket &&
                 !this.pendingWaiters().some(waiter => waiter.type === packet.type)) {
@@ -6698,6 +7853,7 @@
               this.waiter.interference = true;
           } catch {}
         }
+        return true;
       }
       attach(socket, adopted = false) {
         if (this.socket !== socket) this.clearBattleStarts();
@@ -6730,7 +7886,7 @@
         } catch {}
         socket.send = function (data) {
           if (this === socket && socket !== bridge.socket) bridge.tryAdopt(socket);
-          bridge.observeSend(data, socket);
+          if (bridge.observeSend(data, socket) === false) return false;
           return Reflect.apply(send, this, arguments);
         };
         socket.addEventListener('open', () => {
@@ -6790,11 +7946,20 @@
         // Everything below reads this role's own units, also in a 秦皇地宫 party (the page parses its own copy).
         if (type === 'COMBAT_STATE' && P.array(packet.data?.partyMembers).length)
           packet = { ...packet, data: P.ownCombat(packet.data, this.character()?.role?.id) };
-        if (type === 'QINHUANG_RESPONSE' && (packet.success ?? packet.code === 200)) {
-          const command = packet.data?.action;
-          if (command === 'BROWSE')
-            this.cache.qinhuang = { parties: copy(P.array(packet.data.parties)), at: this.lastMessage };
-          if (command === 'JOIN' || command === 'CREATE') this.resetPartyFrameWait(this.character()?.role);
+        if (type === 'QINHUANG_RESPONSE' && packet.data && (packet.success ?? packet.code === 200)) {
+          const { action } = packet.data;
+          if (action === 'BROWSE')
+            Object.assign(this.cache.qinhuang ||= {}, { parties: copy(P.array(packet.data.parties)), at: this.lastMessage });
+          if (features.towerRun) {
+            const { myParty } = packet.data, party = this.cache.qinhuang ||= {};
+            if (action === 'LEAVE') party.myParty = null;
+            else if (action === 'BROWSE' || Object.hasOwn(packet.data, 'myParty')) {
+              if (myParty?.id) party.myParty = copy(myParty);
+              else delete party.myParty;
+            }
+            else if (action === 'JOIN' || action === 'CREATE') party.myParty ||= { pending: true };
+          }
+          if (action === 'JOIN' || action === 'CREATE') this.resetPartyFrameWait(this.character()?.role);
         }
         if (type === 'COMBAT_STATE') {
           const role = this.character()?.role, roleId = P.num(role?.id),
@@ -6972,9 +8137,11 @@
         if (match) this.recordArenaMatch(match);
         if (type === 'TRIAL_RESPONSE' && data?.trial) {
           const trial = data.trial, at = Date.now(), role = this.character()?.role?.id;
+          const responseRole = data.roleInfo?.role?.id ?? data.roleId ?? packet.roleId;
           const ended = this.cache.trial?.trial?.run && trial.run === null;
-          this.cache.trial = { trial: copy(trial), at };
-          if (role && trial.floor?.number > 0 && P.array(trial.floor.enemies).length) {
+          const own = responseRole == null || P.num(responseRole) === P.num(role);
+          if (own) this.cache.trial = { trial: copy(trial), at };
+          if (own && role && trial.floor?.number > 0 && P.array(trial.floor.enemies).length) {
             const { number, kind, enemies } = trial.floor;
             const record = { number, kind, at, enemies: enemies.map((e) => ({ level: P.num(e.level),
               base: Object.fromEntries(Object.keys(P.WEIGHTS).map((key) => [key, P.num(e.base?.[key])])) })) };
@@ -6982,7 +8149,7 @@
             this.cache.towerFloors = P.keptFloors([record, ...floors], at);
             writeStorage(PREFIX + ':towerFloors:' + role, this.cache.towerFloors);
           }
-          if (ended) this.onTowerEnd?.();
+          if (own && ended) this.onTowerEnd?.();
         }
         this.packetTypes.push({ type, time: this.lastMessage });
         this.packetTypes = this.packetTypes.slice(-40);
@@ -6993,15 +8160,18 @@
               (candidate.lateUntil == null || Date.now() < candidate.lateUntil));
           return current.length === 1;
         } : () => false;
-        const waiter = pending.find((w) => matchesResponse(w, packet, soleSaleOwner()));
+        const waiter = pending.find((w) => (!features.towerRun || !w.towerRequest || w.socket === socket) &&
+          matchesResponse(w, packet, soleSaleOwner()));
         if (type === 'PET_RESPONSE') this.recordPetResponse(packet, waiter);
         const answered = !!waiter;
+        let otherReply = answered;
         if (answered) waiter.answered = true;
         for (const late of this.lateWaiters || []) {
           if (Date.now() >= late.lateUntil) {
             this.lateWaiters.delete(late);
             clearTimeout(late.lateTimer);
           } else if (!answered && late.socket === socket && matchesResponse(late, packet, soleSaleOwner())) {
+            otherReply = true;
             this.lateWaiters.delete(late);
             clearTimeout(late.lateTimer);
             late.answered = true;
@@ -7009,6 +8179,7 @@
             break;
           }
         }
+        if (features.towerRun) this.settleNativeAction(packet, socket, otherReply);
         if (type === 'ERROR')
           for (const current of pending) {
             const unattributed = pending.length > 1 && current !== this.waiter,
@@ -7086,8 +8257,9 @@
       }
       sendManual(type, payload) {
         if (!this.connected || !this.sessionReady || this.waiter) return false;
-        this.socket.send(JSON.stringify({ type, payload }));
-        return true;
+        const packet = { type, payload };
+        if (features.towerRun && this.blockNativeAction(packet)) return false;
+        return this.socket.send(JSON.stringify(packet)) !== false;
       }
       invalidateRings() {
         if (this.ringsEpoch === this.ringsConfirmed || this.ringsDirtyAt == null) this.ringsDirtyAt = Date.now();
@@ -7102,6 +8274,9 @@
         const battle = host.page.battle(this);
         if (battle.stage !== 'idle' && this.warnedBattleMismatch) this.warnedBattleMismatch = false;
         return battle;
+      }
+      battleFrame() {
+        return typeof host.page.battleFrame === 'function' ? host.page.battleFrame(this) : undefined;
       }
       setBattle(start) {
         if (!start) return host.page.setBattle(this, start);
@@ -7227,6 +8402,24 @@
           cache.feedScan = scan;
         }
       }
+      qinhuangState() {
+        const current = host.page.qinhuang?.(), cached = this.cache.qinhuang;
+        return current ? { ...cached, ...current, myParty: current.myParty || cached?.myParty || null } : cached || null;
+      }
+      towerState() {
+        if (!features.towerRun) return null;
+        const character = this.character(), role = character?.role;
+        if (!role?.id) return null;
+        return { role, trial: this.cache.trial ? { ...this.cache.trial.trial, at: this.cache.trial.at } : null,
+          rings: this.cache.rings?.rings, arenaMatch: this.cache.arenaMatch,
+          maps: P.array(character.maps).map((map) => ({ id: map.id, name: map.name })),
+          qinhuang: this.qinhuangState(),
+          manualBusy: this.hasManualAction() };
+      }
+      hasManualAction() {
+        const now = Date.now();
+        return !!this.manualBusy?.() || !!this.nativeActions?.some(action => action.until > now);
+      }
       state() {
         const c = this.character();
         this.syncPetRole(c?.role?.id);
@@ -7251,6 +8444,8 @@
           'smeltingTargetExp',
         ])
           role[k] = r[k];
+        if (r.partyId != null) role.partyId = r.partyId;
+        if (r.mapName) role.mapName = r.mapName;
         const shop = this.stores().get('shop');
         return {
           role,
@@ -7272,7 +8467,8 @@
           // The client keeps the server's potion cooldowns with a local nextAvailableAt.
           potionCooldowns: P.array(c.potionCooldowns).map(cd => ({ kind: cd.kind, readyAt: P.num(cd.nextAvailableAt) })),
           invasion: this.cache.invasion && { ...this.cache.invasion, mapId: this.cache.invasionMapId },
-          qinhuang: this.cache.qinhuang || null,
+          qinhuang: features.towerRun ? this.qinhuangState() : this.cache.qinhuang || null,
+          ...(features.towerRun && { manualBusy: this.hasManualAction() }),
           ringsDirty: this.ringsEpoch !== this.ringsConfirmed,
           ringsDirtyAt: this.ringsDirtyAt ?? null,
           upgradeExp: c.upgradeExp,
@@ -7445,13 +8641,15 @@
             label: action.label || action.type,
             responseType: responseType(action),
             requestId: action.payload?.requestId,
-            roleId: this.sessionRoleId || (action.type === 'RINGS_COMMAND' ? this.character()?.role?.id : undefined),
+            roleId: this.sessionRoleId || (['RINGS_COMMAND', 'TRIAL_COMMAND'].includes(action.type)
+              ? this.character()?.role?.id : undefined),
             ...(action.type === 'PET_COMMAND' && { petAction: action.payload.action, petId: action.payload.petId,
               page: action.payload.page, petSession: this.cache.petHall }),
             ...(action.type === 'RINGS_COMMAND' && { ringsAction: action.payload.action }),
             key: responseKey(action),
             petHatch: action.petHatch,
             doubleExp: action.doubleExp,
+            towerRequest: action.towerRequest,
             resolve: trade ? (packet) => {
               this.cacheTradeRead(action, packet, trade, tradeRevision);
               resolve(packet);
@@ -7498,8 +8696,12 @@
           Object.assign(new Error(message), { code: 'SEND_FAILED' });
       }
     }
-    function applyConfig(controller, next, preserveData = false) {
+    function logStorageEnabled(controller, prefs = controller.prefs) {
+      return controller.logStore?.usesStoragePreference === false || prefs?.storage?.indexedDB === true;
+    }
+    function applyConfig(controller, next, preserveData = false, deferLogPrune = false) {
       const previous = controller.prefs;
+      const logStorageWasEnabled = logStorageEnabled(controller, previous);
       controller.prefs = next;
       if (!next.battle.smart || next.battle.mapId || !next.battle.enabled) {
         controller.smartDecision = null;
@@ -7507,8 +8709,9 @@
       }
       if (!next.disguise.enabled && controller.panel?.cover) controller.panel.toggleDisguise();
       controller.panel?.paintDisguiseButton?.();
-      if (previous.storage.indexedDB !== next.storage.indexedDB) controller.logReady = controller.syncLogStorage(controller.logs, preserveData);
-      if (!preserveData && previous.logs.keepDays !== next.logs.keepDays) controller.pruneLogs();
+      if (logStorageWasEnabled !== logStorageEnabled(controller, next))
+        controller.logReady = controller.syncLogStorage(controller.logs, preserveData);
+      if (!preserveData && !deferLogPrune && previous.logs.keepDays !== next.logs.keepDays) controller.pruneLogs();
       controller.filler?.schedule();
       controller.timer.set(next.tickMs);
       controller.lastSettings = 0;
@@ -7568,7 +8771,7 @@
         const visible = this.logs.filter((line) => visibleLog(line, role));
         const cached = quickLogs(role, this.prefs.logs.keepDays, previous ? undefined : visible);
         this.logs = mergedLogs(visible, cached);
-        if (this.prefs.storage.indexedDB && this.logStore.supported) this.logReady = this.syncLogStorage(cached);
+        if (logStorageEnabled(this) && this.logStore.supported) this.logReady = this.syncLogStorage(cached);
       }
       resetScoring() {
         this.stats?.resetPressure();
@@ -7635,6 +8838,7 @@
         this.lastSettings = 0;
         this.manualUntil = 0;
         this.bridge = new Bridge((text, level) => this.log(text, level), this.roleHint);
+        this.bridge.onNativeAction = (packet) => this.towerActionRefusal(packet);
         this.bridge.scoringNow = now;
         this.bridge.onMessage = (type, packet) => this.received(type, packet);
         this.bridge.onManualEquipmentLockResponse = (roleId, equipId, locked) =>
@@ -7647,6 +8851,12 @@
             role = sent && (!own || sent.id === own.id) ? sent : own;
           this.ensureStats(role?.id);
           if (!role || !this.stats) return;
+          const tower = features.towerRun ? this.towerMode(role.id) : null;
+          if (tower && (tower.enterAttempt || tower.phase === 'floors' || P.num(own?.mapId) === P.TOWER_MAP_ID ||
+              P.num(packet.data?.mapId ?? role.mapId) === P.TOWER_MAP_ID || this.bridge.cache.trial?.trial?.run)) {
+            this.stats.exclude();
+            return;
+          }
           let settings = packet.type === 'COMBAT_REWARD' ? role.settings || {} : {};
           try { if (typeof settings === 'string') settings = JSON.parse(settings); } catch { settings = {}; }
           this.stats.record(packet, { roleId: role.id, mapId: role.mapId, saleBalance, viewVersion: character?.viewVersion,
@@ -7667,6 +8877,11 @@
           this.flushLogs();
         });
         this.bridge.onDisconnect = () => {
+          if (features.towerRun) {
+            if (this.towerRun) this.towerNeedsStatus = true;
+            this.towerRestoreTownCheck = null;
+            this.towerRestoreBlockedMode = null;
+          }
           this.reason = '等待游戏重连';
           if (!this.prefs.reconnect.enabled) this.pause('连接中断，自动恢复已关闭');
         };
@@ -7771,12 +8986,76 @@
           clearIds: positiveIds(this.autoLockClearIds),
         });
       }
+      towerProtectedEquipmentIds(s) {
+        if (!features.towerRun) return [];
+        const ids = this.towerProtectedEquipmentSet(s);
+        return ids ? [...ids] : [];
+      }
+      towerProtectedEquipmentSet(s) {
+        if (!features.towerRun) return null;
+        const roleId = P.num(s?.role?.id);
+        if (!roleId) return null;
+        const active = readStorage(taggedKey('towerRun', roleId), null);
+        const recovery = readStorage(taggedKey('towerRecovery', roleId), null);
+        const validActive = active?.roleId === roleId && Number.isFinite(active.startedAt) &&
+          ['prepare', 'gear', 'enter', 'floors', 'restorePending', 'restore'].includes(active.phase) ? active : null;
+        const validRecovery = recovery && typeof recovery === 'object' && !Array.isArray(recovery) &&
+          (recovery.roleId == null || P.num(recovery.roleId) === roleId) ? recovery : null;
+        const positiveIds = values => P.array(values).map(value => P.num(value))
+          .filter(id => Number.isSafeInteger(id) && id > 0);
+        const activeIds = positiveIds(validActive?.original?.ids);
+        const recoveryIds = positiveIds(validRecovery?.ids);
+        if (!activeIds.length && !recoveryIds.length) return null;
+        const alternateIds = activeIds.length ? this.towerAlternateEquipmentIds(validActive, s) : [];
+        const protectedIds = new Set([...activeIds, ...recoveryIds, ...alternateIds]);
+        for (const rows of [P.array(s?.equipments), P.array(s?.warehouseEquips)])
+          for (const eq of rows) {
+            const id = P.num(eq?.id);
+            if (protectedIds.has(id) && eq.isEquipped) protectedIds.delete(id);
+          }
+        const remainingRecoveryIds = recoveryIds.filter(id => protectedIds.has(id));
+        if (remainingRecoveryIds.length < recoveryIds.length && Array.isArray(s?.equipments) && !storageBlocked) {
+          const key = taggedKey('towerRecovery', roleId);
+          try {
+            if (remainingRecoveryIds.length || validRecovery.entry)
+              host.storage.setItem(key, JSON.stringify({ ...validRecovery, ids: remainingRecoveryIds }));
+            else host.storage.removeItem(key);
+            host.storage.flush?.();
+          } catch {}
+        }
+        return protectedIds.size ? protectedIds : null;
+      }
+      towerActionRefusal(a, fallback) {
+        if (!features.towerRun) return '';
+        const payload = a?.payload || {};
+        let ids = [], reason = '不能出售';
+        if (a?.type === 'SHOP_SELL' && payload.bagItemId == null && payload.roleEquipId != null)
+          ids = [payload.roleEquipId];
+        else if (a?.type === 'SHOP_SELL_BATCH') ids = P.array(payload.roleEquipIds);
+        else if (a?.type === 'WAREHOUSE_DEPOSIT' && payload.roleEquipId != null) {
+          ids = [payload.roleEquipId];
+          reason = '不能存入仓库';
+        } else if (a?.type === 'SMITHY_SMELT_START' && payload.roleEquipId != null) {
+          ids = [payload.roleEquipId];
+          reason = '不能用于冶炼';
+        } else if (a?.type === 'MARKET_COMMAND' && ['create', 'offer'].includes(payload.action)) {
+          ids = P.array(payload.assets).filter(asset => asset?.kind === 'EQUIP').map(asset => asset.id);
+          reason = '不能上架';
+        }
+        if (!ids.length) return '';
+        const protectedIds = this.towerProtectedEquipmentSet(this.bridge.character?.() || fallback);
+        return protectedIds && ids.some(id => protectedIds.has(P.num(id)))
+          ? '浮屠原装备尚未恢复，' + reason
+          : '';
+      }
       autoLockContext(s) {
         const roleId = P.num(s?.role?.id);
         if (roleId) this.ensureAutoLockState(roleId);
         const moveIds = [...(this.autoLockMoveIds?.values?.() || [])].flat()
           .map(value => P.num(value)).filter(value => Number.isSafeInteger(value) && value > 0);
-        return { ...s, ledger: this.ledger, autoLockedIds: P.array(this.autoLockedIds), autoLockClearIds: P.array(this.autoLockClearIds),
+        return { ...s, ledger: this.ledger,
+          ...(features.towerRun && { towerProtectedEquipIds: this.towerProtectedEquipmentIds(s) }),
+          autoLockedIds: P.array(this.autoLockedIds), autoLockClearIds: P.array(this.autoLockClearIds),
           autoLockClearRequested: P.array(this.autoLockClearIds).length > 0,
           autoLockMoveIds: [...new Set(moveIds)] };
       }
@@ -7892,7 +9171,970 @@
       saveProfile() {
         writeStorage(PREFIX + ':gearProfile:' + this.gearRoleId, this.gearProfile);
       }
+      towerMode(roleId) {
+        if (!features.towerRun) return null;
+        roleId = P.num(roleId);
+        if (!roleId) return null;
+        let raw;
+        try { raw = host.storage.getItem(taggedKey('towerRun', roleId)); }
+        catch { raw = null; }
+        if (this.towerRoleId !== roleId || this.towerRaw !== raw) {
+          this.towerRoleId = roleId;
+          this.towerRaw = raw;
+          const saved = P.parse(raw, null);
+          this.towerRun = saved?.roleId === roleId && Number.isFinite(saved.startedAt) &&
+            ['prepare', 'gear', 'enter', 'floors', 'restorePending', 'restore'].includes(saved.phase) ? saved : null;
+          this.towerNeedsStatus = !!this.towerRun;
+        }
+        return this.towerRun || null;
+      }
+      towerStopRequested(mode) {
+        if (!features.towerRun) return false;
+        return readStorage(taggedKey('towerStop', mode.roleId), null) === (mode.generation ?? mode.startedAt);
+      }
+      holdsTowerLease(roleId) {
+        const lease = readStorage(taggedKey('lease', roleId), null);
+        return !!lease && lease.id === this.id && lease.until > Date.now();
+      }
+      towerCanDispatch(mode, renew = false) {
+        // The persisted generation and stop marker fence cached work, including socket callbacks.
+        return this.holdsTowerLease(mode.roleId) && this.towerMode(mode.roleId) === mode &&
+          (mode.stopped || !this.towerStopRequested(mode)) && (!renew || this.acquireLease());
+      }
+      saveTower(mode, create = false, expected = mode) {
+        if (!features.towerRun) return false;
+        const current = this.towerMode(mode.roleId);
+        if (storageBlocked || !this.holdsTowerLease(mode.roleId) || (create ? current : current !== expected)) return false;
+        const key = taggedKey('towerRun', mode.roleId), raw = JSON.stringify(mode);
+        host.storage.setItem(key, raw);
+        if (host.storage.getItem(key) !== raw) return false;
+        this.towerRaw = raw;
+        this.towerRun = mode;
+        return true;
+      }
+      persistTower(mode, create = false, expected = mode) {
+        if (!this.saveTower(mode, create, expected)) throw Object.assign(new Error('无法保存浮屠状态'), { code: 'TOWER_INTERRUPTED' });
+        host.storage.flush?.();
+      }
+      finishTower(mode, { recovery = false } = {}) {
+        if (!this.holdsTowerLease(mode.roleId) || this.towerMode(mode.roleId) !== mode || storageBlocked) return;
+        if (recovery) {
+          const key = taggedKey('towerRecovery', mode.roleId), saved = readStorage(key, null);
+          const s = this.bridge.state(), worn = new Set(P.pieceIds(P.profilePieces(s || {})));
+          const ids = [...new Set([...P.array(saved?.ids), ...P.array(mode.original?.ids)])].filter(id => !worn.has(id));
+          const entry = saved?.entry ?? null;
+          if (ids.length || entry) host.storage.setItem(key, JSON.stringify({ ids, entry }));
+        }
+        host.storage.removeItem(taggedKey('towerRun', mode.roleId));
+        if (this.towerStopRequested(mode)) host.storage.removeItem(taggedKey('towerStop', mode.roleId));
+        host.storage.flush?.();
+        this.towerRaw = null;
+        this.towerRun = null;
+        this.towerNeedsStatus = false;
+        this.towerRestoreTownCheck = null;
+        this.towerRestoreBlockedMode = null;
+        if (!this.enabled) this.releaseLease();
+        this.paint();
+      }
+      towerCommand(s, command, requestId) {
+        return { ...P.action('TRIAL_COMMAND', { action: command, revision: s.trial?.revision,
+          ...(requestId && { requestId }) }, command === 'status' ? '读取浮屠状态' : '进入浮屠', 'trial',
+        { responseType: 'TRIAL_RESPONSE' }), towerRequest: true };
+      }
+      async towerRequest(a, mode, onSend) {
+        const phase = mode?.phase;
+        const beforeSend = () => {
+          if (mode) {
+            const state = this.bridge.state(), enter = a.type === 'TRIAL_COMMAND' && a.payload?.action === 'enter';
+            if (!this.towerCanDispatch(mode, true) || phase !== mode.phase || P.num(state?.role?.id) !== mode.roleId ||
+                (a.towerGear && (P.towerInside(state) || (mode.phase === 'restore' && mode.stopped
+                  ? !this.towerRestoreTown(state) : P.num(state.role.mapId) !== P.TOWER_TOWN_ID))) ||
+                (a.type === 'ENTER_MAP' && P.towerInside(state) && !(mode.ended && !state.trial?.run)))
+              throw Object.assign(new Error('浮屠状态已变化'), { code: 'TOWER_INTERRUPTED' });
+            if (a.towerGear || a.type === 'ENTER_MAP' || enter) this.towerCheckExclusive(state);
+            if ((a.towerGear || a.type === 'ENTER_MAP' || enter) && !mode.stopped && !mode.ended &&
+                !mode.adopt && !this.towerQuoteMatches(mode, state))
+              throw Object.assign(new Error('浮屠状态已变化，请重新确认'), { code: 'TOWER_QUOTE_CHANGED' });
+            if (enter && (mode.stopped || mode.enterAttempt || !this.towerQuoteMatches(mode, state) ||
+                P.num(state.role.mapId) !== P.TOWER_TOWN_ID || this.bridge.battle().stage !== 'idle'))
+              throw Object.assign(new Error('浮屠状态已变化，请重新确认'), { code: 'TOWER_QUOTE_CHANGED' });
+          }
+          onSend?.();
+          if (mode && (!this.towerCanDispatch(mode) || phase !== mode.phase))
+            throw Object.assign(new Error('浮屠状态已变化'), { code: 'TOWER_INTERRUPTED' });
+        };
+        ensureRequestId(a);
+        const reply = await this.bridge.request(a, TOWER_TIMEOUT_MS, beforeSend);
+        if (!(reply?.success ?? reply?.code === 200))
+          throw Object.assign(new Error(safeMessage(reply?.message || '操作未成功')), {
+            code: 'SERVER_ERROR', requestId: reply?.data?.requestId ?? reply?.requestId,
+          });
+        return reply;
+      }
+      towerCheckExclusive(s) {
+        const reason = this.towerExclusiveReason(s) || (s.manualBusy ? '有手动操作尚未完成' : '');
+        if (reason) throw Object.assign(new Error(reason), { code: 'TOWER_EXCLUSIVE' });
+      }
+      towerProgress(mode, phase) {
+        mode.phase = phase;
+        mode.retry = null;
+        mode.failures = {};
+        mode.reservationSince = null;
+        this.saveTower(mode);
+        this.timer?.soon?.(ACTION_GAP_MS);
+      }
+      towerRestoreCheckpoint(mode, s) {
+        const ids = new Set([...mode.original.ids, ...P.array(mode.relock), ...this.towerAlternateEquipmentIds(mode, s)]);
+        const pieces = (items) => P.array(items).filter(eq => eq.isEquipped || ids.has(P.num(eq.id)))
+          .map(eq => [P.num(eq.id), !!eq.isEquipped, !!eq.isLocked].join(':')).sort();
+        return JSON.stringify([mode.phase === 'restore' ? null : s?.role?.mapId,
+          s?.role?.level, s?.equipments?.length, !!s?.trial?.run,
+          s?.inventoryCapacity?.equip, !!s?.manualBusy, this.towerExclusiveReason(s),
+          pieces(s?.equipments), pieces(s?.warehouseEquips)]);
+      }
+      towerBlockRestore(mode, message) {
+        mode.restoreBlocked = this.towerRestoreCheckpoint(mode, this.bridge.state());
+        const repeated = mode.restoreBlockReason === message;
+        mode.restoreBlockReason = message;
+        mode.retry = null;
+        this.persistTower(mode);
+        this.towerRestoreBlockedMode = mode;
+        if (!repeated) this.log('浮屠：' + safeMessage(message) + '；原装备记录已保留', 'warning');
+      }
+      towerAbort(mode, message, terminal = false) {
+        if (!this.holdsTowerLease(mode.roleId) || this.towerMode(mode.roleId) !== mode) return;
+        if (terminal && mode.original && (mode.phase === 'restorePending' || mode.phase === 'restore')) {
+          this.towerBlockRestore(mode, message);
+          return;
+        }
+        if (!mode.warned) {
+          this.log('浮屠一轮已停止：' + safeMessage(message), 'warning');
+          mode.warned = true;
+        }
+        if (terminal && !mode.original) { this.finishTower(mode, { recovery: true }); return; }
+        mode.stopped = true;
+        this.towerProgress(mode, 'restorePending');
+        if (!mode.original && !mode.enterAttempt) this.finishTower(mode);
+      }
+      towerFailure(mode, key, label, error, partialGear = false) {
+        if (!this.towerCanDispatch(mode) || ['TOWER_INTERRUPTED', 'DISCONNECTED', 'CONNECTION_NOT_READY'].includes(error.code))
+          return false;
+        const restoring = mode.phase === 'restorePending' || mode.phase === 'restore';
+        if (error.code === 'TOWER_EXCLUSIVE' && !restoring) { this.towerAbort(mode, error.message); return false; }
+        if (error.code === 'TOWER_QUOTE_CHANGED') { this.towerAbort(mode, error.message); return false; }
+        if (responseBusy(error)) {
+          const now = Date.now();
+          mode.reservationSince ??= now;
+          if (now - mode.reservationSince < TOWER_RETRY_WINDOW_MS) {
+            mode.retry = { key, after: now + RESERVATION_RETRY_MS };
+            this.saveTower(mode);
+            this.timer?.soon?.(RESERVATION_RETRY_MS);
+            return false;
+          }
+          this.towerAbort(mode, label + '：操作持续占用', restoring || !!mode.enterAttempt);
+          return false;
+        }
+        mode.reservationSince = null;
+        const failures = mode.failures ||= {}, attempts = failures[key] = (failures[key] || 0) + 1;
+        mode.retry = { key, after: Date.now() + TOWER_STATUS_MS };
+        this.saveTower(mode);
+        if (attempts < TOWER_MAX_ATTEMPTS) {
+          this.timer?.soon?.(TOWER_STATUS_MS);
+          return false;
+        }
+        this.timer?.soon?.(ACTION_GAP_MS);
+        if (partialGear && error.code !== 'TOWER_EXCLUSIVE') return true;
+        this.towerAbort(mode, label + '失败 ' + TOWER_MAX_ATTEMPTS + ' 次（' + safeMessage(error.message) + '）',
+          restoring || !!mode.enterAttempt);
+        return true;
+      }
+      towerRunProgress(mode, run) {
+        const startFloor = P.num(run.startFloor) || mode.startFloor, floor = P.num(run.floor) || startFloor;
+        return { runId: run.runId ?? run.id ?? null, startFloor,
+          cleared: Math.max(0, P.num(run.cleared, floor - startFloor)), enterAttempt: null,
+          ...(mode.floor !== floor || mode.challenge && mode.challenge.floor !== floor
+            ? this.towerNextFloor(mode, floor, Date.now()) : { floor, floorProgressAt: mode.floorProgressAt ?? Date.now() }) };
+      }
+      towerNextFloor(mode, floor, now) {
+        const finished = mode.challenge;
+        const finishedBattles = P.array(mode.finishedBattles);
+        return { floor, floorProgressAt: now, challenge: null,
+          finishedBattles: finished?.battleId != null || finished?.sessionId != null
+            ? [...finishedBattles, { battleId: finished.battleId, sessionId: finished.sessionId }]
+            : finishedBattles };
+      }
+      towerAdopt(mode, s) {
+        const entered = !!mode.enterAttempt;
+        Object.assign(mode, this.towerRunProgress(mode, s.trial.run));
+        this.towerProgress(mode, mode.stopped ? 'restorePending' : 'floors');
+        this.log(entered ? '进入浮屠第 ' + mode.startFloor + ' 层' : '已在浮屠中，沿用当前装备');
+      }
+      async towerStatusRead(mode, s, failureKey = 'status', onReply) {
+        try {
+          const reply = await this.towerRequest(this.towerCommand(s, 'status'), mode);
+          const state = this.bridge.state();
+          if (!this.towerCanDispatch(mode) || P.num(state?.role?.id) !== mode.roleId) return null;
+          if (!reply.data?.trial || !this.towerTrialKnown(mode, state)) throw new Error('试炼状态不完整');
+          this.towerNeedsStatus = false;
+          if (mode.retry?.key === 'status') mode.retry = null;
+          if (mode.failures?.status) {
+            delete mode.failures.status;
+            this.saveTower(mode);
+          }
+          onReply?.(reply);
+          return state;
+        } catch (error) {
+          if (failureKey) this.towerFailure(mode, failureKey, '读取浮屠状态', error);
+          return null;
+        }
+      }
+      async towerTravel(mode, s, now) {
+        const fromSettledTower = mode.ended && P.num(s.role.mapId) === P.TOWER_MAP_ID;
+        if (!fromSettledTower && this.bridge.battle().stage !== 'idle') {
+          try {
+            if (!this.towerCanDispatch(mode, true)) return;
+            this.towerCheckExclusive(s);
+            if (mode.stopBattleAt != null) {
+              if (now - mode.stopBattleAt < TOWER_TIMEOUT_MS) return;
+              mode.stopBattleAt = null;
+              this.towerFailure(mode, 'stopBattle', '停止战斗', new Error('未收到战斗停止状态'));
+            } else if (this.bridge.sendManual('COMBAT_STOP', {})) {
+              mode.stopBattleAt = now;
+              this.saveTower(mode);
+              this.timer?.soon?.(TOWER_TIMEOUT_MS);
+            } else throw Object.assign(new Error('操作占用中'), { code: 'REQUEST_PENDING' });
+          } catch (error) {
+            this.towerFailure(mode, 'stopBattle', '停止战斗', error);
+          }
+          return;
+        }
+        mode.stopBattleAt = null;
+        if (P.num(s.role.mapId) === P.TOWER_TOWN_ID) return true;
+        const a = P.action('ENTER_MAP', { mapId: P.TOWER_TOWN_ID }, '前往洛阳', 'travel');
+        try {
+          await this.towerRequest(a, mode, () => {
+            if (mode.travelLogged) return;
+            mode.travelLogged = true;
+            this.log(a.label);
+          });
+          if (!this.towerCanDispatch(mode)) return false;
+          if (P.num(this.bridge.state()?.role?.mapId) !== P.TOWER_TOWN_ID) throw new Error('未确认到达洛阳');
+          return true;
+        } catch (error) {
+          this.towerFailure(mode, 'travel', a.label, error);
+          return false;
+        }
+      }
+      towerReconcileLock(mode, verifiedInventory) {
+        const pending = mode.pendingLock;
+        if (!pending) return;
+        const id = P.num(pending.roleEquipId), equipment = P.array(verifiedInventory || this.bridge.state()?.equipments)
+          .find(item => P.num(item.id) === id);
+        if (!equipment) {
+          if (verifiedInventory) pending.checkedAbsent = true;
+          return;
+        }
+        if (!!equipment.isLocked !== !!pending.locked) {
+          if (verifiedInventory) mode.pendingLock = null;
+          return;
+        }
+        const action = P.action('SET_EQUIPMENT_LOCK', { roleEquipId: id, locked: !!pending.locked },
+          '设置装备锁定', 'lock');
+        this.autoLockResult({ ...action, autoLockMove: !pending.locked }, mode.roleId, true);
+        if (pending.locked) mode.relock = P.array(mode.relock).filter(value => P.num(value) !== id);
+        mode.pendingLock = null;
+      }
+      towerReconcileWithdrawal(mode, s, pending = mode.pendingWithdrawal) {
+        if (!pending) return null;
+        const sourceId = P.num(pending.sourceId), original = mode.original;
+        if (pending === mode.pendingWithdrawal) mode.pendingWithdrawal = null;
+        if (mode.unidentifiedWithdrawals) delete mode.unidentifiedWithdrawals[sourceId];
+        if (P.array(s?.warehouseEquips).some(eq => P.num(eq.id) === sourceId)) {
+          return null;
+        }
+        const identity = pending.identity ?? original?.identities?.[sourceId];
+        const priorIds = new Set([...P.array(pending.bagIds).map(P.num),
+          ...P.array(original?.ids).filter(id => id !== sourceId)]);
+        const matches = this.towerGearMatches(s?.equipments, identity, priorIds);
+        if (matches.length !== 1) {
+          (mode.unidentifiedWithdrawals ||= {})[sourceId] = pending;
+          return null;
+        }
+        this.towerRemapGear(mode, sourceId, matches[0], pending.profile);
+        return matches[0];
+      }
+      towerGearMatches(inventory, identity, priorIds) {
+        if (!identity) return [];
+        return P.array(inventory).filter(eq => !priorIds.has(P.num(eq.id)) && towerEquipmentIdentity(eq) === identity)
+          .map(eq => P.num(eq.id));
+      }
+      towerObserveOriginalGear(mode, s) {
+        const original = mode.original;
+        if (!original) return;
+        const names = original.names ||= {}, identities = original.identities ||= {};
+        const inventory = P.array(s.equipments).concat(P.array(s.warehouseEquips));
+        const recorded = new Set(original.ids), present = new Set();
+        let changed = false;
+        for (const eq of inventory) {
+          const id = P.num(eq.id);
+          if (!recorded.has(id)) continue;
+          const name = P.template(eq).name;
+          if (!names[id] && name) { names[id] = name; changed = true; }
+          if (!identities[id]) {
+            const identity = towerEquipmentIdentity(eq);
+            if (identity) { identities[id] = identity; changed = true; }
+          }
+          if (identities[id]) present.add(identities[id]);
+        }
+        if (changed) original.inventoryIds ??= P.pieceIds(inventory);
+        // A second matching item already seen alongside the original cannot later stand in for it.
+        if (present.size && !mode.pendingWithdrawal && original.inventoryIds) {
+          const known = new Set(original.inventoryIds);
+          for (const eq of inventory) {
+            const id = P.num(eq.id);
+            if (!recorded.has(id) && !known.has(id) && present.has(towerEquipmentIdentity(eq))) {
+              original.inventoryIds.push(id);
+              known.add(id);
+              changed = true;
+            }
+          }
+        }
+        if (changed) this.persistTower(mode);
+      }
+      towerAlternateEquipmentIds(mode, s) {
+        const original = mode.original;
+        const withdrawals = [mode.pendingWithdrawal, ...Object.values(mode.unidentifiedWithdrawals || {})].filter(Boolean);
+        if (!original?.identities && !withdrawals.length) return [];
+        const bag = P.array(s?.equipments), warehouse = P.array(s?.warehouseEquips), inventory = bag.concat(warehouse);
+        const owned = new Set(inventory.map(eq => P.num(eq.id)));
+        const missing = P.array(original?.ids).filter(id => !owned.has(P.num(id)));
+        if (!missing.length && !withdrawals.length) return [];
+        const priorIds = new Set([...P.array(original?.inventoryIds), ...P.array(original?.ids)]);
+        const matches = missing.flatMap(id => this.towerGearMatches(inventory, original.identities?.[id], priorIds));
+        for (const pending of withdrawals) {
+          if (original?.ids.includes(pending.sourceId) && !warehouse.some(eq => P.num(eq.id) === pending.sourceId))
+            matches.push(...this.towerGearMatches(bag, pending.identity, new Set(P.array(pending.bagIds))));
+        }
+        return matches;
+      }
+      towerRemapGear(mode, oldId, newId, profile) {
+        if (oldId === newId) return;
+        const remap = values => P.array(values).map(value => P.num(value) === oldId ? newId : value);
+        if (Array.isArray(mode.target)) mode.target = remap(mode.target);
+        if (mode.original && Array.isArray(mode.original.ids)) {
+          const original = mode.original;
+          original.ids = remap(original.ids);
+          original.pending = remap(original.pending);
+          if (original.names?.[oldId]) original.names[newId] = original.names[oldId];
+          if (original.identities?.[oldId]) original.identities[newId] = original.identities[oldId];
+          if (original.failures?.[oldId]) original.failures[newId] = original.failures[oldId];
+        }
+        mode.relock = remap(mode.relock);
+        if (mode.pendingLock?.roleEquipId === oldId) mode.pendingLock.roleEquipId = newId;
+        const loadout = this.gearProfile?.loadouts?.[profile];
+        if (Array.isArray(loadout)) {
+          this.gearProfile.loadouts[profile] = remap(loadout);
+          this.saveProfile();
+        }
+      }
+      async towerVerifyMissingGear(mode) {
+        try {
+          const reply = await this.towerRequest({ ...P.action('ENTER_GAME', {}, '核对原装备', 'read'), towerGear: true }, mode);
+          const { role, equipments, warehouse, viewVersion } = reply.data || {}, character = this.bridge.character();
+          if (!this.towerCanDispatch(mode) || mode.phase !== 'restore') return;
+          if (P.num(role?.id) !== mode.roleId || P.num(character?.role?.id) !== mode.roleId ||
+              viewVersion && Number(character?.viewVersion) > Number(viewVersion) ||
+              !Array.isArray(equipments) || !Array.isArray(warehouse?.equips)) throw new Error('装备清单不完整');
+          const inventoryState = { equipments, warehouseEquips: warehouse.equips };
+          let remapped = this.towerReconcileWithdrawal(mode, inventoryState) != null;
+          for (const pending of Object.values(mode.unidentifiedWithdrawals || {}))
+            if (this.towerReconcileWithdrawal(mode, inventoryState, pending) != null) remapped = true;
+          const { original } = mode, inventory = equipments.concat(warehouse.equips);
+          const owned = new Set(inventory.map(eq => P.num(eq.id))),
+            priorIds = new Set([...P.array(original.inventoryIds), ...original.ids]);
+          const missing = original.ids.filter(id => !owned.has(id)), unidentified = [];
+          for (const id of missing) {
+            const identity = original.identities?.[id];
+            const matches = mode.unidentifiedWithdrawals?.[id] ||
+              missing.some(other => other !== id && original.identities?.[other] === identity) ? [] :
+              this.towerGearMatches(inventory, identity, priorIds);
+            if (matches.length === 1) {
+              this.towerRemapGear(mode, id, matches[0], original.profile);
+              remapped = true;
+            } else unidentified.push(id);
+          }
+          for (const id of original.ids) {
+            const duplicate = equipments.some(eq => P.num(eq.id) === id) && warehouse.equips.some(eq => P.num(eq.id) === id);
+            if ((mode.unidentifiedWithdrawals?.[id] || duplicate) && !unidentified.includes(id)) unidentified.push(id);
+          }
+          if (unidentified.length && !remapped) {
+            const names = unidentified.map(id => original.names?.[id] || this.gearProfile.names?.[id] || '#' + id);
+            this.towerBlockRestore(mode, '无法确认原装备「' + names.join('」「') + '」');
+            return;
+          }
+          mode.retry = null;
+          if (mode.failures) delete mode.failures.missingGear;
+          this.persistTower(mode);
+          this.timer?.soon?.(ACTION_GAP_MS);
+        } catch (error) {
+          this.towerFailure(mode, 'missingGear', '核对原装备', error);
+        }
+      }
+      async towerGear(mode, s) {
+        const phase = mode.phase, restore = phase === 'restore', desired = restore ? mode.original.ids : mode.target;
+        const profile = restore ? mode.original.profile : 'tower';
+        const gear = P.array(s.equipments), warehouse = P.array(s.warehouseEquips);
+        if (restore && mode.pendingLock) {
+          this.towerReconcileLock(mode);
+          if (!mode.pendingLock) this.persistTower(mode);
+        }
+        if (mode.gearPending || restore && mode.pendingLock && (!mode.pendingLock.checkedAbsent ||
+            gear.some(eq => P.num(eq.id) === P.num(mode.pendingLock.roleEquipId)))) {
+          try {
+            const reply = await this.towerRequest({ ...P.action('ENTER_GAME', {}, '核对换装结果', 'read'), towerGear: true }, mode);
+            if (!this.towerCanDispatch(mode) || mode.phase !== phase ||
+                P.num(this.bridge.state()?.role?.id) !== mode.roleId) return;
+            if ((mode.pendingLock || mode.pendingWithdrawal) &&
+                (P.num(reply.data?.role?.id) !== mode.roleId || !Array.isArray(reply.data?.equipments) ||
+                  mode.pendingWithdrawal && !Array.isArray(reply.data?.warehouse?.equips)))
+              throw new Error('装备清单不完整');
+            if (mode.pendingWithdrawal) this.towerReconcileWithdrawal(mode,
+              { equipments: reply.data.equipments, warehouseEquips: reply.data.warehouse.equips });
+            this.towerReconcileLock(mode, reply.data?.equipments);
+            mode.gearPending = false;
+            mode.retry = null;
+            if (mode.failures) delete mode.failures.verifyGear;
+            this.persistTower(mode);
+            this.timer?.soon?.(ACTION_GAP_MS);
+          } catch (error) {
+            if (this.towerFailure(mode, 'verifyGear', '核对换装结果', error, true)) {
+              if (restore) { this.towerBlockRestore(mode, '未能核对换装结果'); return; }
+              mode.gearPending = false;
+              mode.skipGear = mode.skipRelock = true;
+              mode.retry = null;
+              this.saveTower(mode);
+            }
+          }
+          return;
+        }
+        const unidentified = desired.filter(id => id === mode.pendingWithdrawal?.sourceId || mode.unidentifiedWithdrawals?.[id] ||
+          gear.some(eq => P.num(eq.id) === id) && warehouse.some(eq => P.num(eq.id) === id));
+        const context = this.autoLockContext(s);
+        const { move, partial, blocker } = mode.skipGear ? { move: null, partial: true } :
+          P.towerGearMove(context, this.prefs, desired, profile, restore, unidentified);
+        const unlock = move?.towerTakeOff ? gear.filter(e => P.num(e.id) === move.payload.roleEquipId &&
+          e.isLocked && this.autoLockedIds.includes(P.num(e.id))).map(e => P.num(e.id)) : P.autoLockMoveTargets(move, context);
+        const relock = !move && !mode.skipRelock ? P.array(mode.relock).find(id => gear.some(e => P.num(e.id) === id && !e.isLocked)) : null;
+        const lockId = unlock[0] ?? relock;
+        let a = move, equipId = move?.payload.roleEquipId;
+        if (lockId != null) a = P.action('SET_EQUIPMENT_LOCK', { roleEquipId: lockId, locked: relock != null }, '设置装备锁定', 'lock');
+        else if (move?.unequipFirst) {
+          equipId = move.unequipFirst;
+          a = P.action('EQUIP_ITEM', { roleEquipId: equipId }, '换下「' + move.unequipName + '」', 'gear');
+        }
+        if (a) {
+          const key = JSON.stringify([a.type, a.payload]);
+          let withdrawnId = null;
+          try {
+            const reply = await this.towerRequest({ ...a, towerGear: true }, mode, () => {
+              mode.gearPending = true;
+              if (a.type === 'SET_EQUIPMENT_LOCK')
+                mode.pendingLock = { roleEquipId: lockId, locked: !!a.payload.locked };
+              if (a.type === 'WAREHOUSE_WITHDRAW') {
+                const source = P.array(s.warehouseEquips).find(item => P.num(item.id) === P.num(a.payload.roleEquipId));
+                mode.pendingWithdrawal = source ? { sourceId: P.num(source.id), profile,
+                  bagIds: gear.map(item => P.num(item.id)), identity: towerEquipmentIdentity(source) } : null;
+              }
+              if (unlock.length && !mode.relock.includes(lockId)) {
+                mode.relock.push(lockId);
+              }
+              this.persistTower(mode);
+            });
+            if (!this.towerCanDispatch(mode) || mode.phase !== phase ||
+                P.num(this.bridge.state()?.role?.id) !== mode.roleId) return;
+            if (a.type === 'WAREHOUSE_WITHDRAW' && Array.isArray(reply.data?.equipments) &&
+                Array.isArray(reply.data?.warehouse?.equips))
+              withdrawnId = this.towerReconcileWithdrawal(mode,
+                { equipments: reply.data.equipments, warehouseEquips: reply.data.warehouse.equips });
+            const current = P.array(this.bridge.state()?.equipments).find(e => P.num(e.id) === (lockId ?? withdrawnId ?? equipId));
+            if (!this.towerCanDispatch(mode) || this.towerRoleId !== mode.roleId) return;
+            if (lockId != null) {
+              if (!current || !!current.isLocked !== a.payload.locked) throw new Error('未确认装备锁定状态');
+              this.autoLockResult({ ...a, autoLockMove: !a.payload.locked }, mode.roleId, true);
+              mode.pendingLock = null;
+              if (relock != null) mode.relock = mode.relock.filter(id => id !== relock);
+            } else {
+              const done = a.type === 'WAREHOUSE_WITHDRAW' ? withdrawnId != null :
+                !!current && !!current.isEquipped === !(move.unequipFirst || move.towerTakeOff);
+              if (!done) throw new Error('未确认换装结果');
+            }
+            if (this.towerRun !== mode) return;
+            mode.gearPending = false;
+            mode.retry = null;
+            if (mode.failures) delete mode.failures[key];
+            this.saveTower(mode);
+            this.timer?.soon?.(ACTION_GAP_MS);
+          } catch (error) {
+            if (this.towerRun !== mode) return;
+            if (error.code === 'SERVER_ERROR') {
+              if (!error.serverMessage) {
+                mode.gearPending = false;
+                mode.pendingLock = null;
+                mode.pendingWithdrawal = null;
+                this.saveTower(mode);
+              }
+            }
+            if (mode.stopped && !restore) return;
+            if (this.towerFailure(mode, key, a.label, error, true)) {
+              if (restore) { this.towerBlockRestore(mode, a.label + '失败：' + error.message); return; }
+              mode.skipGear = true;
+              if (relock != null) mode.skipRelock = true;
+              mode.retry = null;
+              this.saveTower(mode);
+            }
+          }
+          return;
+        }
+        const g = this.gearProfile;
+        if (restore) {
+          if (partial) {
+            const owned = new Set(gear.concat(warehouse).map(eq => P.num(eq.id)));
+            if (unidentified.length || desired.some(id => !owned.has(id))) await this.towerVerifyMissingGear(mode);
+            else this.towerBlockRestore(mode, blocker || '原装备暂时无法全部换回');
+            return;
+          }
+          if (mode.original.missing?.length) {
+            this.towerBlockRestore(mode, '无法确认原装备「' + mode.original.missing.join('」「') + '」');
+            return;
+          }
+          Object.assign(g, { worn: profile, pending: mode.original.pending, failures: mode.original.failures });
+          this.saveProfile();
+          this.finishTower(mode, { recovery: !!mode.pendingLock });
+        } else {
+          g.worn = 'tower';
+          if (!partial && !mode.partial && !mode.skipGear) g.loadouts.tower = P.pieceIds(P.profilePieces(s));
+          this.saveProfile();
+          if (partial || mode.partial || mode.skipRelock) this.log('浮屠：换装未全部完成，沿用已穿装备', 'warning');
+          mode.skipGear = mode.skipRelock = false;
+          this.towerProgress(mode, 'enter');
+        }
+      }
+      async towerEnter(mode, s) {
+        const fresh = await this.towerStatusRead(mode, s);
+        if (!fresh) return;
+        if (!this.towerQuoteMatches(mode, fresh)) {
+          this.towerAbort(mode, '浮屠状态或铜钱已变化，请重新确认');
+          return;
+        }
+        const a = this.towerCommand(fresh, 'enter', mode.confirmationId);
+        try {
+          const dispatch = () => this.towerRequest(a, mode, () => {
+            // Reconcile a lost reply against the balance immediately before this single dispatch.
+            const role = this.bridge.character()?.role, money = role?.money ?? role?.moneyCopper;
+            mode.enterAttempt = { id: a.payload.requestId,
+              moneyBefore: money == null ? null : P.num(money, null),
+              checkBy: Date.now() + TOWER_RETRY_WINDOW_MS };
+            this.persistTower(mode);
+          });
+          const locks = host.locks;
+          if (locks?.request) {
+            await locks.request(taggedKey('tower-payment', mode.roleId), { ifAvailable: true }, (lock) => {
+              if (!lock) throw Object.assign(new Error('浮屠门票操作占用中'), { code: 'REQUEST_PENDING' });
+              return dispatch();
+            });
+          } else await dispatch();
+          const updated = this.bridge.state();
+          if (!this.towerCanDispatch(mode) || P.num(updated?.role?.id) !== mode.roleId) return;
+          if (updated.trial?.run) this.towerAdopt(mode, updated);
+          else if (this.towerSettlement(mode, updated)) this.towerEnd(mode, updated);
+        } catch (error) {
+          if (!this.towerCanDispatch(mode) || mode.stopped) return;
+          if (!mode.enterAttempt) {
+            this.towerFailure(mode, 'enter', '进入浮屠', error);
+            return;
+          }
+          if (error.code === 'SERVER_ERROR' && String(error.requestId) === String(a.payload.requestId)) {
+            mode.enterAttempt = null;
+            this.towerAbort(mode, '进入浮屠：' + error.message);
+            return;
+          }
+        }
+        this.timer?.soon?.(ACTION_GAP_MS);
+      }
+      towerQuoteMatches(mode, s) {
+        return mode.revision != null && s.trial?.run === null && s.trial.revision === mode.revision &&
+          String(s.trial.lastSettlement?.runId ?? null) === String(mode.previousSettlement ?? null) &&
+          P.num(s.trial.startFloor) === mode.startFloor &&
+          P.towerFeeKnown(s) && P.num(s.trial.entryFee) === mode.quotedFee && P.num(s.role.money) >= mode.quotedFee;
+      }
+      async towerReconcileEntry(mode, s, now) {
+        const attempt = mode.enterAttempt;
+        attempt.checkBy ??= mode.entryCheckBy ?? now + TOWER_RETRY_WINDOW_MS;
+        const knownMoney = role => {
+          const money = role?.money ?? role?.moneyCopper;
+          return money != null && P.num(role.id) === mode.roleId ? P.num(money, null) : null;
+        };
+        let fresh = null, money = null;
+        // After an offline restart, spend one remaining read before applying the expired deadline.
+        if (P.num(attempt.reads) < TOWER_MAX_ATTEMPTS) {
+          attempt.reads = P.num(attempt.reads) + 1;
+          this.persistTower(mode);
+          fresh = await this.towerStatusRead(mode, s, null, reply => { money = knownMoney(reply.data?.roleInfo?.role); });
+        }
+        s = fresh || this.bridge.state();
+        if (!this.towerCanDispatch(mode) || P.num(s?.role?.id) !== mode.roleId) return;
+        if (s.trial?.run) { this.towerAdopt(mode, s); return; }
+        if (this.towerSettlement(mode, s)) {
+          this.towerEnd(mode, s);
+          if (mode.stopped && fresh) this.towerNoteTownStatus(mode, fresh);
+          return;
+        }
+        if (fresh?.trial.run === null) attempt.noRunConfirmed = true;
+        if (Date.now() < attempt.checkBy && P.num(attempt.reads) < TOWER_MAX_ATTEMPTS) {
+          const after = Math.min(attempt.checkBy, Date.now() + TOWER_STATUS_MS);
+          mode.retry = { key: 'reconcileEnter', after };
+          this.persistTower(mode);
+          this.timer?.soon?.(after - Date.now());
+          return;
+        }
+        if (money == null && Number.isFinite(attempt.moneyBefore) && !attempt.balanceRead &&
+            P.num(s.role.mapId) !== P.TOWER_MAP_ID) {
+          attempt.balanceRead = true;
+          this.persistTower(mode);
+          try {
+            const reply = await this.towerRequest(P.action('ENTER_GAME', {}, '核对浮屠门票余额', 'read'), mode);
+            money = knownMoney(reply.data?.role);
+          } catch {}
+          const updated = this.bridge.state();
+          if (!this.towerCanDispatch(mode) || P.num(updated?.role?.id) !== mode.roleId) return;
+          s = { ...updated, trial: updated.trial ?? s.trial };
+          if (s.trial?.run) { this.towerAdopt(mode, s); return; }
+          if (this.towerSettlement(mode, s)) { this.towerEnd(mode, s); return; }
+        }
+        const confirmedClosed = attempt.noRunConfirmed && P.num(s.role.mapId) !== P.TOWER_MAP_ID;
+        const balanceKnown = Number.isFinite(attempt.moneyBefore) && Number.isFinite(money) && Number.isFinite(mode.quotedFee);
+        const charged = balanceKnown && mode.quotedFee > 0 && attempt.moneyBefore - money >= mode.quotedFee;
+        mode.enterAttempt = null;
+        if (charged) {
+          if (!confirmedClosed) mode.stopped = true;
+          this.towerEnd(mode, s);
+        } else {
+          mode.stopped = true;
+          this.towerProgress(mode, 'restorePending');
+          if (confirmedClosed && balanceKnown) this.log('入塔未成功，未扣门票', 'warning');
+          else this.log('浮屠：未能查明此次入塔结果', 'warning');
+        }
+        if (!mode.original) this.finishTower(mode);
+        else if (mode.stopped) {
+          if (confirmedClosed) this.towerNoteTownStatus(mode, s);
+          else this.towerPauseTownStatus(mode, s);
+        }
+      }
+      towerSettlement(mode, s) {
+        const settlement = s.trial?.lastSettlement;
+        if (!settlement) return null;
+        if (mode.runId != null) return String(settlement.runId) === String(mode.runId) ? settlement : null;
+        return settlement.runId != null && String(settlement.runId) !== String(mode.previousSettlement) ? settlement : null;
+      }
+      towerTrialKnown(mode, s) {
+        return !!s.trial && (Object.hasOwn(s.trial, 'run') || !!this.towerSettlement(mode, s));
+      }
+      towerEnd(mode, s) {
+        if (!mode.ended) {
+          const settlement = this.towerSettlement(mode, s);
+          mode.ended = true;
+          mode.enterAttempt = null;
+          this.towerProgress(mode, 'restorePending');
+          this.log(P.towerSettlementText(mode, settlement) + '；预约技能 ' + P.num(mode.skillQueueCount) + ' 次',
+            settlement ? 'success' : 'info');
+        }
+      }
+      async towerReconcileFloor(mode, s, floor, key, starting, progressAt) {
+        const challenge = mode.challenge;
+        if (starting) challenge.resend = true;
+        const fresh = await this.towerStatusRead(mode, s, key);
+        if (!fresh) return;
+        const run = fresh.trial.run, id = run?.runId ?? run?.id;
+        if (!run && this.towerSettlement(mode, fresh) ||
+            id != null && mode.runId != null && String(id) !== String(mode.runId)) {
+          this.towerEnd(mode, fresh);
+          return;
+        }
+        if (P.num(run?.floor ?? fresh.trial.floor?.number) > floor) {
+          this.timer?.soon?.(ACTION_GAP_MS);
+          return;
+        }
+        const frame = this.combatFrames?.get(mode.roleId);
+        if (mode.challenge !== challenge || frame?.floor === floor && frame.progressAt > progressAt) return;
+        const label = starting ? '挑战第 ' + floor + ' 层' :
+          '等待第 ' + floor + (challenge?.started || run?.fighting ? ' 层结算' : ' 层开战');
+        this.towerFailure(mode, key, label, new Error(challenge?.refusal ||
+          (starting ? '未确认开战' : '层数未推进')));
+      }
+      async towerFloors(mode, s, now) {
+        const run = s.trial.run, floor = P.num(run.floor ?? s.trial.floor?.number);
+        if (!this.towerCanDispatch(mode) || mode.stopped) return;
+        const id = run.runId ?? run.id;
+        if (mode.runId != null && id != null && String(id) !== String(mode.runId)) {
+          this.towerEnd(mode, s);
+          return;
+        }
+        if (!floor || floor < mode.floor) {
+          const fresh = await this.towerStatusRead(mode, s, 'floorStatus');
+          if (fresh && !fresh.trial.run && this.towerSettlement(mode, fresh)) {
+            this.towerEnd(mode, fresh);
+            return;
+          }
+          if (fresh && (!fresh.trial.run || P.num(fresh.trial.run.floor ?? fresh.trial.floor?.number) < mode.floor))
+            this.towerFailure(mode, 'floorStatus', '核对浮屠层数', new Error('未确认当前层数'));
+          return;
+        }
+        if (floor !== mode.floor) {
+          Object.assign(mode, this.towerNextFloor(mode, floor, now));
+          mode.retry = null;
+          mode.failures = {};
+          this.saveTower(mode);
+        }
+        const cleared = Math.max(0, P.num(run.cleared, floor - mode.startFloor));
+        if (cleared !== mode.cleared) {
+          mode.cleared = cleared;
+          this.saveTower(mode);
+        }
+        const challenge = mode.challenge, key = 'floor:' + floor;
+        if (challenge?.started || run.autoContinue || !challenge?.resend && (run.fighting || challenge?.sentAt != null)) {
+          const frame = this.combatFrames?.get(mode.roleId);
+          const started = !!challenge?.started, starting = !started && challenge?.sentAt != null;
+          const progressFrame = started && frame?.floor === floor ? frame : null;
+          const progressAt = progressFrame?.progressAt ?? challenge?.startedAt ?? challenge?.sentAt ??
+            (mode.floorProgressAt ??= now);
+          const fightingDuration = Math.max(TOWER_FLOOR_STALL_MS, P.num(s.trial.floor?.seconds) * 1000);
+          const duration = progressFrame?.stage === 'idle' ? TOWER_FLOOR_GAP_MS :
+            started || !starting && run.fighting ? fightingDuration : TOWER_TIMEOUT_MS;
+          const delay = progressAt + duration - now;
+          if (!challenge?.refusal && delay > 0) { this.timer?.soon?.(delay); return; }
+          await this.towerReconcileFloor(mode, s, floor, key, starting, progressAt);
+          return;
+        }
+        if (P.num(s.role.mapId) !== P.TOWER_MAP_ID) return;
+        const gap = (mode.lastFloorStart ?? -Infinity) + TOWER_FLOOR_GAP_MS - now;
+        if (gap > 0) { this.timer?.soon?.(gap); return; }
+        if (!this.towerCanDispatch(mode) || mode.stopped) return;
+        mode.challenge = { floor, sentAt: now, dispatched: false };
+        mode.lastFloorStart = now;
+        this.persistTower(mode);
+        if (!this.towerCanDispatch(mode) || mode.stopped) return;
+        if (this.bridge.sendManual('COMBAT_START', { mapId: P.TOWER_MAP_ID })) {
+          mode.challenge.dispatched = true;
+          this.saveTower(mode);
+          this.log('挑战第 ' + floor + ' 层');
+          this.timer?.soon?.(TOWER_TIMEOUT_MS);
+        } else {
+          mode.challenge.resend = true;
+          this.towerFailure(mode, key, 'floor:' + floor,
+            new Error('\u672a\u80fd\u53d1\u9001\u6311\u6218\u6307\u4ee4'));
+        }
+      }
+      towerRestoreTown(s) {
+        const mapId = P.num(s?.role?.mapId);
+        return mapId === P.TOWER_TOWN_ID || P.array(s?.maps).some(map =>
+          P.num(map.id) === mapId && P.num(map.mapType) === 1);
+      }
+      towerTownStatus(mode, s) {
+        const mapId = P.num(s?.role?.mapId), check = this.towerRestoreTownCheck;
+        if (check?.mode === mode && check.mapId === mapId) return check;
+        return this.towerRestoreTownCheck = { mode, mapId, seen: false, attempts: 0, after: 0 };
+      }
+      towerNoteTownStatus(mode, s) {
+        if (this.towerRestoreTown(s) && this.towerTrialKnown(mode, s)) {
+          this.towerTownStatus(mode, s).seen = true;
+          this.towerNeedsStatus = false;
+        }
+      }
+      towerPauseTownStatus(mode, s) {
+        if (this.towerRestoreTown(s)) this.towerTownStatus(mode, s).after = Infinity;
+      }
+      async towerStoppedRestore(mode, s, now) {
+        if (P.num(s.role.mapId) === P.TOWER_MAP_ID) {
+          this.towerRestoreTownCheck = null;
+          return;
+        }
+        if (!this.towerRestoreTown(s)) {
+          this.towerRestoreTownCheck = null;
+          if (!mode.original && !mode.enterAttempt && !s.trial?.run && mode.runId == null) this.finishTower(mode);
+          return;
+        }
+        const check = this.towerTownStatus(mode, s);
+        if (!check.seen) {
+          if (now < check.after) return;
+          const fresh = await this.towerStatusRead(mode, s, null);
+          if (!this.towerCanDispatch(mode) || this.towerRestoreTownCheck !== check) return;
+          if (!fresh) {
+            const attempts = ++check.attempts;
+            if (attempts >= TOWER_MAX_ATTEMPTS) this.towerPauseTownStatus(mode, s);
+            else {
+              const delay = Math.min(TOWER_STATUS_MS, TOWER_TIMEOUT_MS * 2 ** (attempts - 1));
+              check.after = Date.now() + delay;
+              this.timer?.soon?.(delay);
+            }
+            return;
+          }
+          if (!this.towerRestoreTown(fresh)) return;
+          this.towerNoteTownStatus(mode, fresh);
+          s = fresh;
+        }
+        if (!this.towerCanDispatch(mode) || !this.towerRestoreTown(s) || P.num(s.role.id) !== mode.roleId || s.trial?.run) return;
+        if (!mode.ended && (mode.runId != null || mode.cleared != null ||
+            mode.enterAttempt && this.towerSettlement(mode, s))) this.towerEnd(mode, s);
+        await this.towerRestore(mode, s);
+      }
+      async towerRestore(mode, s) {
+        if (s.trial?.run || P.towerInside(s) && !mode.ended) return;
+        if (!mode.original) { this.finishTower(mode); return; }
+        const map = P.num(s.role.mapId);
+        const justSettled = mode.ended && [P.TOWER_MAP_ID, P.TOWER_TOWN_ID].includes(map);
+        if (mode.stopped) {
+          if (!this.towerRestoreTown(s) || !justSettled && this.bridge.battle().stage !== 'idle') return;
+        } else if ((!justSettled && this.bridge.battle().stage !== 'idle') || map !== P.TOWER_TOWN_ID) {
+          await this.towerTravel(mode, s, Date.now());
+          return;
+        }
+        if (mode.phase !== 'restore') {
+          this.log('换回原装备');
+          mode.skipGear = mode.skipRelock = false;
+          this.towerProgress(mode, 'restore');
+        }
+        await this.towerGear(mode, s);
+      }
+      towerMapConflict(mode, s) {
+        return !mode.ended && s?.trial && (s.trial.run
+          ? P.num(s.role.mapId) !== P.TOWER_MAP_ID
+          : P.num(s.role.mapId) === P.TOWER_MAP_ID &&
+            !((mode.phase === 'floors' || mode.runId != null || mode.enterAttempt) && this.towerSettlement(mode, s)));
+      }
+      async towerSyncMap(mode, s, alreadyRead = false, failureKey = 'mapStatus') {
+        const fresh = alreadyRead ? s : await this.towerStatusRead(mode, s, failureKey);
+        if (!fresh || !this.towerMapConflict(mode, fresh)) return;
+        try {
+          await this.towerRequest(P.action('ENTER_GAME', {}, '核对浮屠地图', 'read'), mode);
+          const updated = this.bridge.state();
+          // ENTER_GAME may reset the trial cache. Compare its map with the status just read.
+          if (!updated || this.towerMapConflict(mode, { ...updated, trial: updated.trial ?? fresh.trial }))
+            throw new Error('试炼与地图状态不一致');
+        } catch (error) {
+          this.towerFailure(mode, failureKey, '核对浮屠地图', error);
+        }
+      }
+      async towerStep(mode, now) {
+        let s = this.bridge.state();
+        if (!s || P.num(s.role.id) !== mode.roleId || !this.towerCanDispatch(mode)) return;
+        this.towerObserveOriginalGear(mode, s);
+        if (now < (mode.retry?.after ?? 0)) {
+          const advanced = mode.phase === 'floors' && !!s.trial?.run &&
+            P.num(s.trial.run.floor || s.trial.floor?.number) > mode.floor;
+          const settled = mode.retry.key !== 'travel' && !mode.ended && !s.trial?.run &&
+            (mode.enterAttempt || mode.phase === 'floors' || mode.stopped) && this.towerSettlement(mode, s);
+          if (!advanced && !settled) return;
+          mode.retry = null;
+        }
+        if (mode.enterAttempt && (!mode.stopped || P.num(s.role.mapId) !== P.TOWER_MAP_ID)) {
+          await this.towerReconcileEntry(mode, s, now);
+          return;
+        }
+        if (mode.restoreBlocked) {
+          // Safe autopilot travel can leave town while a piece is still blocked.
+          if (mode.phase === 'restore' && !this.towerRestoreTown(s)) {
+            this.towerRestoreBlockedMode = mode;
+            return;
+          }
+          if (this.towerRestoreBlockedMode === mode && mode.restoreBlocked === this.towerRestoreCheckpoint(mode, s)) return;
+          delete mode.restoreBlocked;
+          this.towerProgress(mode, mode.phase);
+        }
+        if (mode.stopped && (mode.phase === 'restorePending' || mode.phase === 'restore')) {
+          await this.towerStoppedRestore(mode, s, now);
+          return;
+        }
+        if (this.towerMapConflict(mode, s)) { await this.towerSyncMap(mode, s); return; }
+        if (this.towerNeedsStatus || !this.towerTrialKnown(mode, s) ||
+            mode.phase !== 'floors' && now - P.num(s.trial.at) >= TOWER_STATUS_MS) {
+          s = await this.towerStatusRead(mode, s);
+          if (!s) return;
+          if (this.towerMapConflict(mode, s)) { await this.towerSyncMap(mode, s, true); return; }
+        }
+        if (mode.phase === 'restorePending' || mode.phase === 'restore') {
+          if (!s.trial.run && !mode.ended && (mode.runId != null || mode.cleared != null ||
+              mode.enterAttempt && this.towerSettlement(mode, s))) this.towerEnd(mode, s);
+          await this.towerRestore(mode, s);
+          return;
+        }
+        if (mode.phase === 'floors') {
+          if (s.trial.run) { await this.towerFloors(mode, s, now); return; }
+          if (!this.towerSettlement(mode, s)) {
+            s = await this.towerStatusRead(mode, s);
+            if (!s || s.trial.run) return;
+          }
+          this.towerEnd(mode, s);
+          await this.towerRestore(mode, s);
+          return;
+        }
+        if (mode.adopt) {
+          const run = s.trial.run;
+          if (run && String(run.runId ?? run.id ?? null) === String(mode.adoptRunId)) this.towerAdopt(mode, s);
+          else this.towerAbort(mode, '当前浮屠已变化，请重新确认');
+          return;
+        }
+        if (!this.towerQuoteMatches(mode, s)) { this.towerAbort(mode, '浮屠状态或铜钱已变化，请重新确认'); return; }
+        if (mode.phase === 'prepare') {
+          if (!(await this.towerTravel(mode, s, now)) || !this.towerCanDispatch(mode) || mode.stopped) return;
+          s = this.bridge.state();
+          if (!s || P.towerInside(s) || P.num(s.role.mapId) !== P.TOWER_TOWN_ID) return;
+          if (mode.target) {
+            this.towerCheckExclusive(s);
+            const g = this.gearProfile;
+            const pieces = P.profilePieces(s);
+            mode.original = { profile: g.worn, ids: P.pieceIds(pieces), pending: [...g.pending], failures: { ...g.failures },
+              names: Object.fromEntries(pieces.map(eq => [P.num(eq.id), P.template(eq).name])),
+              identities: Object.fromEntries(pieces.map(eq => [P.num(eq.id), towerEquipmentIdentity(eq)])),
+              inventoryIds: P.pieceIds(P.array(s.equipments).concat(P.array(s.warehouseEquips))) };
+            this.towerProgress(mode, 'gear');
+            this.persistTower(mode);
+            if (g.worn !== 'tower') g.loadouts[g.worn] = mode.original.ids;
+            Object.assign(g, { worn: 'tower', pending: [], failures: {} });
+            this.saveProfile();
+            this.log('换上浮屠方案');
+          } else this.towerProgress(mode, 'enter');
+          return;
+        }
+        if (P.num(s.role.mapId) !== P.TOWER_TOWN_ID || this.bridge.battle().stage !== 'idle') {
+          if (!(await this.towerTravel(mode, s, now))) return;
+          s = this.bridge.state();
+          if (!s || !this.towerCanDispatch(mode) || mode.stopped || P.towerInside(s)) return;
+        }
+        if (mode.phase === 'gear') await this.towerGear(mode, s);
+        else if (mode.phase === 'enter') await this.towerEnter(mode, s);
+      }
+      async towerTurn(mode, now) {
+        if (this.towerStarting || this.towerWork || this.busy) return;
+        this.setRole(mode.roleId);
+        if (!this.acquireLease()) return;
+        mode = this.towerMode(mode.roleId);
+        if (!mode) {
+          if (!this.enabled) this.releaseLease();
+          return;
+        }
+        if (!this.holdsTowerLease(mode.roleId)) return;
+        if (this.towerStopRequested(mode) && !mode.stopped) this.applyTowerStop(mode);
+        if (!this.bridge.connected || !this.bridge.sessionReady) return;
+        this.towerWork = mode;
+        try { await this.towerStep(mode, now); }
+        catch (error) { this.towerFailure(mode, 'tower', '推进浮屠状态', error); }
+        finally {
+          if (this.towerWork === mode) this.towerWork = null;
+          this.paint();
+        }
+      }
       towerEnded() {
+        if (features.towerRun && this.towerMode(this.bridge.character()?.role?.id)) return;
         if (this.prefs.gear.profile !== 'tower') return;
         saveConfigField(this, 'gear', 'profile', 'auto');
         if (this.panel?.pending) this.panel.pending.gear.profile = 'auto';
@@ -7943,7 +10185,8 @@
       // A click on 装备方案 changes the gear at once, also while 托管 is paused: the stored loadout of the chosen
       // profile first, then the best gains by that profile's score, one item at a time. The tick waits meanwhile.
       async switchProfile() {
-        if (this.reloading || this.profileRun || !this.bridge.connected || !this.bridge.sessionReady) return;
+        if (this.reloading || this.profileRun || (features.towerRun && this.towerMode(this.bridge.character()?.role?.id)) ||
+            !this.bridge.connected || !this.bridge.sessionReady) return;
         const first = this.bridge.state();
         if (!first?.role) return;
         if (P.profileLocked(first)) { this.log('新三环或无相浮屠进行中，暂不换装', 'warning'); return; }
@@ -8028,7 +10271,7 @@
       }
       updateGearCheck(s, now = Date.now()) {
         const check = this.gearCheck;
-        if (!check) return;
+        if (!check || (features.towerRun && this.towerMode(s?.role?.id))) return;
         if (check.verdict?.state === 'worse' && P.gearCheckRestored(check, s)) {
           this.finishGearCheck(check.verdict, s, now, true);
           return;
@@ -8069,11 +10312,11 @@
           role: roleTag(this),
           time: P.logTime(at),
           level,
-          text: String(text).slice(0, 260),
+          text: safeMessage(text),
         };
         this.logs.unshift(entry);
         this.logs = this.logs.slice(0, 500);
-        if (this.prefs?.storage.indexedDB && this.logStore?.supported && !this.logError) this.logQueue.push(entry);
+        if (logStorageEnabled(this) && this.logStore?.supported && !this.logError) this.logQueue.push(entry);
         if (Date.now() - (this.logWriteAt || 0) >= 5000) this.flushLogs();
         else if (!this.logTimer) this.logTimer = setTimeout(() => { this.logTimer = null; this.flushLogs(); }, 5000 - (Date.now() - this.logWriteAt));
         this.paint();
@@ -8085,7 +10328,7 @@
         this.logs = P.logPrune(this.logs, this.prefs.logs.keepDays);
         writeStorage(taggedKey('log', roleTag(this)), this.logs.slice(0, 60));
         this.logWriteAt = Date.now();
-        if (!this.logDatabaseOn || !this.prefs.storage.indexedDB || this.logClearing || !this.logQueue.length) return Promise.resolve();
+        if (!this.logDatabaseOn || !logStorageEnabled(this) || this.logClearing || !this.logQueue.length) return Promise.resolve();
         const batch = P.logPrune(this.logQueue, this.prefs.logs.keepDays);
         this.logQueue = [];
         const write = this.logStore.append(batch).then(() => {
@@ -8107,7 +10350,7 @@
         const epoch = ++this.logEpoch, role = roleTag(this);
         this.logDatabaseOn = false;
         this.logError = '';
-        if (!this.prefs.storage.indexedDB || !this.logStore.supported) {
+        if (!logStorageEnabled(this) || !this.logStore.supported) {
           this.logQueue = [];
           return;
         }
@@ -8117,11 +10360,11 @@
             cached = this.logs;
           }
           await this.logStore.open();
-          if (epoch !== this.logEpoch || !this.prefs.storage.indexedDB) return;
+          if (epoch !== this.logEpoch || !logStorageEnabled(this)) return;
           if (!preserveData) await this.logStore.prune(P.logCutoff(this.prefs.logs.keepDays, Date.now()));
           await Promise.all(Array.from(this.logBatches, (batch) => batch.write));
           const saved = await this.logStore.read(500, role), usage = await this.logStore.summary();
-          if (epoch !== this.logEpoch || !this.prefs.storage.indexedDB) return;
+          if (epoch !== this.logEpoch || !logStorageEnabled(this)) return;
           const imported = cached.filter((entry) => !entry.databaseCleared).reverse();
           this.logQueue = P.logMissing([...P.logMissing(imported, this.logQueue), ...this.logQueue], saved);
           this.logs = mergedLogs(this.logs, saved);
@@ -8134,7 +10377,7 @@
         }
       }
       logStorageStatus() {
-        return !this.prefs.storage.indexedDB ? '未启用' : !this.logStore.supported ? '浏览器不支持'
+        return !logStorageEnabled(this) ? '未启用' : !this.logStore.supported ? '浏览器不支持'
           : this.logError ? '打开失败：' + this.logError : this.logDatabaseOn ? '可用' : '未启用';
       }
       logUsage() {
@@ -8161,7 +10404,7 @@
         this.logs = P.logPrune(this.logs, this.prefs.logs.keepDays);
         this.logQueue = P.logPrune(this.logQueue, this.prefs.logs.keepDays);
         writeStorage(taggedKey('log', roleTag(this)), this.logs.slice(0, 60));
-        if (this.logDatabaseOn && this.prefs.storage.indexedDB && !this.logClearing) {
+        if (this.logDatabaseOn && logStorageEnabled(this) && !this.logClearing) {
           try {
             await this.logStore.prune(P.logCutoff(this.prefs.logs.keepDays, Date.now()));
             await this.queryLogUsage();
@@ -8181,7 +10424,7 @@
             await this.logStore.open();
             await this.logStore.clear(role);
             this.logError = '';
-            this.logDatabaseOn = this.prefs.storage.indexedDB;
+            this.logDatabaseOn = logStorageEnabled(this);
           }
           // Cleared cache entries remain visible but are not imported into the database again.
           this.logs = this.logs.map((entry) => !visibleLog(entry, role) || this.logQueue.includes(entry) ? entry : { ...entry, databaseCleared: true });
@@ -8269,14 +10512,28 @@
           if (missing.length) await this.logStore.append(missing);
         }
       }
+      beginTransferImport() {
+        if (storageBlocked || restoringData) throw new Error('全量配置已在导入');
+        restoringData = true;
+      }
+      commitTransferImport() {
+        restoringData = false;
+        storageBlocked = true;
+      }
+      cancelTransferImport() {
+        restoringData = false;
+      }
       // Writes the keys of a merged full import (P.transferMergeData), adds missing logs and reloads.
       async importData(data, logs) {
         if (storageBlocked || restoringData) throw new Error('全量配置已在导入');
         const previousReload = this.reloading, written = [];
+        const importedData = Object.fromEntries(Object.entries(data).map(([key, value]) =>
+          [key, /^log(?::|$)/.test(key) ? redactImportedLogs(value) : value]));
+        const importedLogs = redactImportedLogs(logs);
         restoringData = true;
         this.reloading = true;
         try {
-          for (const [key, value] of Object.entries(data)) {
+          for (const [key, value] of Object.entries(importedData)) {
             if (!P.transferKey(key)) continue;
             const storageKey = PREFIX + ':' + key, previous = host.storage.getItem(storageKey);
             const next = JSON.stringify(value);
@@ -8284,7 +10541,7 @@
             host.storage.setItem(storageKey, next);
             written.push({ storageKey, previous, next });
           }
-          await this.mergeTransferLogs(logs);
+          await this.mergeTransferLogs(importedLogs);
           this.log('已导入全量配置');
           await this.flushLogs();
           saveRunning(this, this.enabled);
@@ -8557,6 +10814,10 @@
         }
         this.provisionalResume = false;
         this.enabled = true;
+        if (features.towerRun) {
+          this.towerRestoreTownCheck = null;
+          this.towerRestoreBlockedMode = null;
+        }
         this.timeoutPause = null;
         this.timeoutResume = null;
         this.lastPause = null;
@@ -8598,7 +10859,7 @@
         this.provisionalResume = false;
         saveRunning(this, false);
         this.reason = reason;
-        this.releaseLease();
+        if (!features.towerRun || !this.towerMode(roleTag(this))) this.releaseLease();
         this.log(reason, 'warning');
       }
       pauseForTimeout(reason) {
@@ -8635,7 +10896,8 @@
       }
       responseTimeout(now = Date.now()) {
         const role = this.bridge?.sessionRoleId || roleTag(this),
-          base = Math.max(this.prefs.requestTimeoutMs, now < this.bridge?.sessionGraceUntil ? GRACE_TIMEOUT_MS : 0);
+          base = Math.min(P.MAX_TIMER_MS, Math.max(this.prefs.requestTimeoutMs,
+            now < this.bridge?.sessionGraceUntil ? GRACE_TIMEOUT_MS : 0));
         if ((this.adaptiveTimeoutRole || 0) !== role) this.loadAdaptiveTimeout(role, now);
         if (this.adaptiveTimeout && now >= this.adaptiveTimeout.until) {
           const previous = this.adaptiveTimeout.ms;
@@ -8643,7 +10905,7 @@
           if (previous > base && !this.adaptiveTimeout)
             this.log('服务器回应恢复正常，等待时间恢复为 ' + base / 1000 + ' 秒');
         }
-        return Math.max(base, this.adaptiveTimeout?.ms || 0);
+        return Math.min(P.MAX_TIMER_MS, Math.max(base, this.adaptiveTimeout?.ms || 0));
       }
       responseTimeoutEvents() {
         // Keep each waiter so a late reply clears only its own timeout. Count bursts by send time, even if deadlines differ.
@@ -8701,14 +10963,14 @@
         this.paint();
         return stopped;
       }
-      updateConfig(value, { preserveData = false, roleId = this.roleId || this.roleHint || 0 } = {}) {
+      updateConfig(value, { preserveData = false, deferLogPrune = false, roleId = this.roleId || this.roleHint || 0 } = {}) {
         const next = P.config(value), changed = next.roleConfig !== this.prefs.roleConfig;
         if (!changed) next.roleConfig = readStorage(CONFIG, {})?.roleConfig === 'per-role' ? 'per-role' : 'shared';
         this.configRole = next.roleConfig === 'per-role' ? roleId : 0;
         if (changed && this.configRole) saveConfig(next, 0);
         saveConfig(next, this.configRole);
         if (changed && next.roleConfig === 'shared') clearRoleConfigs();
-        applyConfig(this, next, preserveData);
+        applyConfig(this, next, preserveData, deferLogPrune);
         this.log('策略配置已保存');
         return copy(this.prefs);
       }
@@ -8885,6 +11147,7 @@
             attempts: ledger?.arena.attempts ?? 0, liked: s.arena.board.liked,
             reward: s.arena.board.reward } : null,
           rings: P.ringsStatus(s, this.prefs, this.ringsDaily(s?.rings, roleId)),
+          ...(features.towerRun && { tower: this.towerStatus(s, battle) }),
           invasion: P.invasionStatus(s, this.prefs, ledger?.invasion, Date.now()),
           hidden: s?.trial?.weapon ? { level: s.trial.level, quality: s.trial.weapon.quality,
             sand: s.trial.balances?.sand, jade: s.trial.balances?.jade,
@@ -8902,8 +11165,284 @@
           version: '2.1.0',
         };
       }
+      towerReason(s, checkFee = true, battleSnapshot = undefined, resume = false) {
+        const battle = s && (battleSnapshot !== undefined ? battleSnapshot : this.bridge.battle?.());
+        const mode = this.towerMode(s?.role?.id);
+        return P.towerStartReason(s, {
+          enabled: this.enabled && !resume,
+          ready: !this.reloading && this.bridge.connected && this.bridge.sessionReady,
+          active: !resume && mode && !this.towerAdoptable(s, mode),
+          manual: this.busy || this.profileRun || this.towerWork || this.bridge.waiter || this.bridge.manualResponse ||
+            this.bridge.queryWaiters?.size || s?.manualBusy,
+          party: P.array(battle?.party).length || s?.party?.id || s?.partyId || s?.role?.partyId,
+          activity: this.activity || s?.activity,
+          arenaPending: this.arenaPending,
+          invasionVisit: this.invasionVisit,
+        }, checkFee) || (this.arenaPending ? '比武进行中' : this.invasionVisit ? '宵小入侵进行中' : '');
+      }
+      towerExclusiveReason(s, battleSnapshot = undefined) {
+        const battle = s && (battleSnapshot !== undefined ? battleSnapshot : this.bridge.battle?.());
+        return P.towerExclusiveReason(s, {
+          party: P.array(battle?.party).length || s?.party?.id || s?.partyId || s?.role?.partyId,
+          activity: this.activity || s?.activity,
+          arenaPending: this.arenaPending,
+          invasionVisit: this.invasionVisit,
+        });
+      }
+      towerStatus(s, battleSnapshot) {
+        if (!features.towerRun) return null;
+        if (s === undefined) s = this.bridge.towerState ? this.bridge.towerState() : this.bridge.state();
+        const mode = this.towerMode(s?.role?.id), run = s?.trial?.run;
+        const floor = P.num(run?.floor ?? mode?.floor);
+        const cleared = run?.floor != null && run.startFloor != null
+          ? Math.max(0, P.num(run.floor) - P.num(run.startFloor))
+          : P.num(mode?.cleared);
+        const phase = mode && !mode.stopped && this.towerStopRequested(mode) ? 'restorePending' : mode?.phase;
+        const restoring = phase === 'restore' || phase === 'restorePending';
+        const resumable = this.towerResumable(s, mode);
+        const adoptable = this.towerAdoptable(s, mode);
+        const reason = this.towerReason(s, !resumable, battleSnapshot, resumable);
+        const text = phase === 'floors' ? `浮屠：第 ${floor} 层 · 已通 ${cleared} 层 · 预约技能中` :
+          restoring && mode.restoreBlocked && mode.restoreBlockReason ? '浮屠：' + safeMessage(mode.restoreBlockReason) :
+          phase === 'restore' ? '浮屠：换回原装备' : resumable ?
+            `浮屠：已停止，本轮未结束（第 ${floor} 层）。可继续浮屠，或手动打完/认负后自动换回原装备` :
+          phase === 'restorePending' ? '浮屠：等待离塔后恢复装备' :
+            phase === 'gear' ? '浮屠：换上浮屠方案' : phase === 'enter' ? '浮屠：等待进入试炼' : mode ? '浮屠：准备中' : '';
+        const statusReason = restoring && (!resumable && !adoptable || !reason) ? text : reason;
+        return { active: !!mode, phase: phase || '', canStart: !reason,
+          canStop: !!mode && !restoring, reason: statusReason, text, floor, cleared,
+          ...(resumable && { canResume: true }), ...(adoptable && { canAdopt: true }) };
+      }
+      towerStoppedRunId(mode) {
+        return Object.hasOwn(mode, 'stoppedRunId') ? mode.stoppedRunId : mode.runId ?? mode.adoptRunId ?? null;
+      }
+      towerResumable(s, mode) {
+        if (!mode || mode.ended || P.num(s?.role?.mapId) !== P.TOWER_MAP_ID ||
+            !(mode.stopped ? mode.phase === 'restorePending' : this.towerStopRequested(mode))) return false;
+        const stoppedRunId = this.towerStoppedRunId(mode), run = s.trial?.run;
+        return stoppedRunId != null && (!Object.hasOwn(s.trial || {}, 'run') ||
+          String(run?.runId ?? run?.id ?? null) === String(stoppedRunId));
+      }
+      towerAdoptable(s, mode) {
+        if (!mode || !(mode.stopped || this.towerStopRequested(mode))) return false;
+        const runId = s.trial?.run?.runId ?? s.trial?.run?.id;
+        return runId != null && String(runId) !== String(this.towerStoppedRunId(mode));
+      }
+      towerQuote(s) {
+        const roleId = P.num(s.role.id), run = s.trial.run;
+        this.ensureGearState(roleId);
+        const loadout = run ? null : P.towerLoadout(this.autoLockContext(s), this.prefs, this.gearProfile.loadouts.tower);
+        return { roleId, floor: P.num(run?.startFloor ?? s.trial.startFloor), fee: run ? 0 : P.num(s.trial.entryFee),
+          money: P.num(s.role.money), revision: s.trial.revision, adopt: !!run, runId: run?.runId ?? run?.id ?? null,
+          target: loadout?.available ? loadout.ids : null, changes: loadout?.changes ?? 0, partial: !!loadout?.partial,
+          worn: P.pieceIds(P.profilePieces(s)), previousSettlement: s.trial.lastSettlement?.runId ?? null };
+      }
+      async previewTower() {
+        if (!features.towerRun) return { ok: false, message: TOWER_DISABLED_MESSAGE };
+        let s = this.bridge.state();
+        const mode = this.towerMode(s?.role?.id);
+        if (this.towerResumable(s, mode)) {
+          const reason = this.towerReason(s, false, undefined, true);
+          if (reason) return { ok: false, message: reason };
+          const quote = { resume: true, roleId: mode.roleId, fee: 0,
+            runId: this.towerStoppedRunId(mode),
+            resumeGeneration: mode.generation ?? mode.startedAt };
+          return { ok: true, message: '', data: { quote, lines: [] } };
+        }
+        const reason = this.towerReason(s, false);
+        if (reason) return { ok: false, message: reason };
+        if (!s.trial || !Object.hasOwn(s.trial, 'run') || !Number.isFinite(s.trial.at) || Date.now() - s.trial.at >= TOWER_STATUS_MS) {
+          const roleId = s.role.id;
+          try { await this.towerRequest(this.towerCommand(s, 'status')); }
+          catch (error) { return { ok: false, message: '读取浮屠状态失败：' + safeMessage(error.message) }; }
+          s = this.bridge.state();
+          if (s?.role?.id !== roleId) return { ok: false, message: '角色已变化，请重新打开浮屠' };
+        }
+        const refusal = this.towerReason(s);
+        if (refusal) return { ok: false, message: refusal };
+        if (!s.trial || !Object.hasOwn(s.trial, 'run') || P.towerInside(s) && !s.trial.run ||
+            !s.trial.run && (!P.towerFeeKnown(s) || s.trial.revision == null))
+          return { ok: false, message: '浮屠状态或门票数据无法确认' };
+        const quote = { ...this.towerQuote(s), confirmationId: requestId() };
+        if (!Number.isSafeInteger(quote.floor) || quote.floor < 1) return { ok: false, message: '浮屠起始层数据无法确认' };
+        const gear = quote.adopt ? '已在浮屠中，沿用当前装备' : !quote.target ? '浮屠方案数据不足，使用当前装备' :
+          quote.changes ? `浮屠方案：更换 ${quote.changes} 件` : '浮屠方案与当前装备相同';
+        const lines = [`起始层：第 ${quote.floor} 层`, quote.adopt ? '门票：已进入，无需再次支付' : `门票：${P.coins(quote.fee)}（失败不退）`,
+          `当前铜钱：${P.coins(quote.money)}`, `支付后剩余：${P.coins(quote.money - quote.fee)}`, gear];
+        return { ok: true, message: '', data: { quote, lines } };
+      }
+      async startTower(quote) {
+        if (!features.towerRun) return { ok: false, message: TOWER_DISABLED_MESSAGE };
+        if (this.towerStarting) return { ok: false, message: '正在确认浮屠状态' };
+        if (quote?.resume === true) return this.resumeTower(quote);
+        let s = this.bridge.state();
+        const reason = this.towerReason(s, false);
+        if (reason) return { ok: false, message: reason };
+        const roleId = P.num(s.role.id);
+        const previous = this.towerMode(roleId);
+        if (previous && (!quote?.adopt || !this.towerAdoptable(s, previous)))
+          return { ok: false, message: '当前浮屠已变化，请重新确认' };
+        if (quote?.roleId !== roleId || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(quote.confirmationId))
+          return { ok: false, message: '浮屠状态已变化，请重新确认' };
+        this.setRole(roleId);
+        if (!this.acquireLease()) return { ok: false, message: '此角色已在另一标签页托管' };
+        this.towerStarting = true;
+        let mode;
+        try {
+          const requireLease = () => {
+            if (!this.holdsTowerLease(roleId) || this.towerMode(roleId) !== previous ||
+                P.num(this.bridge.character()?.role?.id) !== roleId)
+              throw new Error('角色或浮屠状态已变化，请重新确认');
+          };
+          const reply = await this.towerRequest(this.towerCommand(s, 'status'), null, requireLease);
+          requireLease();
+          s = this.bridge.state();
+          const refusal = this.towerReason(s);
+          if (refusal) return { ok: false, message: refusal };
+          if (!reply.data?.trial || !s.trial || !Object.hasOwn(s.trial, 'run'))
+            return { ok: false, message: '浮屠状态或门票数据无法确认' };
+          const current = this.towerQuote(s);
+          if (!Number.isSafeInteger(current.floor) || current.floor < 1 ||
+              !current.adopt && (!P.towerFeeKnown(s) || current.revision == null))
+            return { ok: false, message: '浮屠状态或门票数据无法确认' };
+          if (!Object.keys(current).every(key => JSON.stringify(quote[key]) === JSON.stringify(current[key])))
+            return { ok: false, message: '浮屠状态已变化，请重新确认' };
+          const recoveryKey = taggedKey('towerRecovery', roleId), recovery = readStorage(recoveryKey, null);
+          if (recovery?.entry) {
+            const settlement = this.towerSettlement(recovery.entry, s);
+            if (P.array(recovery.ids).length) host.storage.setItem(recoveryKey, JSON.stringify({ ...recovery, entry: null }));
+            else host.storage.removeItem(recoveryKey);
+            host.storage.flush?.();
+            if (settlement) this.log(P.towerSettlementText(recovery.entry, settlement), 'success');
+            else if (!current.adopt) this.log('浮屠：未能查明此前入塔结果', 'warning');
+          }
+          mode = { roleId, generation: requestId(), confirmationId: quote.confirmationId,
+            phase: 'prepare', startedAt: Date.now(), floor: current.floor,
+            startFloor: current.floor, quotedFee: current.fee, revision: current.revision,
+            previousSettlement: current.previousSettlement, adopt: current.adopt, adoptRunId: current.runId,
+            target: current.target, partial: current.partial, relock: [], skillQueueCount: 0 };
+          if (previous?.original) mode.original = previous.original;
+          if (previous) {
+            mode.relock = P.array(previous.relock);
+            mode.pendingLock = previous.pendingLock;
+            mode.pendingWithdrawal = previous.pendingWithdrawal;
+            mode.unidentifiedWithdrawals = previous.unidentifiedWithdrawals;
+            mode.gearPending = previous.gearPending;
+            mode.finishedBattles = this.towerNextFloor(previous, current.floor, Date.now()).finishedBattles;
+          }
+          this.persistTower(mode, !previous, previous);
+          this.towerNeedsStatus = false;
+          this.towerRestoreTownCheck = null;
+          this.towerRestoreBlockedMode = null;
+        } catch (error) {
+          return { ok: false, message: '浮屠启动失败：' + safeMessage(error.message) };
+        } finally {
+          this.towerStarting = false;
+          if (!this.enabled && !this.towerMode(roleId)) this.releaseLease();
+        }
+        this.timer?.soon?.(0);
+        this.paint();
+        return { ok: true, message: mode.adopt ? '已接管当前浮屠一轮' : '浮屠一轮已开始' };
+      }
+      async resumeTower(quote) {
+        let s = this.bridge.state();
+        const roleId = P.num(s?.role?.id), mode = this.towerMode(roleId);
+        const changed = { ok: false, message: '当前浮屠已变化，请重新确认' };
+        if (!this.towerResumable(s, mode) || quote.roleId !== roleId ||
+            String(quote.runId ?? null) !== String(this.towerStoppedRunId(mode)) ||
+            quote.resumeGeneration !== (mode.generation ?? mode.startedAt)) return changed;
+        const reason = this.towerReason(s, false, undefined, true);
+        if (reason) return { ok: false, message: reason };
+        this.setRole(roleId);
+        if (!this.acquireLease()) return { ok: false, message: '此角色已在另一标签页托管' };
+        if (this.towerMode(roleId) !== mode || this.towerWork) return changed;
+        this.towerStarting = true;
+        try {
+          if (!mode.stopped) this.applyTowerStop(mode);
+          s = await this.towerStatusRead(mode, s, null);
+          const run = s?.trial?.run, runId = run?.runId ?? run?.id;
+          if (!run || !this.towerCanDispatch(mode) || !this.towerResumable(s, mode) ||
+              String(runId) !== String(quote.runId)) return changed;
+          const stopKey = taggedKey('towerStop', roleId), generation = mode.generation ?? mode.startedAt;
+          const resumed = { ...mode, ...this.towerRunProgress(mode, run), generation: requestId(), phase: 'floors',
+            stopped: false, floorProgressAt: Date.now(), retry: null, failures: {}, reservationSince: null };
+          delete resumed.stoppedRunId;
+          delete resumed.entryCheckBy;
+          delete resumed.entryUnresolved;
+          delete resumed.autoWait;
+          delete resumed.restoreBy;
+          delete resumed.restoreBlocked;
+          this.persistTower(resumed, false, mode);
+          this.towerNeedsStatus = false;
+          this.towerRestoreTownCheck = null;
+          this.towerRestoreBlockedMode = null;
+          if (readStorage(stopKey, null) === generation) {
+            host.storage.removeItem(stopKey);
+            host.storage.flush?.();
+          }
+          this.timer?.soon?.(0);
+          this.paint();
+          return { ok: true, message: '已继续本轮浮屠自动挑战' };
+        } catch (error) {
+          return { ok: false, message: '继续浮屠失败：' + safeMessage(error.message) };
+        } finally {
+          this.towerStarting = false;
+        }
+      }
+      applyTowerStop(mode) {
+        mode.stoppedRunId = mode.runId ?? mode.adoptRunId ?? null;
+        mode.stopped = true;
+        this.towerProgress(mode, 'restorePending');
+        this.log('浮屠：已停止自动挑战');
+        this.timer?.soon?.(0);
+        this.persistTower(mode);
+      }
+      stopTower() {
+        if (!features.towerRun) return { ok: false, message: TOWER_DISABLED_MESSAGE };
+        const roleId = P.num(this.bridge.character?.()?.role?.id) || roleTag(this), mode = this.towerMode(roleId);
+        if (!mode) return { ok: false, message: '没有正在运行的浮屠一轮' };
+        if (!mode.stopped && mode.phase !== 'restore' && mode.phase !== 'restorePending') {
+          try {
+            if (storageBlocked) throw new Error('无法保存浮屠停止状态');
+            host.storage.setItem(taggedKey('towerStop', mode.roleId), JSON.stringify(mode.generation ?? mode.startedAt));
+            host.storage.flush?.();
+            if (!this.towerStopRequested(mode)) throw new Error('无法确认浮屠停止状态');
+            if (this.holdsTowerLease(mode.roleId) && this.towerMode(mode.roleId) === mode) this.applyTowerStop(mode);
+            this.timer?.soon?.(0);
+          } catch (error) { return { ok: false, message: '保存浮屠停止状态失败：' + safeMessage(error.message) }; }
+        }
+        this.paint();
+        return { ok: true, message: '已停止自动挑战' };
+      }
+      sameTowerBattle(previous, data) {
+        if (previous?.battleId != null && data?.battleId != null)
+          return String(previous.battleId) === String(data.battleId);
+        return previous?.sessionId != null && data?.sessionId != null &&
+          String(previous.sessionId) === String(data.sessionId);
+      }
+      towerFrameMatches(tower, data, role) {
+        if (tower.phase !== 'floors' || tower.stopped || this.towerNeedsStatus ||
+            P.num(data?.mapId ?? data?.combatProgress?.mapId ?? role?.mapId) !== P.TOWER_MAP_ID) return false;
+        const trial = this.bridge.cache.trial?.trial, run = trial?.run, runId = run?.runId ?? run?.id;
+        const floor = P.num(run?.floor ?? trial?.floor?.number);
+        if (!run || floor !== tower.floor || runId != null && tower.runId != null &&
+            String(runId) !== String(tower.runId)) return false;
+        const challenge = tower.challenge?.floor === floor ? tower.challenge : null;
+        const pinned = challenge?.battleId != null || challenge?.sessionId != null;
+        if (pinned && !this.sameTowerBattle(challenge, data)) return false;
+        const finished = P.array(tower.finishedBattles);
+        if (finished.length && (data?.battleId == null && data?.sessionId == null ||
+            finished.some(battle => this.sameTowerBattle(battle, data)))) return false;
+        if (data?.stage !== 'running') return pinned;
+        return !!(run.fighting || challenge?.started || challenge?.sentAt != null && challenge.dispatched !== false);
+      }
+      towerRestoreYields(mode, role) {
+        return !!mode.restoreBlocked && this.towerRestoreBlockedMode === mode &&
+          !P.towerInside({ role, trial: this.bridge.cache.trial?.trial });
+      }
       // At most one 预约 a second, while the autopilot runs; the next state shows whether the queue took it.
-      queueSkill(data, now = Date.now()) {
+      queueSkill(data, now = Date.now(), frameValidated = false) {
+        if (features.towerRun) return this.queueTowerSkill(data, now, frameValidated);
         if (this.reloading || !this.enabled || now - (this.queuedSkillAt || 0) < 1000) return;
         const character = this.bridge.character?.();
         if (this.prefs.roleConfig === 'per-role') {
@@ -8915,8 +11454,128 @@
         const id = P.queueChoice(data, character?.characterSkills);
         if (id && this.bridge.sendManual('COMBAT_QUEUE_SKILL', { skillId: id })) this.queuedSkillAt = now;
       }
+      queueTowerSkill(data, now, frameValidated) {
+        if (this.reloading || now - (this.queuedSkillAt ?? -Infinity) < 1000) return;
+        const character = this.bridge.character?.();
+        const role = character?.role;
+        let tower = this.towerMode(role?.id);
+        if (tower && this.towerRestoreYields(tower, role) &&
+            P.num(data?.mapId ?? data?.combatProgress?.mapId) !== P.TOWER_MAP_ID) tower = null;
+        if (tower ? !this.towerFrameMatches(tower, data, role) : !this.enabled) return;
+        if (!frameValidated && P.num(role?.id) && !this.ownedCombatFrame(data, role, !!tower, tower?.floor)) return;
+        if (this.prefs.roleConfig === 'per-role') {
+          const role = P.num(character?.role?.id);
+          if (!Number.isSafeInteger(role) || role <= 0) return;
+          if (this.configRole !== role || this.provisionalResume) observeRole(this, role);
+        }
+        if (!tower && (!this.enabled || !this.prefs.battle.queueSkills)) return;
+        const id = P.queueChoice(data, character?.characterSkills);
+        if (!id) return;
+        if (tower && !this.towerCanDispatch(tower)) return;
+        if (!this.bridge.sendManual('COMBAT_QUEUE_SKILL', { skillId: id })) return;
+        this.queuedSkillAt = now;
+        if (tower) {
+          tower.skillQueueCount = P.num(tower.skillQueueCount) + 1;
+          this.saveTower(tower);
+        }
+      }
+      ownedCombatFrame(data, role, tower = true, floor) {
+        if (!data || typeof data !== 'object' || !role?.id) return false;
+        const roleId = P.num(role.id), memberList = P.array(data.partyMembers),
+          explicitRoleIds = [data.roleId, data.player?.roleId, data.roleInfo?.role?.id];
+        if (explicitRoleIds.some((id) => id != null && String(id) !== String(role.id)) ||
+            memberList.length && !memberList.some((member) => String(member?.roleId) === String(role.id))) return false;
+        if (!tower) return true;
+        const mapId = P.num(data.mapId ?? data.combatProgress?.mapId ?? role.mapId);
+        if (data.mapId != null && P.num(role.mapId) && mapId !== P.num(role.mapId)) return false;
+
+        const current = this.bridge.battleFrame?.();
+        if (current === null || current && (String(current.sessionId) !== String(data.sessionId) ||
+            data.sequence != null && Number(current.sequence) !== Number(data.sequence))) return false;
+
+        const frames = this.combatFrames ||= new Map(), previous = frames.get(roleId),
+          sequence = data.sequence == null ? NaN : Number(data.sequence),
+          serverTime = data.serverTime == null ? NaN : Number(data.serverTime);
+        if (previous && Number.isFinite(serverTime) && Number.isFinite(previous.serverTime) &&
+            serverTime < previous.serverTime) return false;
+        const sameBattle = this.sameTowerBattle(previous, data) ||
+          previous?.sessionId == null && data.sessionId == null && previous?.battleId == null && data.battleId == null;
+        if (sameBattle && Number.isFinite(sequence) &&
+            Number.isFinite(previous?.sequence) && sequence <= previous.sequence) return false;
+        const progress = floor == null ? null : [data.stage, data.combatProgress?.defeated,
+          ...P.array(data.monsterSlots).map(monster => monster?.currentHp)].join(':');
+        const at = Date.now(), progressed = !sameBattle || previous?.floor !== floor || previous?.progress !== progress;
+        frames.set(roleId, {
+          battleId: data.battleId ?? null,
+          sessionId: data.sessionId ?? null,
+          sequence: Number.isFinite(sequence) ? sequence : null,
+          serverTime: Number.isFinite(serverTime) ? serverTime : null,
+          mapId,
+          stage: data.stage,
+          at, floor, progress, progressed, progressAt: progressed ? at : previous.progressAt,
+        });
+        return true;
+      }
+      receiveTowerPacket(type, packet) {
+        const role = this.bridge.character?.()?.role, tower = this.towerMode(role?.id);
+        const check = this.towerRestoreTownCheck;
+        if (tower && check?.mode === tower && !check.seen &&
+            (type === 'TRIAL_RESPONSE' || type === 'ENTER_MAP_RESPONSE') && (packet.success ?? packet.code === 200)) {
+          const data = packet.data, responseRole = data?.roleInfo?.role?.id ?? data?.roleId ?? packet.roleId;
+          if (responseRole == null || P.num(responseRole) === tower.roleId) {
+            if (type === 'ENTER_MAP_RESPONSE' && check.after === Infinity) this.towerRestoreTownCheck = null;
+            if (type === 'TRIAL_RESPONSE' && data?.trial && !tower.enterAttempt) {
+              this.towerNoteTownStatus(tower, this.bridge.state());
+              if (!check.seen && check.after === Infinity) this.towerRestoreTownCheck = null;
+            }
+          }
+        }
+        if (type === 'EQUIP_ITEM_RESPONSE' && packet.success) {
+          const character = this.bridge.character();
+          if (Array.isArray(character?.equipments)) this.towerProtectedEquipmentIds(character);
+        }
+        const floorMode = tower?.phase === 'floors' ? tower : null;
+        // A rejected battle must never update the frame ordering or pin the current floor.
+        if (type === 'COMBAT_STATE' && (packet.success === false ||
+            floorMode && !this.towerFrameMatches(floorMode, packet.data, role) ||
+            role?.id && !this.ownedCombatFrame(packet.data, role, !!floorMode, floorMode?.floor))) return false;
+        if (tower && (type === 'TRIAL_RESPONSE' || type === 'ENTER_GAME_RESPONSE' || type === 'ENTER_MAP_RESPONSE' ||
+            type === 'COMBAT_STATE' && tower.phase === 'prepare' && packet.data?.stage === 'idle'))
+          this.timer?.soon?.(ACTION_GAP_MS);
+        if (floorMode && type === 'COMBAT_STATE' && this.towerCanDispatch(tower)) {
+          const challenge = tower.challenge?.floor === tower.floor ? tower.challenge : null;
+          const { battleId, sessionId, stage } = packet.data, frame = this.combatFrames.get(tower.roleId);
+          const key = 'floor:' + tower.floor;
+          if (stage === 'running' && (!challenge?.started ||
+              challenge.battleId == null && battleId != null || challenge.sessionId == null && sessionId != null)) {
+            tower.challenge = { ...challenge, floor: tower.floor, started: true,
+              startedAt: challenge?.startedAt ?? frame.at, refusal: null, resend: false,
+              ...(battleId != null && { battleId }), ...(sessionId != null && { sessionId }) };
+            tower.retry = null;
+            delete tower.failures?.[key];
+            this.saveTower(tower);
+          } else if (tower.failures?.[key] && frame.progressed) {
+            delete tower.failures[key];
+            if (tower.retry?.key === key) tower.retry = null;
+            this.saveTower(tower);
+          }
+        }
+        if (tower?.phase === 'floors' && tower.challenge?.sentAt != null && !tower.challenge.started &&
+            type === 'COMBAT_ERROR' &&
+            (packet.data?.roleId == null || String(packet.data.roleId) === String(role?.id)) &&
+            (packet.data?.mapId == null || P.num(packet.data.mapId) === P.TOWER_MAP_ID)) {
+          tower.challenge.refusal = safeMessage(packet.message || '服务器拒绝挑战');
+          this.saveTower(tower);
+          this.timer?.soon?.(ACTION_GAP_MS);
+        }
+        if (tower && type === 'ENTER_GAME_RESPONSE' && packet.success) this.towerNeedsStatus = true;
+        return true;
+      }
       received(type, packet) {
-        if (type === 'COMBAT_STATE') this.queueSkill?.(packet?.data);
+        if (features.towerRun) {
+          if (!this.receiveTowerPacket(type, packet)) return;
+          if (type === 'COMBAT_STATE') this.queueSkill?.(packet?.data, Date.now(), true);
+        } else if (type === 'COMBAT_STATE') this.queueSkill?.(packet?.data);
         if (type === 'XIAOXIAO_STATE') {
           const roleId = P.num(this.bridge.character()?.role?.id);
           if (roleId && (!packet.data?.roleInfo?.role || roleId === packet.data.roleInfo.role.id)) {
@@ -9143,18 +11802,21 @@
       planningPass(state, prefs, now = Date.now()) {
         const clock = this.planNow || monotonicNow, started = clock();
         try {
+          const towerPhase = features.towerRun ? this.towerMode(state?.role?.id)?.phase : null;
+          const restoringTowerGear = towerPhase === 'restorePending' || towerPhase === 'restore';
           const base = this.autoLockContext(state),
             context = prefs.trade?.enabled ? this.tradeContext(base) : {
             ...base, warehouseSuppressed: this.suppressed,
             warehouseReservations: [...this.warehouseReservationMap(P.num(state?.role?.id)).values()],
           };
           const gear = this.gearState(context, now);
-          this.reconcileAutoLockState(gear);
+          if (!restoringTowerGear) this.reconcileAutoLockState(gear);
           const s = { ...this.autoLockContext(gear),
             warehouseReservations: [...this.warehouseReservationMap(P.num(state?.role?.id)).values()] };
           const finish = (plans) => {
+            if (restoringTowerGear) plans = plans.filter(a => !gearAction(a));
             this.reconcileWarehouseNeeds(plans, P.num(state?.role?.id), now);
-            this.reconcileAutoLockMoves(plans);
+            if (!restoringTowerGear) this.reconcileAutoLockMoves(plans);
             return plans;
           };
           const onLocked = (notice) => {
@@ -9409,6 +12071,7 @@
           if (!this.enabled || current?.key !== a.key || P.num(before.role.mapId) !== 6 || this.invasionVisit?.travel) return;
         }
         if (P.profileLocked(before) && (a.type === 'EQUIP_ITEM' || a.family === 'gear')) return;
+        if (features.towerRun && this.towerMode(before.role?.id) && gearAction(a)) return;
         const ringsCommand = a.type === 'RINGS_COMMAND', ringsEpoch = this.bridge.ringsEpoch;
         if (a.family === 'rings') {
           const current = P.ringsPlan({ ...before, activity: this.activity || this.arenaPending,
@@ -9461,6 +12124,10 @@
           equipId: P.num(a.payload?.roleEquipId), locked: !!a.payload?.locked } : null;
         let dispatched = false;
         const beforeSend = () => {
+          if (features.towerRun) {
+            const towerRefusal = this.towerActionRefusal(a, before);
+            if (towerRefusal) throw Object.assign(new Error(towerRefusal), { code: 'TOWER_GEAR_PROTECTED' });
+          }
           dispatched = true;
           this.reservationWaits?.delete(a.autoLockMoveKey || a.key || a.type);
           if (autoLockRequest) this.autoLockInflight = autoLockRequest;
@@ -9704,6 +12371,11 @@
             this.suppress(a, 15000);
             return;
           }
+          if (e.code === 'TOWER_GEAR_PROTECTED') {
+            this.log(safeMessage(e.message), 'warning');
+            this.suppress(a, 60000);
+            return;
+          }
           if (a.readOnly && e.code === 'DISCONNECTED') return;
           if (a.autoLock && e.code === 'SERVER_ERROR') {
             this.autoLockResult(a, P.num(before.role?.id), false, safeMessage(e.serverMessage || e.message));
@@ -9920,7 +12592,12 @@
         if (this.adaptiveTimeout) this.responseTimeout();
         this.syncKeepAwake();
         this.ensureStats(statsRole?.id);
-        if (statsRole) this.stats?.tick(statsRole.mapId);
+        const tower = features.towerRun ? this.towerMode(id || roleTag(this)) : null;
+        let restoringTowerGear = false;
+        if (statsRole) {
+          if (tower && (P.num(statsRole.mapId) === P.TOWER_MAP_ID || tower.phase === 'floors')) this.stats?.exclude?.();
+          else this.stats?.tick(statsRole.mapId);
+        }
         const now = Date.now();
         const sampleBattle = this.mapRates || this.smartDecision ? this.sampleMaps(character, now) : null;
         const needsSocket = statsRole?.id && !this.bridge.connected;
@@ -9928,6 +12605,13 @@
         if (needsSocket && !reconnectModal && now >= (this.nextSocketProbe ?? 0)) {
           this.nextSocketProbe = now + 30000;
           try { this.bridge.stores().get('online-lottery')?.query?.('open', 0); } catch {}
+        }
+        if (tower) {
+          if (this.enabled && (!this.bridge.connected || reconnectModal)) this.maybeReload(now);
+          if (!reconnectModal || this.towerStopRequested(tower))
+            await this.towerTurn(tower, now);
+          restoringTowerGear = this.towerRestoreYields(tower, statsRole);
+          if (!restoringTowerGear || !this.enabled) return;
         }
         if (!this.enabled) {
           if (this.autoLockClearIds?.length && !this.busy && this.bridge.connected && this.bridge.sessionReady &&
@@ -10018,7 +12702,7 @@
           if (move) { await this.execute(move); return; }
         }
         const rings = P.RINGS_MAP_IDS.includes(P.num(s.role.mapId));
-        if (!actionBlocked) this.updateProfile(s, now);
+        if (!actionBlocked && !restoringTowerGear) this.updateProfile(s, now);
         const autoRings = this.prefs.rings?.enabled && P.num(s.role.level) >= 56;
         if (autoRings) {
           const mapId = P.num(s.role.mapId), prior = this.ringsMap, town = P.num(s.rings?.townId);
@@ -10067,7 +12751,7 @@
         }
         this.watchedRingsMap = rings && !autoRings ? P.num(s.role.mapId) : null;
         if (!actionBlocked) {
-          this.updateGearCheck(s, now);
+          if (!restoringTowerGear) this.updateGearCheck(s, now);
           if (!rings && this.maybeApplyUpdate(now)) return;
         }
         // A manual run is left alone; a ring map without a run (all rewards taken, run over) is not.
@@ -10357,8 +13041,8 @@
     }
     const arraySafe = (v) => (Array.isArray(v) ? v : []);
     return {
-      Stats, MapRates, statsNumber, statsDuration, requestAllowed, matchesResponse, mergeTargets, Controller, Bridge, ALLOWED, PREFIX, readStorage, writeStorage, taggedKey, readTagged, saveConfigField, day, safeMessage, createTicker, createKeepAwake, createLogStore, createPaintScheduler, scoringState, copy,
-      useHost, memoryStorage, raw, storeField, arraySafe, gameDay, day,
+      Stats, MapRates, statsNumber, statsDuration, requestAllowed, matchesResponse, mergeTargets, Controller, Bridge, ALLOWED, PREFIX, readStorage, writeStorage, taggedKey, readTagged, saveConfigField, day, safeMessage, redactImportedLogs, createTicker, createKeepAwake, createLogStore, createPaintScheduler, scoringState, copy,
+      useHost, memoryStorage, raw, storeField, arraySafe, gameDay, day, features, TOWER_DISABLED_MESSAGE,
     };
   })();
   if (typeof module !== 'undefined' && module.exports) module.exports.TLRuntime = TLRuntime;
@@ -10428,8 +13112,9 @@
         if (typeof Native !== 'function') throw new Error('浏览器没有 WebSocket');
         const send = Native.prototype.send;
         Native.prototype.send = function (...args) {
-          if (bridge.tryAdopt(this)) bridge.observeSend(args[0]);
-          else bridge.tryAdoptLane(this);
+          if (bridge.tryAdopt(this)) {
+            if (bridge.observeSend(args[0], this) === false) return false;
+          } else bridge.tryAdoptLane(this);
           return Reflect.apply(send, this, args);
         };
         window.WebSocket = new Proxy(Native, {
@@ -12034,6 +14719,19 @@
         this.toast('装备已锁定，请先按住 Shift 左键点击装备解锁', 'warning');
         return true;
       }
+      towerProtectedEquipmentIds(character = this.bridge.character()) {
+        const protectedIds = this.controller.towerProtectedEquipmentIds?.({
+          role: character?.role,
+          equipments: character?.equipments,
+          warehouseEquips: character?.warehouseEquips,
+        });
+        return new Set(P.array(protectedIds).map(Number));
+      }
+      refuseTowerGear(equip) {
+        if (!TLRuntime.features.towerRun || !this.towerProtectedEquipmentIds().has(Number(equip?.id))) return false;
+        this.toast('浮屠原装备尚未恢复，不能出售或存入仓库', 'warning');
+        return true;
+      }
       bagEquipment() {
         return P.array(this.bridge.character()?.equipments).filter(e => e?.id != null && !e.isEquipped);
       }
@@ -12048,9 +14746,11 @@
       }
       confirmSale(equip) {
         const character = this.bridge.character(), reasons = [];
+        if (this.refuseTowerGear(equip)) return false;
         this.controller.ensureGearState?.(P.num(character.role?.id));
         const state = { artifactSkills: Array.from(character.artifactSkillConfigs?.values() || []),
           gearProfile: this.controller.gearProfile };
+        if (TLRuntime.features.towerRun) state.towerProtectedEquipIds = [...this.towerProtectedEquipmentIds(character)];
         if (equip.gemSlots && equip.gemSlots !== '[]' && equip.gemSlots.length > 2) reasons.push('带宝石');
         if (equip.enhanceLevel > 0) reasons.push('强化 +' + equip.enhanceLevel);
         if (P.smeltProtected(equip, state) === '神器') reasons.push('神器');
@@ -12091,6 +14791,7 @@
         const lookup = () => this.bridge.character()?.warehouseEquips?.find(e => e?.id === id);
         const equip = lookup();
         if (!equip?.equipTmpl) return false;
+        if (this.refuseTowerGear(equip)) return false;
         if (this.refuseLocked(equip)) return false;
         if (!(equip.equipTmpl.price > 0)) {
           this.toast('该装备无法出售', 'warning');
@@ -12101,6 +14802,7 @@
         if (!this.saleActive()) return null;
         const current = lookup();
         if (!current) return false;
+        if (this.refuseTowerGear(current)) return false;
         if (this.refuseLocked(current)) return false;
         const oldIds = new Set(this.bagEquipment().map(e => e.id));
         const packet = await this.send(withdraw, { roleEquipId: id });
@@ -12115,6 +14817,7 @@
         if (!this.saleActive()) return null;
         const item = this.bagEquipment().find(e => e.id === id);
         if (!item) return false;
+        if (this.refuseTowerGear(item)) return false;
         if (this.refuseLocked(item)) return false;
         const money = () => P.num(this.bridge.character()?.role?.money), before = money();
         const sale = await this.send('SHOP_SELL', { roleEquipId: id, count: 1 });
@@ -12128,6 +14831,11 @@
       async send(type, payload) {
         let timer;
         this.pause(5000);
+        if (TLRuntime.features.towerRun && ['SHOP_SELL', 'WAREHOUSE_DEPOSIT'].includes(type) && payload?.roleEquipId != null &&
+            this.towerProtectedEquipmentIds().has(Number(payload.roleEquipId))) {
+          this.toast('浮屠原装备尚未恢复，不能出售或存入仓库', 'warning');
+          return false;
+        }
         try {
           const packet = await new Promise(resolve => {
             this.bridge.manualResponse = { type: type + '_RESPONSE', resolve };
@@ -12177,7 +14885,7 @@
         if (!header || header.querySelector('[data-tl-fill]')) return;
         const button = this.doc.createElement('button');
         button.type = 'button';
-        button.className = 'tl-fill-btn';
+        button.className = 'service-button workshop-action tl-fill-btn';
         button.setAttribute('data-tl-fill', '');
         button.textContent = '一键放入';
         button.style.cssText = 'font-size:12px;padding:2px 8px;margin-left:8px;border-radius:4px;cursor:pointer';
@@ -12388,6 +15096,16 @@
     get IDBKeyRange() { return typeof IDBKeyRange === 'undefined' ? null : IDBKeyRange; },
     get locks() { return typeof navigator === 'undefined' ? undefined : navigator.locks; },
     get site() { return location.host; },
+    logCredentials() {
+      let auth, session;
+      try {
+        auth = TLPage.page.stores().get('auth')?.credentials;
+      } catch {}
+      try {
+        session = JSON.parse(sessionStorage.getItem('game_session'));
+      } catch {}
+      return { values: [auth?.password, auth?.sessionToken, session?.sessionToken] };
+    },
     reload() { location.reload(); },
     onExit(fn) { window.addEventListener('pagehide', fn); },
     // The player's own clicks and keys hold the autopilot back for 5 seconds; a page shown again ticks at once.
@@ -12406,6 +15124,12 @@
       document.addEventListener('visibilitychange', () => {
         if (controller.enabled) controller.tick().catch(() => {});
       });
+      if (TLRuntime.features.towerRun) {
+        window.addEventListener('storage', (event) => {
+          const roleId = Number(controller.bridge.character()?.role?.id);
+          if (roleId && event.key === TLRuntime.taggedKey('towerStop', roleId)) controller.timer?.soon?.(0);
+        });
+      }
     },
     market(controller) { return new TLPage.MarketScore(controller); },
     page: TLPage.page,
@@ -12795,16 +15519,6 @@
       ['system', '系统', [['settings', '设置'], ['updates', '更新']]],
     ];
     const PANEL_KEY = 'tl-autopilot-v1:panel';
-    const warehouseKeyChoices = TLPolicy.warehouseKeys.map(keys => [keys, keys.split('+')
-      .map(key => key[0].toUpperCase() + key.slice(1)).concat('右键').join(' + ')]);
-    const qualityChoices = [
-      [1, '白色（1）'],
-      [2, '蓝色（2）'],
-      [3, '紫色（3）'],
-      [4, '橙色（4）'],
-      [5, '红色（5）'],
-    ];
-    const tradeCategoryChoices = Object.entries(TLPolicy.TRADE_CATEGORIES).map(([key, name]) => [key, name + '（大类）']);
     const tradeKindLabels = { sell: '上架', buy: '采购' };
     const pathGet = (o, path) => path.split('.').reduce((v, k) => v?.[k], o);
     const pathSet = (o, path, value) => {
@@ -12821,6 +15535,7 @@
       gear: "比较同一张图上换装前后的每小时击杀；只有下降超过设定值且统计上可信（约 2 个标准差）才换回，换装后出现阵亡也会换回。核对期间不换其他装备。被换下的装备留在背包，不会自动出售。",
       hiddenClaim: "领取前请确认属攻；领错后转换要 5 砂。",
       hidden: "洗炼和喂养需要回洛阳找薛飞，会中断挂机。无相浮屠（300金/轮）不会自动进入；手动进塔时托管不干预。",
+      tower: '仅手动启动新一轮，托管暂停时可用。确认后换上浮屠方案进入一轮，战斗时自动预约技能。停止后可继续浮屠，或手动打完/认负；离塔后换回原装备。',
       pets: "孵蛋、出战、喂养、领取、放生都要先停止战斗（不用回城）；鉴定要回苏州找云飘飘。孵蛋筛选只放生脚本自己刚孵出的、1 级、未锁定、未出战、资质均值低于设定值的普通宝宝。珍兽栏满了（含繁殖预留位）时跳过孵蛋和繁殖领取，其他照常托管；栏位空出或过 1 小时后再试。「自动放生」按所选条件放生，出战中和繁殖中的不放。放生不可恢复。",
       fill: "宝石、铁匠、裁缝窗口和云飘飘珍兽面板的标题栏出现“一键放入”：按当前功能页把最合适的装备、宝石、符和材料放进槽位，执行仍需自己点。镶嵌、打孔、合成、摘除、雕琢成功后，自动从背包补回刚用掉的同种符、打孔材料和宝石（合成、雕琢），直到用完。",
       tailor: "打造按角色已持有材料处理，目标以当前下发的模板与神器预览为准。",
@@ -13289,6 +16004,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             this.controller.paint(true);
             return;
           }
+          if (action === 'tower') { await this.runTowerAction(); return; }
           if (b.dataset.result != null) { this.openResult(Number(b.dataset.result)); return; }
           if (b.dataset.gearProfile && !b.disabled) {
             const current = this.controller.prefs, profile = b.dataset.gearProfile;
@@ -13794,12 +16510,16 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         if (this.tooltip && !this.tooltip.hidden) this.tooltip.hidden = true;
       }
       field(label, path, options = {}, result = null) {
+        const sharedField = SETTING_FIELDS[path];
+        options = { ...sharedField, ...options };
+        if (sharedField) options.dependsOn = sharedField.dependsOn;
         const value = pathGet(this.pending, path), id = 'tl-field-' + path.replaceAll('.', '-'),
           dependency = typeof options.dependsOn === 'string' ? { path: options.dependsOn, value: true } : options.dependsOn,
           disabled = dependency && pathGet(this.pending, dependency.path) !== dependency.value,
           message = disabled ? '' : this.validationMessage(path, value, options),
           described = id + '-error',
           attrs = `data-path="${path}" id="${id}"${disabled ? ' disabled' : ''}${dependency ? ` data-depends-on="${dependency.path}" data-depends-value="${esc(JSON.stringify(dependency.value))}"` : ''}`;
+        if (!options.choices && settingChoicesFor(path, value)) options.choices = settingChoicesFor(path, value);
         let control;
         if (typeof value === 'boolean')
           control = `<input type="checkbox" role="switch" ${attrs} ${value ? 'checked' : ''}${path.endsWith('.enabled') || label.includes('总开关') ? ' data-master="true"' : ''} aria-label="${esc(label)}" aria-describedby="${described}">`;
@@ -13828,10 +16548,17 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             (kind === 'field' ? pageFields : entries).push({ kind, group, page, pageName, section, key, ...field, own, context });
           };
           add('page', '', '');
-          if (page === 'status') add('section', '当前状态', '');
+          if (page === 'status') {
+            add('section', '当前状态', '');
+            if (TLRuntime.features?.towerRun) add('section', '浮屠一轮', 'status:tower', {}, ['无相浮屠', HELP.tower]);
+          }
           let fields = [];
           builder.field = (label, path, options = {}) => {
-            fields.push({ label, path, options });
+            const common = SETTING_FIELDS[path] || {};
+            const merged = { ...common, ...options };
+            if (SETTING_FIELDS[path]) merged.dependsOn = common.dependsOn;
+            if (!merged.choices && settingChoicesFor(path, pathGet(this.pending, path))) merged.choices = settingChoicesFor(path, pathGet(this.pending, path));
+            fields.push({ label, path, options: merged });
             return '';
           };
           builder.sectionHTML = (title, content, first, options = {}) => {
@@ -14003,10 +16730,15 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         file.role = role;
         let detail;
         if (file.kind === 'full') {
+          file.logs = TLRuntime.redactImportedLogs(file.logs);
+          for (const [key, entries] of Object.entries(file.data)) {
+            if (/^log(?::|$)/.test(key) && Array.isArray(entries))
+              file.data[key] = TLRuntime.redactImportedLogs(entries);
+          }
           file.local = this.controller.storageSnapshot();
           const plan = TLPolicy.transferMerge(file.local, file, role);
           const current = plan.roles.find(entry => entry.current);
-          detail = role && !current?.after
+          detail = role && plan.settingsScope !== 'shared' && !current?.after
             ? this.infoBar('文件没有角色 ' + role + ' 的设置，当前设置保持不变，不导入默认策略。', 'warn') : '';
           detail += this.mergeHTML(plan, file);
         } else {
@@ -14040,34 +16772,65 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
       mergeHTML(plan, file) {
         const name = entry => '角色 ' + entry.role + (entry.current ? '（当前角色）' : '');
         const kinds = keys => [...new Set(keys.map(key => TLPolicy.transferKind(key)[1]))].join('、');
-        const choice = (kind, role, text) => '<label class="transfer-choice"><input type="checkbox" data-overwrite="' + kind +
-          '" value="' + role + '"> ' + esc(text) + '</label>';
+        const choice = (kind, role, text, checked = false) => '<label class="transfer-choice"><input type="checkbox" data-overwrite="' + kind +
+          '" value="' + role + '"' + (checked ? ' checked' : '') + '> ' + esc(text) + '</label>';
         const state = { new: '文件新增，直接加入', local: '文件没有此角色，本机保留',
           same: '两边都有，没有冲突', conflict: '两边不同，默认保留本机' };
+        const sharedCardCoversSettings = Boolean(plan.sharedSettings);
         const roles = [...plan.roles].sort((a, b) => Number(b.current) - Number(a.current)).map(entry => {
-          const { role, current, before, after, settings, records, addedRecords } = entry;
+          const { role, current, before, after, settings, records, addedRecords, localDefaults,
+            settingsConflict, sourceScope } = entry;
           const source = after && TLPolicy.transferSettingsInfo(file, role);
-          const changes = before ? settings : after ? TLPolicy.configChanges(TLPolicy.DEFAULTS, after) : [];
-          const strategy = !after && !current ? '文件没有该角色的设置'
-            : source?.defaults ? '角色 ' + role + ' 使用默认策略' : '';
-          const settingsIntro = settings.length
-            ? choice('settings', role, '设置用文件里的（' + settings.length + ' 项不同，本机 → 文件）')
-            : after && !before ? '<div>新增设置</div>' : '';
-          return '<div class="transfer-role"><h4>' + esc(name(entry)) + '</h4><div>' + esc(state[entry.status]) + '</div>' +
+          const changes = sharedCardCoversSettings ? []
+            : before ? settings : after ? TLPolicy.configChanges(TLPolicy.DEFAULTS, after) : [];
+          const sharedSource = sourceScope === 'shared' || plan.settingsScope === 'shared';
+          const stateText = sharedCardCoversSettings ? ''
+            : localDefaults && after && settings.length
+              ? '本机还是默认设置，使用文件里的（' + settings.length + ' 项不同）' : state[entry.status];
+          const strategy = sharedSource && after ? '文件提供所有角色共用的设置'
+            : !after && !current ? '文件没有该角色的设置'
+              : source?.defaults ? '角色 ' + role + ' 使用默认策略' : '';
+          const settingsIntro = sharedCardCoversSettings ? ''
+            : settings.length && localDefaults && after
+            ? ''
+            : settings.length && settingsConflict
+              ? choice('settings', role, '设置用文件里的（' + settings.length + ' 项不同，本机 → 文件）')
+              : after && !before ? '<div>新增设置</div>'
+                : after && !settings.length ? '<div>本机设置与文件相同</div>' : '';
+          return '<div class="transfer-role"><h4>' + esc(name(entry)) + '</h4>' +
+            (stateText ? '<div>' + esc(stateText) + '</div>' : '') +
             (strategy ? '<div>' + esc(strategy) + '</div>' : '') + settingsIntro +
             (changes.length ? '<div class="transfer-changes">' + changes.map(change => this.transferRow(change)).join('') + '</div>'
-              : current && after ? '<div>策略变更：无</div>' : '') +
+              : current && after && !sharedCardCoversSettings ? '<div>策略变更：无</div>' : '') +
             (addedRecords.length ? '<div>' + esc('新增记录（' + kinds(addedRecords) + '，' + addedRecords.length + ' 项）') + '</div>' : '') +
             (records.length ? choice('records', role, '记录用文件里的（' + kinds(records) + '，' + records.length + ' 项不同）') : '') + '</div>';
         }).join('');
-        return '<h3>按角色合并到本机</h3>' + roles +
+        const settingsCard = (title, item, kind, useFileByDefault = false) => {
+          if (!item) return '';
+          const { before, after, settings, localDefaults } = item;
+          const changes = settings || (before && after ? TLPolicy.configChanges(before, after)
+            : after ? TLPolicy.configChanges(TLPolicy.DEFAULTS, after) : []);
+          let intro = '';
+          if (changes.length && localDefaults) intro = '<div>本机还是默认设置，使用文件里的（' + changes.length + ' 项不同）</div>';
+          else if (changes.length && item.status === 'conflict')
+            intro = choice(kind, kind, '设置用文件里的（' + changes.length + ' 项不同，本机 → 文件）', useFileByDefault);
+          else if (!changes.length && before && after) intro = '<div>本机设置与文件相同</div>';
+          else if (!before && after) intro = '<div>新增设置</div>';
+          return '<div class="transfer-role"><h4>' + esc(title) + '</h4>' + intro +
+            (changes.length ? '<div class="transfer-changes">' + changes.map(change => this.transferRow(change)).join('') + '</div>'
+              : '<div>策略变更：无</div>') + '</div>';
+        };
+        const sharedCard = settingsCard('所有角色共用的设置', plan.sharedSettings, 'shared');
+        const templateCard = settingsCard('所有角色共用的设置 → 本机按角色保存的模板', plan.template, 'template');
+        return '<h3>按角色合并到本机</h3>' + sharedCard + templateCard + roles +
           (plan.kept ? '<div>' + esc('其他数据 ' + plan.kept + ' 项两边不同，保留本机') + '</div>' : '') +
           '<div class="transfer-scope" hidden></div>';
       }
       transferChoices() {
         const picked = kind => [...(this.modal?.querySelectorAll('input[data-overwrite="' + kind + '"]') || [])]
           .filter(input => input.checked).map(input => Number(input.value));
-        return { settings: picked('settings'), records: picked('records') };
+        const selected = kind => !!this.modal?.querySelector('input[data-overwrite="' + kind + '"]')?.checked;
+        return { settings: picked('settings'), records: picked('records'), shared: selected('shared'), template: selected('template') };
       }
       paintScope(file) {
         const line = this.modal?.querySelector('.transfer-scope');
@@ -14086,7 +16849,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
           lines.push('导出时间：' + date(exportedAt), '导出版本 v' + (script ?? '—'), '站点：' + (host ?? '—'),
             '导出角色 ' + (roleId ?? '—') + '（按角色编号合并）',
             ...TLPolicy.transferSummary(file.data, file.logs),
-            '合并导入：本机已有的角色设置和记录都保留，文件里多出的直接加入，日志只补缺的；导入后页面会刷新');
+            '合并导入：默认设置使用文件内容，自定义设置可选择；不同记录默认保留本机，缺少记录加入，日志只补缺；导入后页面会刷新');
         }
         return lines.map(line => '<div>' + esc(line) + '</div>').join('');
       }
@@ -14197,7 +16960,17 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         }
         if (this.section === 'status') {
           this.statusBudgetsKey = this.statusBudgetsHTML(status);
-          html = '<section class="group current-status"><div class="block-title">当前状态</div><div class="summary"></div><div class="actions"><button type="button" class="btn primary run-toggle" data-action="' + (status.enabled ? 'pause' : 'start') + '">' + (status.enabled ? '暂停托管' : '开始托管') + '</button><button type="button" class="btn" data-action="stopBattle">停止战斗</button><button type="button" class="btn" data-action="preview">预览计划</button></div></section><div class="login-status">' + (!s?.role?.id ? this.infoBar('请先在游戏里登录角色') : '') + '</div>' +
+          let towerButton = '', towerFeedback = '';
+          if (TLRuntime.features?.towerRun) {
+            const tower = this.towerControl(status);
+            towerButton = '<button type="button" class="btn" data-action="tower"' + (tower.disabled ? ' disabled' : '') +
+              ' title="' + esc(tower.title) + '">' + tower.label + '</button>' + this.help(HELP.tower);
+            towerFeedback = '<div class="tower-feedback" aria-live="polite">' +
+              (this.towerFeedback ? this.infoBar(this.towerFeedback, 'warn') : '') + '</div>';
+          }
+          html = '<section class="group current-status"><div class="block-title">当前状态</div><div class="summary"></div><div class="actions"><button type="button" class="btn primary run-toggle" data-action="' + (status.enabled ? 'pause' : 'start') + '">' + (status.enabled ? '暂停托管' : '开始托管') + '</button><button type="button" class="btn" data-action="stopBattle">停止战斗</button>' +
+            towerButton + '<button type="button" class="btn" data-action="preview">预览计划</button></div>' + towerFeedback +
+            '</section><div class="login-status">' + (!s?.role?.id ? this.infoBar('请先在游戏里登录角色') : '') + '</div>' +
             g('今日预算', '<div class="status-budgets">' + this.statusBudgetsKey + '</div>', true, { help: [HELP.intro, HELP.budgetStatus] }) +
             g('运行状况', '<div class="runtime-status">' + this.runtimeHTML(status) + '</div>') +
             g('计划预览', '<div class="actions"><button class="btn" type="button" data-action="preview">预览下一步计划</button><button class="btn" type="button" data-action="diagnostics">导出当前诊断</button></div><div class="plan-list">' +
@@ -14215,7 +16988,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             f('秦皇地宫自动组队', 'battle.party', { dependsOn: { path: 'battle.mapId', value: 20054 }, help: '挂机地图选“秦皇地宫一层”时生效：先查看队伍列表，加入一层正在战斗、人数最多、还没满的队伍（队伍里每人都拿到每只怪的全部经验；二层和待命的预组队不加入）；没有就自己建队，让别的角色来加入。队里只有自己时每 30 秒查看一次，有人数更多的队伍（或另一支也只有一人的队伍）就停战并过去；单人战斗也会停下来组队。全员阵亡后自动离队重新组队。关闭后不建队，单人挂机' }) +
             f('选图等级差', 'battle.levelOffset', { unit: '级', help: '比角色低多少级选图', dependsOn: { path: 'battle.mapId', value: 0 } }) +
             f('智能选图', 'battle.smart', { dependsOn: { path: 'battle.mapId', value: 0 }, help: '在能进入的最高几张野外挂机地图中各试打一段时间，按实测收益选图，并定时复查。只在“挂机地图”为自动时生效；没有可用候选时按选图等级差选图' }) +
-            f('智能选图目标', 'battle.smartGoal', { dependsOn: 'battle.smart', choices: [['exp', '经验最高（按单倍经验比较）'], ['gold', '净金币最高（击杀金币 + 出售 − 药费）']] }) +
+            f('智能选图目标', 'battle.smartGoal', { dependsOn: 'battle.smart' }) +
             f('候选地图数', 'battle.smartMaps', { unit: '张', dependsOn: 'battle.smart', min: 2, max: 8 }) +
             f('每图试打', 'battle.smartMinutes', { unit: '分钟', dependsOn: 'battle.smart', min: 5, max: 60 }) +
             f('复查间隔', 'battle.smartHours', { unit: '小时', dependsOn: 'battle.smart', min: 1, max: 48, help: '实测数据超过这个时间就重新试打；明显较差的地图按 4 倍间隔复查' }) +
@@ -14240,11 +17013,11 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             '', false, { help: HELP.activities }) +
             g('快活叁福彩',
             f('自动投注', 'welfare.enabled', { help: '需回苏州' }) +
-            f('币种', 'welfare.currency', { dependsOn: 'welfare.enabled', choices: [['GOLD', '金币 · 10金/倍'], ['YUANBAO', '元宝 · 100/倍（奖金为赠送元宝）']] }) +
+            f('币种', 'welfare.currency', { dependsOn: 'welfare.enabled' }) +
             f('倍数', 'welfare.multiplier', { min: 1, max: 5, step: 1, help: '1～5', dependsOn: 'welfare.enabled' }) +
             f('每期投注', 'welfare.betsPerDraw', { min: 1, max: 10, step: 1, unit: '注', dependsOn: 'welfare.enabled' }) +
             f('每日投注上限', 'welfare.dailyCost', { step: 1, help: '所选币种，0 为不限', dependsOn: 'welfare.enabled' }) +
-            f('选号', 'welfare.pick', { dependsOn: 'welfare.enabled', choices: [['random', '每注随机'], ['fixed', '固定号码']] }) +
+            f('选号', 'welfare.pick', { dependsOn: 'welfare.enabled' }) +
             f('固定号码', 'welfare.numbers', { type: 'text', help: '3 个 1～25 的不同数字，如 3,8,15', dependsOn: { path: 'welfare.pick', value: 'fixed' } }) +
             '<div class="welfare-status">' + this.welfareHTML(s, status.ledger) + '</div>') +
             g('比武天梯',
@@ -14267,7 +17040,6 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
               help: '每一环开打前先吃药把气血和真气补满，再等所有技能冷却好、出战珍兽复活后才开打，最多等 2 分钟。三环里血量和真气会带进下一环，两环之间吃的药有效；打到一半停下会算作放弃本轮，所以只在两环之间补。' }) +
             f('自动领取暂存的神兵符', 'rings.claimInbox', { dependsOn: 'rings.enabled' }) +
             f('攒够 300 枚自动兑换', 'rings.exchange', { dependsOn: 'rings.enabled',
-              choices: [['off', '不兑换'], ['ring', '只换重楼戒'], ['jade', '只换重楼玉'], ['ringFirst', '先戒后玉'], ['jadeFirst', '先玉后戒']],
               help: '已有的那件不会重复兑换；兑换的装备获得即绑定' }) +
             f('状态刷新间隔', 'rings.refreshMinutes', { unit: '分钟', min: 1, max: 120, dependsOn: 'rings.enabled' }) +
             '<div class="rings-status">' + this.ringsHTML(status.rings) + '</div>', false, {
@@ -14311,10 +17083,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             g('暗器养成',
             f('暗器养成', 'hidden.enabled', { help: '总开关' }) +
             f('自动领取暗器', 'hidden.claim', { help: '50 级，回洛阳找薛飞', dependsOn: 'hidden.enabled' }) +
-            f('初始属攻', 'hidden.claimElement', { dependsOn: 'hidden.claim', help: ['领取时使用', HELP.hiddenClaim], choices: [
-              ['auto', '自动（当前最高的属性攻击）'], ['ice', '冰攻'], ['fire', '火攻'],
-              ['poison', '毒攻'], ['holy', '玄攻'],
-            ] }) +
+            f('初始属攻', 'hidden.claimElement', { dependsOn: 'hidden.claim', help: ['领取时使用', HELP.hiddenClaim] }) +
             f('自动洗炼属性', 'hidden.wash', { help: '5 砂/次', dependsOn: 'hidden.enabled' }) +
             f('自动洗炼品质', 'hidden.washQuality', { help: '1 玉/次', dependsOn: 'hidden.enabled' }) +
             f('领取暂存奖励', 'hidden.inbox', { dependsOn: 'hidden.enabled' }) +
@@ -14337,7 +17106,6 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             f('自动放生', 'pets.release', { help: '放生后无法恢复。出战中、繁殖中、刚孵出等待筛选的珍兽不放' }) +
             f('自动放生已繁殖的一代珍兽', 'pets.breedRelease', { dependsOn: 'pets.release', help: '一代宝宝一生只能繁殖一次，繁殖过的只占栏位。开启后放生所有繁殖过的一代宝宝' }) +
             f('自动放生最高品级', 'pets.releaseQuality', { dependsOn: 'pets.release',
-              choices: [['off', '不按品级放生'], ['普通', '普通'], ['优秀', '优秀'], ['杰出', '杰出']],
               help: '放生鉴定后品级 ≤ 此品级的珍兽（从低到高：普通、优秀、杰出、完美）。没鉴定过的不按品级放生；一代、二代、变异的品级标准不同，以游戏鉴定结果为准' }) +
             f('排除变异珍兽', 'pets.releaseKeepMutant', { dependsOn: 'pets.release', help: '开启时变异珍兽一律不放生' }) +
             f('排除已锁定珍兽', 'pets.releaseKeepLocked', { dependsOn: 'pets.release', help: '开启时锁定的珍兽一律不放生，包括自动孵蛋锁定的；关闭时锁定的会先解锁再放生' }) +
@@ -14356,7 +17124,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         if (this.section === 'bagTools')
           html = g('显示',
             f('背包和仓库图标显示评分', 'market.bagScore') +
-            f('背包仓库评分类型', 'market.bagScoreType', { dependsOn: 'market.bagScore', choices: [['combat', '实战评分'], ['power', '游戏内战力']] }) +
+            f('背包仓库评分类型', 'market.bagScoreType', { dependsOn: 'market.bagScore' }) +
             f('背包和仓库显示部位筛选条', 'market.bagFilter', { help: '筛选条在背包和仓库窗口旁。「未」只看未绑定，「绑」只看已绑定，再点一次取消。仓库的道具和材料页也能用这两个按钮。筛选只调暗不匹配的格子，不会移动或隐藏。角标是套装名的第一个字，集齐为金色。套装列表里绿点是已穿戴，金点是在背包或仓库，空心是还缺。' }) +
             f('套装装备显示角标', 'market.setTag'), true) +
           g('存取',
@@ -14372,8 +17140,8 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             f('物品详情显示套装收集情况', 'market.tipSet'), true) +
           g('逛商会',
             f('逛商会显示装备评分', 'market.showScore') +
-            f('逛商会评分类型', 'market.scoreType', { dependsOn: 'market.showScore', choices: [['combat', '实战评分'], ['power', '游戏内战力']] }) +
-            f('逛商会按脚本排序', 'market.sort', { immediate: true, help: '脚本读取全部页（最多 30 页，每分钟刷新）后整体排序再按页显示：装备在前，其余按游戏顺序。超过 30 页或读取失败时只排当前这一页。商会窗口排序框右边的“脚本排序”是同一个设置', choices: [['off', '关'], ['power', '战斗力从高到低'], ['combat', '实战评分从高到低'], ['gain', '实战提升从高到低']] }) +
+            f('逛商会评分类型', 'market.scoreType', { dependsOn: 'market.showScore' }) +
+            f('逛商会按脚本排序', 'market.sort', { immediate: true, help: '脚本读取全部页（最多 30 页，每分钟刷新）后整体排序再按页显示：装备在前，其余按游戏顺序。超过 30 页或读取失败时只排当前这一页。商会窗口排序框右边的“脚本排序”是同一个设置' }) +
             f('逛商会隐藏无法购买的商品', 'market.hideUnbuyable', { immediate: true, help: '所有页都不显示自己上架的和指定卖给他人的商品，页数按剩下的重新计算。商会窗口里“适合我的等级”左边的“隐藏无法购买”是同一个开关' })) +
           g('商会出售',
             f('数量框旁显示“最大”', 'convenience.marketMax', { help: '九州商会“我要出售”选中道具或材料后，数量框后面多一个“最大”，点一下填入这件物品能卖的最大数量' }) +
@@ -14386,7 +17154,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
           html =
             g('宝石策略',
             f('启用宝石托管', 'gems.enabled') +
-            f('自动合成', 'gems.synth', { help: '每次5颗\n\n开启“使用合成符”后，1级宝石有合成符时只用4颗加1张符（100%）' }) +
+            f('自动合成', 'gems.synth', { help: '每次5颗\n\n开启“使用合成符”后，1级宝石有合成符时只用4颗加1张符（100%）\n\n冥石留作琢刻材料，不自动合成' }) +
             f('使用合成符', 'gems.synthCharm', { dependsOn: 'gems.synth', help: '开启后自动合成会放入背包里匹配的合成符；关闭则只用宝石合成，不消耗合成符。不放符时2级及以上宝石成功率较低，低于“最低合成成功率”就不合成' }) +
             f('材料不足时从仓库取出', 'gems.fromWarehouse', { help: HELP.gemsWarehouse, dependsOn: 'gems.synth' }) +
             f('宝石目标等级', 'gems.maxLevel', { max: 6, unit: '级' }) +
@@ -14419,12 +17187,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
           html =
             g('装备回收',
             f('自动出售普通装备', 'sell.enabled') +
-            f('出售最高品质', 'sell.maxQuality', {
-              help: '≤此品质',
-              choices: this.pending.sell.maxQuality === 0
-                ? [[0, '不按品质出售（0）'], ...qualityChoices]
-                : qualityChoices,
-            }) +
+            f('出售最高品质', 'sell.maxQuality', { help: '≤此品质' }) +
             f('出售时排除套装装备', 'sell.keepSets') +
             f('保留尚未达到等级的装备', 'sell.keepFuture') +
             f('保留各部位最佳备用装', 'sell.keepBestBackup') +
@@ -14438,9 +17201,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             '', true, { help: HELP.sell }) +
             g('自动存入仓库',
             f('自动将装备存入仓库', 'warehouse.enabled') +
-            f('存仓最低品质', 'warehouse.minQuality', {
-              choices: qualityChoices, help: '≥此品质', dependsOn: 'warehouse.enabled',
-            }) +
+            f('存仓最低品质', 'warehouse.minQuality', { help: '≥此品质', dependsOn: 'warehouse.enabled' }) +
             f('套装装备一律存仓', 'warehouse.sets', { help: '无视品质', dependsOn: 'warehouse.enabled' }) +
             f('自动存入双完美资质装备', 'warehouse.perfect', { dependsOn: 'warehouse.enabled' }) +
             f('自动存入仓库已有的道具和材料', 'warehouse.items', { help: HELP.warehouseItems }) +
@@ -14453,9 +17214,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             f('套装部件', 'lock.sets') +
             f('强化、镶嵌宝石或刻铭过的装备', 'lock.invested') +
             f('打造的装备和神器', 'lock.crafted') +
-            f('达到此品质的装备', 'lock.minQuality', {
-              choices: [['off', '不按品质锁定'], ...qualityChoices], help: '锁定达到此品质及以上的装备',
-            }) +
+            f('达到此品质的装备', 'lock.minQuality', { help: '锁定达到此品质及以上的装备' }) +
             '<div class="actions"><button class="btn subtle" type="button" data-action="clearAutoLocks">解除脚本加的锁</button></div>',
             false, { help: HELP.lock }) +
             g('金币补药',
@@ -14469,15 +17228,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             f('内力回复阈值', 'potions.mpThreshold', { min: 10, max: 80, unit: '%' }) +
             f('按实测掉血抬高生命阈值', 'potions.autoThreshold') +
             f('自动按药效选择优先级', 'potions.autoChoose') +
-            f('用药顺序', 'potions.order', {
-              dependsOn: 'potions.autoChoose',
-              choices: [
-                ['fit', '按缺口智能选择（推荐）'],
-                ['weak', '低级药优先（先清库存）'],
-                ['strong', '药效优先'],
-                ['smart', '智能（实测消耗下最省金币的药）'],
-              ],
-            }) +
+            f('用药顺序', 'potions.order', { dependsOn: 'potions.autoChoose' }) +
             f('指定生命药模板ID', 'potions.hpPriority') +
             f('指定内力药模板ID', 'potions.mpPriority') +
             '', false, { help: [HELP.potions, HELP.potionOrder] });
@@ -14511,7 +17262,6 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             f('策略检查间隔', 'tickMs', { min: 700, unit: '毫秒' }) +
             f('动作响应超时', 'requestTimeoutMs', { min: 6000, unit: '毫秒' }), true) +
             g('配置保存', f('配置保存方式', 'roleConfig', {
-              choices: [['shared', '所有角色共用一份'], ['per-role', '每个角色各存一份']],
               help: '同一个站点多开角色时，选“每个角色各存一份”后，保存只影响当前角色；改回共用时以这次保存的内容为准，并删除各角色单独的配置。其他已打开的页签刷新后生效',
             })) +
             g('配置', this.help(HELP.json) + '<input class="config-file" type="file" accept=".json" hidden>' +
@@ -14523,7 +17273,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             '<div class="database-data">' + this.databaseHTML() + '</div><button type="button" class="btn" data-action="clearDatabase">清理数据库</button>') +
             g('伪装', f('开启伪装', 'disguise.enabled') +
             f('快捷键', 'disguise.hotkey', { dependsOn: 'disguise.enabled' }) +
-            f('伪装成', 'disguise.style', { choices: [['baidu', '百度'], ['google', '谷歌'], ['blank', '空白页']] }) +
+            f('伪装成', 'disguise.style') +
             f('伪装时静音', 'disguise.mute') +
             '<button type="button" class="btn" data-action="tryDisguise"' + (this.pending.disguise.enabled ? '' : ' disabled') +
             '>试一下</button>' + this.help('再按一次快捷键恢复'), false, {
@@ -14531,7 +17281,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             });
         if (this.section === 'logs') {
           this.logKey = null;
-          html = g('日志', f('显示等级', 'logs.level', { immediate: true, choices: [['all', '全部'], ['notice', '成功和警告'], ['warning', '仅警告']] }) +
+          html = g('日志', f('显示等级', 'logs.level', { immediate: true }) +
             '<div class="actions"><button type="button" class="btn" data-action="exportLogs">导出日志</button><button type="button" class="btn" data-action="clearLogs">清空日志</button></div>' +
             f('保存日志天数', 'logs.keepDays', { min: 1, max: 90, step: 1, unit: '天' }) +
             f('面板显示条数', 'logs.showCount', { min: 20, max: 500, step: 1, unit: '条' }) +
@@ -14555,6 +17305,97 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         const html = this.query ? this.searchHTML() : this.buildPage(status, s);
         this.replaceBody(html);
         if (!this.query && this.section === 'status') this.paintSummary(status);
+      }
+      towerState(status = this.controller.status()) {
+        return status?.tower || this.controller.towerStatus?.() || {};
+      }
+      towerControl(status) {
+        const tower = this.towerState(status), resume = tower.canResume === true;
+        const stop = !!tower.active && !resume && tower.canAdopt !== true;
+        const disabled = this.towerBusy || (stop ? tower.canStop === false : tower.canStart !== true || !resume && status.enabled);
+        const title = disabled
+          ? this.towerBusy ? '正在读取浮屠状态' : tower.reason || (status.enabled ? '托管运行中，暂停后可用' : '浮屠暂不可开始')
+          : resume ? '继续本轮浮屠自动挑战' : stop ? '停止浮屠自动挑战，不会认负' : '手动开始一轮无相浮屠';
+        return { resume, stop, disabled, title, label: resume ? '继续浮屠' : stop ? '停止浮屠' : '浮屠一轮' };
+      }
+      paintTowerButton(status = this.controller.status()) {
+        const button = this.root.querySelector('[data-action="tower"]');
+        if (!button) return;
+        const { disabled, title, label } = this.towerControl(status);
+        if (button.textContent !== label) button.textContent = label;
+        if (button.disabled !== disabled) button.disabled = disabled;
+        if (button.title !== title) button.title = title;
+      }
+      async runTowerAction() {
+        if (!TLRuntime.features?.towerRun) return;
+        const status = this.controller.status(), { resume, stop, disabled } = this.towerControl(status);
+        if (disabled) return;
+        if (stop) {
+          this.towerBusy = true;
+          this.paintTowerButton(status);
+          try {
+            const result = await this.controller.stopTower();
+            this.towerFeedback = result?.ok ? '' : result?.message || '停止浮屠失败';
+          } catch (error) {
+            this.towerFeedback = '停止浮屠失败：' + error.message;
+          } finally {
+            this.towerBusy = false;
+            this.requestBody();
+            this.controller.paint(true);
+          }
+          return;
+        }
+        this.towerBusy = true;
+        this.paintTowerButton(status);
+        try {
+          const preview = await this.controller.previewTower();
+          if (!preview?.ok) {
+            this.towerFeedback = preview?.message || '浮屠状态读取失败';
+            this.requestBody();
+            return;
+          }
+          const quote = preview.data?.quote;
+          if (resume !== (quote?.resume === true)) {
+            this.towerFeedback = '浮屠状态已变化，请重新确认';
+            this.requestBody();
+            return;
+          }
+          if (resume) {
+            const result = await this.controller.startTower(quote);
+            this.towerFeedback = result?.ok ? '' : result?.message || '继续浮屠失败';
+            this.requestBody();
+            this.controller.paint(true);
+            return;
+          }
+          this.towerFeedback = '';
+          const lines = Array.isArray(preview.data?.lines) ? preview.data.lines : [];
+          const body = '<div class="transfer-changes">' + lines.map((line) => '<div>' + esc(line) + '</div>').join('') + '</div>';
+          const close = () => this.hideUpdateDialog();
+          this.towerModalOpen = true;
+          this.showDialog(this.dialogHTML('开始浮屠一轮', body, ['取消', '开始'], 1), close, async index => {
+            if (!index) { close(); return; }
+            if (this.towerBusy) return;
+            this.towerBusy = true;
+            this.paintTowerButton();
+            try {
+              const result = await this.controller.startTower(quote);
+              this.towerFeedback = result?.ok ? '' : result?.message || '启动浮屠失败';
+            } catch (error) {
+              this.towerFeedback = '启动浮屠失败：' + error.message;
+            } finally {
+              this.towerBusy = false;
+              close();
+              this.requestBody();
+              this.controller.paint(true);
+            }
+          });
+        } catch (error) {
+          this.towerFeedback = (resume ? '继续浮屠失败：' : '读取浮屠状态失败：') + error.message;
+          this.requestBody();
+        } finally {
+          this.towerBusy = false;
+          this.paintTowerButton();
+        }
       }
       replaceBody(html) {
         this.summaryHTML = null;
@@ -14669,7 +17510,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         return '<label class="field"><span class="field-label"><span>' + esc(label) + '</span>' + this.help(opts.help) +
           '</span><span class="field-control">' + control + (opts.unit ? '<span class="unit">' + esc(opts.unit) + '</span>' : '') +
           (opts.currency ? '<select class="control-select" data-trade-field="currency" aria-label="币种">' +
-            this.tradeOptions(TLPolicy.TRADE_CURRENCIES, opts.currency) + '</select>' : '') +
+            this.tradeOptions(TRADE_RULE_CHOICES.currency, opts.currency) + '</select>' : '') +
           '</span></label>';
       }
       tradeOptions(choices, value) {
@@ -14726,7 +17567,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
           field('最大个数', 'maxMode') +
           field(rule.maxMode ? '每单最大个数' : '每单个数', 'count', { min: 1, max: 9999999 }) +
           '<div class="trade-min">' + this.tradeMinHTML(rule) + '</div>' +
-          field('计价方式', 'priceMode', { choices: [['lot', '每单价格'], ['unit', '物品单价']] }) +
+          field('计价方式', 'priceMode', { choices: TRADE_RULE_CHOICES.sellPriceMode }) +
           '<div class="trade-price">' + this.tradeSellPriceHTML(rule) + '</div>' +
           '<div class="trade-preview">' + this.tradeSellPreview(rule) + '</div>' +
           field('指定角色ID', 'targetId', { text: true, placeholder: '可空；与名称二选一' }) +
@@ -14741,7 +17582,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         const label = tradeCategoryChoices.find(([key]) => key === rule.item)?.[1] || rule.item;
         const forced = TLPolicy.tradeNeedsTarget(rule.item);
         return this.tradeField('物品', 'item', label, { text: true, list: 'tl-trade-buy-items' }) +
-          field('模式', 'mode', { choices: [['continuous', '持续采购'], ['count', '指定数量']] }) +
+          field('模式', 'mode', { choices: TRADE_RULE_CHOICES.buyMode }) +
           '<div class="trade-count-options"' + (rule.mode === 'count' ? '' : ' hidden') + '>' +
           field('数量', 'count', { min: 1, unit: '件' }) +
           field('允许多买', 'overbuy', { help: '一单的数量比还差的多时也买下整单' }) + '</div>' +
@@ -15100,8 +17941,25 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         const checked = this.uiState().includeLogs ? ' checked' : '';
         const size = (usage.bytes / 1024).toFixed(1) + ' KB';
         const body = '<label class="transfer-choice"><input type="checkbox" data-export-include-logs' + checked + '> 包含日志</label>' +
-          '<div>日志条数（含各角色缓存）' + usage.count + ' 条，约 ' + size + '</div>';
+          '<div>日志条数（含各角色缓存）' + usage.count + ' 条，约 ' + size + '</div>' +
+          this.exportFullRoleSummary(this.uiState().includeLogs) +
+          '<div>数据按域名分开保存：在其他域名（tl / tl2 / tl3）登录过的角色需在那个域名下另行导出</div>';
         return this.dialogHTML('导出全量配置', body, ['取消', '导出'], 1);
+      }
+      exportFullRoleSummary(includeLogs) {
+        const data = this.controller.storageSnapshot();
+        const current = TLPolicy.num(this.controller.status().role?.id || this.controller.roleId || this.controller.roleHint);
+        const exportedKeys = Object.keys(data).filter(key => includeLogs || !/^log(?::|$)/.test(key));
+        const storedRoles = [...new Set(exportedKeys.map(TLPolicy.transferKeyRole).filter(Boolean))].sort((a, b) => a - b);
+        const roles = [...new Set([...storedRoles, ...(current ? [current] : [])])].sort((a, b) => a - b);
+        const formatRoles = values => values.map(role => '角色 ' + role + (role === current ? '（当前角色）' : '')).join('、') || '无';
+        const settingsRoles = Object.keys(data).filter(TLPolicy.transferRoleKey).map(key => Number(key.slice(7)));
+        if (current && !settingsRoles.includes(current)) settingsRoles.push(current);
+        settingsRoles.sort((a, b) => a - b);
+        const settingsLine = this.controller.prefs.roleConfig === 'per-role'
+          ? '设置：每个角色各存一份（' + formatRoles(settingsRoles) + '）'
+          : '设置：所有角色共用一份';
+        return '<div data-export-role-summary>数据角色：' + esc(formatRoles(roles)) + '。' + esc(settingsLine) + '</div>';
       }
       async previewFullExport() {
         if (this.fullExportOpening || this.fullExportSaving || this.modal) return;
@@ -15139,6 +17997,8 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
           input?.addEventListener('input', () => {
             this.uiState().includeLogs = !!input.checked;
             this.savePanelState();
+            const roleSummary = exportDialog?.querySelector('[data-export-role-summary]');
+            if (roleSummary) roleSummary.innerHTML = this.exportFullRoleSummary(input.checked);
           });
         } catch (error) {
           if (this.fullExportModalOpen) this.hideUpdateDialog();
@@ -15153,6 +18013,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
       }
       hideUpdateDialog() {
         this.fullExportModalOpen = false;
+        if (TLRuntime.features?.towerRun) this.towerModalOpen = false;
         if (!this.modal) return;
         this.modal.remove();
         this.modal = null;
@@ -15162,7 +18023,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         this.dialogReturnFocus = null;
       }
       syncUpdateDialog(status) {
-        if (this.transfer || this.fullExportModalOpen) return;
+        if (this.transfer || this.fullExportModalOpen || TLRuntime.features?.towerRun && this.towerModalOpen) return;
         const u = !this.cover && this.controller.prefs.updates.remind && (status ?? this.controller.updates?.status());
         if (!u?.dialog) return this.hideUpdateDialog();
         const key = JSON.stringify([u.latestVersion, u.currentVersion, u.notes]);
@@ -15268,8 +18129,8 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         if (this.section === 'scoreFormula') return this.scoreFormulaHTML(status);
         const f = (l, p, o) => this.field(l, p, o);
         return this.sectionHTML('评分设置',
-          f('评分方式', 'gear.scoring', { choices: [['combat', '实战评分（按伤害公式，推荐）'], ['linear', '固定权重（同游戏战力）']] }) +
-          f('评分参照怪物', 'gear.targets', { choices: [['pool', '可进入的最高 6 张挂机地图（推荐）'], ['map', '只看最近挂机的地图']] }) +
+          f('评分方式', 'gear.scoring') +
+          f('评分参照怪物', 'gear.targets') +
           f('自动调整生存权重', 'gear.autoDefense', { help: '按实测战况调整' }) +
           f('生存权重', 'gear.defenseWeight', { min: 0, max: 1, step: 0.1, help: '自动关闭或数据不足时使用；0 只看输出，1 输出与生存并重' }) +
           f('攻坚：自动调整生存权重', 'gear.assault.autoDefense', { dependsOn: 'gear.assault.enabled' }) +
@@ -15424,7 +18285,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
           `人物实战评分 = ${p.SCORE_UNIT} × ln（当前实战值 ÷ 不穿任何装备的实战值）`,
           '每次伤害 = 命中率 ×［主伤害 ×（1 +（会心倍率 − 1）× 会心率）+ 元素伤害］',
           `主伤害 =［外攻² ÷（${p.MAIN_SOFTCAP} × 外攻 + 对方外防）+ 内攻² ÷（${p.MAIN_SOFTCAP} × 内攻 + 对方内防）］×（1 + 0.005 × 等级差）`,
-          '元素伤害 = Σ max(0, 元素攻击 − 对方抗性) × ' + TLPolicy.ELEMENT_RATE + ' ×（1 + 被动加成）',
+          '元素伤害 = Σ max(0, 元素攻击 − 对方有效抗性) × ' + TLPolicy.ELEMENT_RATE + ' ×（1 + 被动加成）\n忽略抗性最多抵消对应的正抗性',
           `命中率 = 命中 ÷（命中 + 对方闪避）；会心率 = 会心 ÷（会心 + 对方会防 + ${p.CRIT_CHANCE_OFFSET}），最高 ${percent(p.CRIT_CHANCE_CAP)}`,
           `会心伤害倍率 = ${p.CRIT_BASE} + ${p.CRIT_RATE} ×（会心 − 起点），最高 ${p.CRIT_MULT_CAP.toFixed(1)}；起点 = ${p.CRIT_FLOOR} 和“让会心率达到 ${p.CRIT_CHANCE_CAP * 100}% 所需的会心”（(${p.CRIT_DEF_OFFSET} + ${p.CRIT_DEF_RATE} × 对方会防) ÷ ${p.CRIT_DEF_DIVISOR}）两者中较大的一个`,
           '会心低于起点时，倍率按 1.5 计算；会心一击只放大主伤害',
@@ -15607,6 +18468,10 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         if (this.section === 'status') {
           this.paintFragment('.runtime-status', this.runtimeHTML(s));
           this.paintFragment('.login-status', !s.role?.id ? this.infoBar('请先在游戏里登录角色') : '');
+          if (TLRuntime.features?.towerRun) {
+            this.paintFragment('.tower-feedback', this.towerFeedback ? this.infoBar(this.towerFeedback, 'warn') : '');
+            this.paintTowerButton(s);
+          }
           const budgets = this.root.querySelector('.status-budgets'), html = this.statusBudgetsHTML(s);
           if (budgets && html !== this.statusBudgetsKey) {
             this.hideTooltip();
@@ -15635,9 +18500,11 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
       }
       paintSummary(s) {
         const tone = this.statusTone({ ...s, pausedBySelf: s.pausedBySelf ?? (!s.enabled && this.controller.lastPause?.byUser === false && !!this.controller.lastPause.reason) });
+        const tower = TLRuntime.features?.towerRun ? this.towerState(s) : null;
+        const reasonText = tower?.active && tower.text ? tower.text : s.reason;
         const fact = (label, value, detail = false, progress = null) => value == null || value === '' ? '' :
           `<div class="stat-row${detail ? ' fact-detail' : ''}"><dt class="stat-label">${label}</dt><dd class="stat-value${progress ? ' level-reason tone-' + (['paused', 'uncertain'].includes(progress.code) ? 'warn' : 'neutral') : ''}"${progress ? ' data-code="' + esc(progress.code) + '"' : ''}>${progress ? esc(value) : String(value).split(' · ').map((part) => '<span>' + esc(part) + '</span>').join('<span aria-hidden="true"> · </span>')}</dd></div>`;
-        let summary = `<div class="status-line"><span class="status-label"><span class="dot ${tone}"></span><span>${s.enabled ? '托管运行中' : '已暂停'} · ${s.ready ? '角色在线' : s.connected ? '等待角色' : '等待连接'}</span></span>${s.role ? `<span class="role-name" title="${esc(s.role.nickname)} · Lv.${esc(s.role.level)}">${esc(s.role.nickname)} · Lv.${esc(s.role.level)}</span>` : ''}</div><div class="reason">${tone === 'on' ? '<div class="info-bar tone-neutral"><span>' + esc(s.reason) + '</span></div>' : this.infoBar(s.reason, tone)}</div>`;
+        let summary = `<div class="status-line"><span class="status-label"><span class="dot ${tone}"></span><span>${s.enabled ? '托管运行中' : '已暂停'} · ${s.ready ? '角色在线' : s.connected ? '等待角色' : '等待连接'}</span></span>${s.role ? `<span class="role-name" title="${esc(s.role.nickname)} · Lv.${esc(s.role.level)}">${esc(s.role.nickname)} · Lv.${esc(s.role.level)}</span>` : ''}</div><div class="reason">${tone === 'on' ? '<div class="info-bar tone-neutral"><span>' + esc(reasonText) + '</span></div>' : this.infoBar(reasonText, tone)}</div>`;
         if (s.role) {
           const income = s.stats?.summary?.recent;
           if (income?.wall >= 60000) summary += '<div class="figures">' +

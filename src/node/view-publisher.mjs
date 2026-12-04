@@ -1,4 +1,4 @@
-export const VIEW_SCREENS = new Set(['battle', 'maps', 'party', 'role', 'bag', 'skills', 'shop', 'social', 'autopilot']);
+export const VIEW_SCREENS = new Set(['battle', 'maps', 'party', 'role', 'bag', 'skills', 'shop', 'workshop', 'social', 'autopilot']);
 
 export function createViewPublisher(build, send, { now = Date.now, onError = () => {} } = {}) {
   let selected = null;

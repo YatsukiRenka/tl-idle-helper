@@ -9,6 +9,16 @@ import { TLPage } from './page.mjs';
     get IDBKeyRange() { return typeof IDBKeyRange === 'undefined' ? null : IDBKeyRange; },
     get locks() { return typeof navigator === 'undefined' ? undefined : navigator.locks; },
     get site() { return location.host; },
+    logCredentials() {
+      let auth, session;
+      try {
+        auth = TLPage.page.stores().get('auth')?.credentials;
+      } catch {}
+      try {
+        session = JSON.parse(sessionStorage.getItem('game_session'));
+      } catch {}
+      return { values: [auth?.password, auth?.sessionToken, session?.sessionToken] };
+    },
     reload() { location.reload(); },
     onExit(fn) { window.addEventListener('pagehide', fn); },
     // The player's own clicks and keys hold the autopilot back for 5 seconds; a page shown again ticks at once.
@@ -27,6 +37,12 @@ import { TLPage } from './page.mjs';
       document.addEventListener('visibilitychange', () => {
         if (controller.enabled) controller.tick().catch(() => {});
       });
+      if (TLRuntime.features.towerRun) {
+        window.addEventListener('storage', (event) => {
+          const roleId = Number(controller.bridge.character()?.role?.id);
+          if (roleId && event.key === TLRuntime.taggedKey('towerStop', roleId)) controller.timer?.soon?.(0);
+        });
+      }
     },
     market(controller) { return new TLPage.MarketScore(controller); },
     page: TLPage.page,

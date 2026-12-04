@@ -5,6 +5,8 @@ import { TLPolicy } from './policy.mjs';
       PREFIX = 'tl-autopilot-v1',
       CONFIG = PREFIX + ':config',
       RUNNING = PREFIX + ':running';
+    const features = { towerRun: false };
+    const TOWER_DISABLED_MESSAGE = '此版本未开放浮屠一轮';
     // Storage that lives as long as the process.
     function memoryStorage() {
       const data = new Map();
@@ -173,14 +175,70 @@ import { TLPolicy } from './policy.mjs';
         return null;
       }
     };
-    const safeMessage = (value) =>
-      String(value || '')
-        .replace(
-          /((?:password|passwd|digest|ticket|token|authorization|密码|票据|令牌|摘要)\s*[:=：])\s*[^\s,;；]+/gi,
-          '$1[redacted]',
-        )
-        .replace(/\bBearer\s+[A-Za-z0-9_.\/+\-=]+/gi, 'Bearer [redacted]')
-        .slice(0, 260);
+    function towerEquipmentIdentity(equipment) {
+      const templateId = P.num(equipment?.tmplId || P.template(equipment).id);
+      if (!(templateId > 0)) return null;
+      const structured = value => P.parse(value, value ?? null);
+      const bound = equipment.isBound ?? equipment.bound;
+      return JSON.stringify([templateId, equipment.quality ?? null, equipment.enhanceLevel ?? null,
+        structured(equipment.extraStats), structured(equipment.gemSlots),
+        bound == null ? null : bound === true || P.num(bound) > 0,
+        equipment.creatorId == null ? null : String(equipment.creatorId), equipment.crafterName ?? null],
+      (_, value) => value && typeof value === 'object' && !Array.isArray(value)
+        ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value);
+    }
+    const REDACTED = '[redacted]';
+    const credentialField = /((?:password|passwd|digest|ticket|token|authorization|密码|票据|令牌|摘要|\b(?:secret|credential))["']?\s*[:=：])\s*(?:(["'])(?:\\.|(?!\2)[^\\])*\2[^\s,;；}\]]*|Bearer\s+[A-Za-z0-9_.\/+\-=]+|[^\s,;；]+)/gi;
+    const bearerField = /\bBearer\s+[A-Za-z0-9_.\/+\-=]+/gi;
+    function redactCredentialText(text, { values = [], mask = REDACTED } = host.logCredentials?.() ?? {}) {
+      const spans = [];
+      for (const match of text.matchAll(credentialField)) {
+        const quote = match[2] || '';
+        const start = match.index + match[1].length;
+        spans.push({ start, end: match.index + match[0].length, fieldMask: quote + REDACTED + quote });
+      }
+      for (const match of text.matchAll(bearerField))
+        spans.push({ start: match.index, end: match.index + match[0].length, fieldMask: 'Bearer ' + REDACTED });
+      // Find exact values in the original text so they cannot erase a field label before it matches.
+      const placeholders = [...text.matchAll(/\[(?:redacted|已隐藏)\]/g)];
+      for (const value of values) {
+        if (typeof value !== 'string' || !value) continue;
+        for (let start = text.indexOf(value); start !== -1; start = text.indexOf(value, start + 1)) {
+          const end = start + value.length;
+          if (!placeholders.some(marker => marker.index <= start && marker.index + marker[0].length >= end))
+            spans.push({ start, end });
+        }
+      }
+      spans.sort((a, b) => a.start - b.start);
+      let redacted = '', cursor = 0;
+      for (let index = 0; index < spans.length; index++) {
+        const { start } = spans[index];
+        let { end, fieldMask } = spans[index];
+        while (spans[index + 1]?.start < end) {
+          const next = spans[++index];
+          end = Math.max(end, next.end);
+          fieldMask ||= next.fieldMask;
+        }
+        redacted += text.slice(cursor, start) + (fieldMask ?? mask);
+        cursor = end;
+      }
+      return redacted + text.slice(cursor);
+    }
+    const safeMessage = (value) => redactCredentialText(String(value || '')).slice(0, 260);
+    const redactImportedLogValue = (value, redactText) => {
+      if (typeof value === 'string') return redactText(value);
+      if (Array.isArray(value)) return value.map((child) => redactImportedLogValue(child, redactText));
+      if (!value || Object.prototype.toString.call(value) !== '[object Object]') return value;
+      return Object.fromEntries(Object.entries(value)
+        .filter(([key]) => !/(?:password|passwd|digest|ticket|token|authorization|secret|credential|密码|票据|令牌|摘要)/i.test(key))
+        .map(([key, child]) => [key, redactImportedLogValue(child, redactText)]));
+    };
+    function redactImportedLogs(entries, credentials = host.logCredentials?.() ?? {}) {
+      const redactText = typeof credentials === 'function'
+        ? (value) => credentials(redactCredentialText(value))
+        : (value) => redactCredentialText(value, credentials);
+      return Array.isArray(entries) ? entries.map((entry) => redactImportedLogValue(entry, redactText)) : [];
+    }
     function createLogStore(factory = host.indexedDB, KeyRange = host.IDBKeyRange) {
       let database = null, opening = null;
       const transaction = (mode, run) => new Promise((resolve, reject) => {
@@ -306,6 +364,9 @@ import { TLPolicy } from './policy.mjs';
     const SESSION_GRACE_MS = 60000, GRACE_TIMEOUT_MS = 30000, TIMEOUT_BURST_MS = 2000,
       TIMEOUT_WINDOW_MS = 600000, TIMEOUT_RELOAD_BACKOFF_MS = 600000;
     const BATTLE_FRAME_FRESH_MS = 5000, BATTLE_START_RETRY_MS = 10000;
+    const TOWER_STATUS_MS = 60000, TOWER_TIMEOUT_MS = 10000, TOWER_FLOOR_GAP_MS = 2000;
+    const TOWER_FLOOR_STALL_MS = 60000;
+    const TOWER_MAX_ATTEMPTS = 3, TOWER_RETRY_WINDOW_MS = TOWER_MAX_ATTEMPTS * (TOWER_STATUS_MS + TOWER_TIMEOUT_MS);
     function createTicker(fn, onFallback) {
       let worker = null, t = 0, ms = 0, mode = 'main';
       if (typeof Worker === 'function')
@@ -439,6 +500,7 @@ import { TLPolicy } from './policy.mjs';
       return changed;
     }
     function requestAllowed(action) {
+      if (!features.towerRun && action?.towerRequest) return false;
       if (action?.type === 'XIAOXIAO_COMMAND') return ['open', 'join', 'create', 'claim', 'report'].includes(action.payload?.action);
       if (action?.type === 'QINHUANG_COMMAND') return ['BROWSE', 'JOIN', 'CREATE'].includes(action.payload?.action);
       return ALLOWED.has(action?.type) || (action?.type === 'USE_ITEM' &&
@@ -450,14 +512,24 @@ import { TLPolicy } from './policy.mjs';
     const responseKey = (action) => JSON.stringify([responseType(action),
       responseHasId(action) ? action.requestId ?? action.payload?.requestId ?? null : null]);
     const parallelQuery = (action) => action.readOnly && !action.requiresTown && action.family !== 'rings';
+    function gearAction(action) {
+      const { type, family, payload = {} } = action;
+      return family === 'gear' || payload.roleEquipId != null || payload.sourceEquipId != null ||
+        payload.targetEquipId != null || payload.equipId != null ||
+        ['EQUIP_ITEM', 'SET_EQUIPMENT_LOCK', 'SHOP_SELL_BATCH', 'CRAFT_EQUIP', 'SMITHY_FORGE', 'YUCI_EXCHANGE',
+          'SMITHY_SMELT_INVEST', 'SMITHY_SMELT_COMPLETE', 'SMITHY_REPAIR_ARTIFACT', 'SMITHY_ENHANCE_BATCH'].includes(type) ||
+        (type === 'TRIAL_COMMAND' && ['feed', 'claim', 'washQuality', 'washAttribute'].includes(payload.action)) ||
+        (type === 'MARKET_COMMAND' && P.array(payload.assets).some(asset => asset?.kind === 'EQUIP'));
+    }
+    function requestId() {
+      return globalThis.crypto?.randomUUID?.() || 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+        const r = Math.floor(Math.random() * 16);
+        return (c === 'x' ? r : (r & 3) | 8).toString(16);
+      });
+    }
     function ensureRequestId(action) {
       if ((responseHasId(action) || action.ringsPotion || action.type === 'TRIAL_COMMAND') && action.payload?.requestId == null)
-        action.payload = { ...action.payload, requestId:
-          globalThis.crypto?.randomUUID?.() || 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'
-            .replace(/[xy]/g, (c) => {
-              const r = Math.floor(Math.random() * 16);
-              return (c === 'x' ? r : (r & 3) | 8).toString(16);
-            }) };
+        action.payload = { ...action.payload, requestId: requestId() };
     }
     function matchesResponse(waiter, packet, soleSaleOwner = true) {
       if (waiter.doubleExp && (packet.success ?? packet.code === 200) &&
@@ -465,6 +537,12 @@ import { TLPolicy } from './policy.mjs';
       if (packet.type === waiter.responseType && waiter.responseType === 'SHOP_SELL_RESPONSE' && waiter.requestId != null) {
         const requestId = packet.data?.requestId ?? packet.requestId;
         return requestId == null ? soleSaleOwner : String(requestId) === String(waiter.requestId);
+      }
+      if (features.towerRun && waiter.towerRequest && packet.type === 'TRIAL_RESPONSE') {
+        const id = packet.data?.requestId ?? packet.requestId,
+          role = packet.data?.roleInfo?.role?.id ?? packet.data?.roleId ?? packet.roleId;
+        if (waiter.roleId && role != null && P.num(role) !== P.num(waiter.roleId)) return false;
+        return id != null ? String(id) === String(waiter.requestId) : !!packet.data?.trial || packet.success === false;
       }
       return packet.type === waiter.responseType && (!responseHasId(waiter) ||
         packet.data?.requestId === waiter.requestId || (waiter.type === 'RINGS_COMMAND' &&
@@ -703,6 +781,13 @@ import { TLPolicy } from './policy.mjs';
         this.bucket(mapId).wall += Math.max(0, Math.min(5000, this.now() - this.lastTick));
         this.lastTick = this.now();
         this.save();
+      }
+      exclude() {
+        this.mapId = null;
+        this.previous = this.channelFrame = this.channelElapsed = null;
+        this.window = [];
+        this.exp = this.money = undefined;
+        this.lastTick = this.now();
       }
       death(mapId) {
         if (mapId === this.mapId) this.lastDeathAt = this.now();
@@ -1098,6 +1183,7 @@ import { TLPolicy } from './policy.mjs';
       attachLane(socket) {
         (this.laneSockets ||= new WeakSet()).add(socket);
         const battle = this.laneName(socket.url) === 'battle';
+        if (battle) this.battleLaneSocket = socket;
         let frame = null;
         socket.addEventListener('message', (ev) => {
           if (typeof ev.data !== 'string') return;
@@ -1108,6 +1194,7 @@ import { TLPolicy } from './policy.mjs';
             return;
           }
           if (typeof packet?.type !== 'string') return;
+          if (battle && this.battleLaneSocket !== socket) return;
           if (battle && (packet.type === 'COMBAT_STATE' || packet.type === 'BATTLE_DELTA')) {
             frame = packet.type === 'COMBAT_STATE' ? packet.data : P.applyBattleDelta(frame, packet.data);
             if (!frame) return;
@@ -1120,6 +1207,7 @@ import { TLPolicy } from './policy.mjs';
       enterSession(role = this.character()?.role) {
         const id = P.num(role?.id);
         if (id && (!this.sessionReady || id !== this.sessionRoleId)) {
+          if (id !== this.sessionRoleId) this.cache.qinhuang = null;
           this.sessionRoleId = id;
           this.sessionGraceUntil = Date.now() + SESSION_GRACE_MS;
         }
@@ -1276,10 +1364,47 @@ import { TLPolicy } from './policy.mjs';
       syncInvasionRole(roleId) {
         if (this.invasionRoleId !== roleId) this.clearInvasion(roleId);
       }
+      blockNativeAction(packet) {
+        let refusal = '';
+        try { refusal = this.onNativeAction?.(packet) || ''; }
+        catch { refusal = '浮屠原装备状态无法确认，已阻止装备处置'; }
+        if (!refusal) return false;
+        try { this.log(refusal, 'warning'); } catch {}
+        return true;
+      }
+      trackNativeAction(packet, socket) {
+        const type = packet.type === 'SHOP_SELL_BATCH'
+          ? 'SHOP_SELL_RESPONSE' : packet.type.replace(/_COMMAND$/, '') + '_RESPONSE';
+        // Rings replies lack an echoed request id and are handled in send order.
+        const requestId = packet.payload?.requestId;
+        const id = packet.type === 'RINGS_COMMAND' || requestId == null ? null : String(requestId);
+        const now = Date.now();
+        this.nativeActions = (this.nativeActions || []).filter(action =>
+          action.until > now && !(id != null && action.type === type && action.id === id));
+        this.nativeActions.push({ type, id, socket, until: now + TOWER_TIMEOUT_MS });
+      }
+      settleNativeAction(packet, socket, otherReply) {
+        if (!this.nativeActions?.length || socket !== this.socket) return;
+        const requestId = packet.data?.requestId ?? packet.requestId;
+        const id = requestId == null ? null : String(requestId);
+        const index = this.nativeActions.findIndex(action => action.until > this.lastMessage &&
+          (action.type === packet.type || packet.type === 'ERROR' && id != null) &&
+          (id != null ? action.id === id :
+            action.id == null && action.socket === socket && !otherReply));
+        if (index >= 0) this.nativeActions.splice(index, 1);
+      }
       observeSend(data, socket = this.socket) {
         if (typeof data === 'string') {
           try {
             const packet = JSON.parse(data);
+            if (features.towerRun && !this.sending && socket === this.socket) {
+              if (this.blockNativeAction(packet)) return false;
+              if (host.page.battleMenuToggle &&
+                  (ALLOWED.has(packet.type) || /^(?:USE_ITEM|QINHUANG_COMMAND|GEM_INLAY|GEM_REMOVE|GEM_POLISH|GEM_TRANSFER|SMITHY_ENHANCE_BATCH)$/.test(packet.type)) &&
+                  packet.type !== 'COMBAT_START') {
+                this.trackNativeAction(packet, socket);
+              }
+            }
             this.manualEquipmentLocks ||= [];
             if (packet.type === 'SET_EQUIPMENT_LOCK' && !this.sending && this.socket === socket &&
                 !this.pendingWaiters().some(waiter => waiter.type === packet.type)) {
@@ -1316,6 +1441,7 @@ import { TLPolicy } from './policy.mjs';
               this.waiter.interference = true;
           } catch {}
         }
+        return true;
       }
       attach(socket, adopted = false) {
         if (this.socket !== socket) this.clearBattleStarts();
@@ -1348,7 +1474,7 @@ import { TLPolicy } from './policy.mjs';
         } catch {}
         socket.send = function (data) {
           if (this === socket && socket !== bridge.socket) bridge.tryAdopt(socket);
-          bridge.observeSend(data, socket);
+          if (bridge.observeSend(data, socket) === false) return false;
           return Reflect.apply(send, this, arguments);
         };
         socket.addEventListener('open', () => {
@@ -1408,11 +1534,20 @@ import { TLPolicy } from './policy.mjs';
         // Everything below reads this role's own units, also in a 秦皇地宫 party (the page parses its own copy).
         if (type === 'COMBAT_STATE' && P.array(packet.data?.partyMembers).length)
           packet = { ...packet, data: P.ownCombat(packet.data, this.character()?.role?.id) };
-        if (type === 'QINHUANG_RESPONSE' && (packet.success ?? packet.code === 200)) {
-          const command = packet.data?.action;
-          if (command === 'BROWSE')
-            this.cache.qinhuang = { parties: copy(P.array(packet.data.parties)), at: this.lastMessage };
-          if (command === 'JOIN' || command === 'CREATE') this.resetPartyFrameWait(this.character()?.role);
+        if (type === 'QINHUANG_RESPONSE' && packet.data && (packet.success ?? packet.code === 200)) {
+          const { action } = packet.data;
+          if (action === 'BROWSE')
+            Object.assign(this.cache.qinhuang ||= {}, { parties: copy(P.array(packet.data.parties)), at: this.lastMessage });
+          if (features.towerRun) {
+            const { myParty } = packet.data, party = this.cache.qinhuang ||= {};
+            if (action === 'LEAVE') party.myParty = null;
+            else if (action === 'BROWSE' || Object.hasOwn(packet.data, 'myParty')) {
+              if (myParty?.id) party.myParty = copy(myParty);
+              else delete party.myParty;
+            }
+            else if (action === 'JOIN' || action === 'CREATE') party.myParty ||= { pending: true };
+          }
+          if (action === 'JOIN' || action === 'CREATE') this.resetPartyFrameWait(this.character()?.role);
         }
         if (type === 'COMBAT_STATE') {
           const role = this.character()?.role, roleId = P.num(role?.id),
@@ -1590,9 +1725,11 @@ import { TLPolicy } from './policy.mjs';
         if (match) this.recordArenaMatch(match);
         if (type === 'TRIAL_RESPONSE' && data?.trial) {
           const trial = data.trial, at = Date.now(), role = this.character()?.role?.id;
+          const responseRole = data.roleInfo?.role?.id ?? data.roleId ?? packet.roleId;
           const ended = this.cache.trial?.trial?.run && trial.run === null;
-          this.cache.trial = { trial: copy(trial), at };
-          if (role && trial.floor?.number > 0 && P.array(trial.floor.enemies).length) {
+          const own = responseRole == null || P.num(responseRole) === P.num(role);
+          if (own) this.cache.trial = { trial: copy(trial), at };
+          if (own && role && trial.floor?.number > 0 && P.array(trial.floor.enemies).length) {
             const { number, kind, enemies } = trial.floor;
             const record = { number, kind, at, enemies: enemies.map((e) => ({ level: P.num(e.level),
               base: Object.fromEntries(Object.keys(P.WEIGHTS).map((key) => [key, P.num(e.base?.[key])])) })) };
@@ -1600,7 +1737,7 @@ import { TLPolicy } from './policy.mjs';
             this.cache.towerFloors = P.keptFloors([record, ...floors], at);
             writeStorage(PREFIX + ':towerFloors:' + role, this.cache.towerFloors);
           }
-          if (ended) this.onTowerEnd?.();
+          if (own && ended) this.onTowerEnd?.();
         }
         this.packetTypes.push({ type, time: this.lastMessage });
         this.packetTypes = this.packetTypes.slice(-40);
@@ -1611,15 +1748,18 @@ import { TLPolicy } from './policy.mjs';
               (candidate.lateUntil == null || Date.now() < candidate.lateUntil));
           return current.length === 1;
         } : () => false;
-        const waiter = pending.find((w) => matchesResponse(w, packet, soleSaleOwner()));
+        const waiter = pending.find((w) => (!features.towerRun || !w.towerRequest || w.socket === socket) &&
+          matchesResponse(w, packet, soleSaleOwner()));
         if (type === 'PET_RESPONSE') this.recordPetResponse(packet, waiter);
         const answered = !!waiter;
+        let otherReply = answered;
         if (answered) waiter.answered = true;
         for (const late of this.lateWaiters || []) {
           if (Date.now() >= late.lateUntil) {
             this.lateWaiters.delete(late);
             clearTimeout(late.lateTimer);
           } else if (!answered && late.socket === socket && matchesResponse(late, packet, soleSaleOwner())) {
+            otherReply = true;
             this.lateWaiters.delete(late);
             clearTimeout(late.lateTimer);
             late.answered = true;
@@ -1627,6 +1767,7 @@ import { TLPolicy } from './policy.mjs';
             break;
           }
         }
+        if (features.towerRun) this.settleNativeAction(packet, socket, otherReply);
         if (type === 'ERROR')
           for (const current of pending) {
             const unattributed = pending.length > 1 && current !== this.waiter,
@@ -1704,8 +1845,9 @@ import { TLPolicy } from './policy.mjs';
       }
       sendManual(type, payload) {
         if (!this.connected || !this.sessionReady || this.waiter) return false;
-        this.socket.send(JSON.stringify({ type, payload }));
-        return true;
+        const packet = { type, payload };
+        if (features.towerRun && this.blockNativeAction(packet)) return false;
+        return this.socket.send(JSON.stringify(packet)) !== false;
       }
       invalidateRings() {
         if (this.ringsEpoch === this.ringsConfirmed || this.ringsDirtyAt == null) this.ringsDirtyAt = Date.now();
@@ -1720,6 +1862,9 @@ import { TLPolicy } from './policy.mjs';
         const battle = host.page.battle(this);
         if (battle.stage !== 'idle' && this.warnedBattleMismatch) this.warnedBattleMismatch = false;
         return battle;
+      }
+      battleFrame() {
+        return typeof host.page.battleFrame === 'function' ? host.page.battleFrame(this) : undefined;
       }
       setBattle(start) {
         if (!start) return host.page.setBattle(this, start);
@@ -1845,6 +1990,24 @@ import { TLPolicy } from './policy.mjs';
           cache.feedScan = scan;
         }
       }
+      qinhuangState() {
+        const current = host.page.qinhuang?.(), cached = this.cache.qinhuang;
+        return current ? { ...cached, ...current, myParty: current.myParty || cached?.myParty || null } : cached || null;
+      }
+      towerState() {
+        if (!features.towerRun) return null;
+        const character = this.character(), role = character?.role;
+        if (!role?.id) return null;
+        return { role, trial: this.cache.trial ? { ...this.cache.trial.trial, at: this.cache.trial.at } : null,
+          rings: this.cache.rings?.rings, arenaMatch: this.cache.arenaMatch,
+          maps: P.array(character.maps).map((map) => ({ id: map.id, name: map.name })),
+          qinhuang: this.qinhuangState(),
+          manualBusy: this.hasManualAction() };
+      }
+      hasManualAction() {
+        const now = Date.now();
+        return !!this.manualBusy?.() || !!this.nativeActions?.some(action => action.until > now);
+      }
       state() {
         const c = this.character();
         this.syncPetRole(c?.role?.id);
@@ -1869,6 +2032,8 @@ import { TLPolicy } from './policy.mjs';
           'smeltingTargetExp',
         ])
           role[k] = r[k];
+        if (r.partyId != null) role.partyId = r.partyId;
+        if (r.mapName) role.mapName = r.mapName;
         const shop = this.stores().get('shop');
         return {
           role,
@@ -1890,7 +2055,8 @@ import { TLPolicy } from './policy.mjs';
           // The client keeps the server's potion cooldowns with a local nextAvailableAt.
           potionCooldowns: P.array(c.potionCooldowns).map(cd => ({ kind: cd.kind, readyAt: P.num(cd.nextAvailableAt) })),
           invasion: this.cache.invasion && { ...this.cache.invasion, mapId: this.cache.invasionMapId },
-          qinhuang: this.cache.qinhuang || null,
+          qinhuang: features.towerRun ? this.qinhuangState() : this.cache.qinhuang || null,
+          ...(features.towerRun && { manualBusy: this.hasManualAction() }),
           ringsDirty: this.ringsEpoch !== this.ringsConfirmed,
           ringsDirtyAt: this.ringsDirtyAt ?? null,
           upgradeExp: c.upgradeExp,
@@ -2063,13 +2229,15 @@ import { TLPolicy } from './policy.mjs';
             label: action.label || action.type,
             responseType: responseType(action),
             requestId: action.payload?.requestId,
-            roleId: this.sessionRoleId || (action.type === 'RINGS_COMMAND' ? this.character()?.role?.id : undefined),
+            roleId: this.sessionRoleId || (['RINGS_COMMAND', 'TRIAL_COMMAND'].includes(action.type)
+              ? this.character()?.role?.id : undefined),
             ...(action.type === 'PET_COMMAND' && { petAction: action.payload.action, petId: action.payload.petId,
               page: action.payload.page, petSession: this.cache.petHall }),
             ...(action.type === 'RINGS_COMMAND' && { ringsAction: action.payload.action }),
             key: responseKey(action),
             petHatch: action.petHatch,
             doubleExp: action.doubleExp,
+            towerRequest: action.towerRequest,
             resolve: trade ? (packet) => {
               this.cacheTradeRead(action, packet, trade, tradeRevision);
               resolve(packet);
@@ -2116,8 +2284,12 @@ import { TLPolicy } from './policy.mjs';
           Object.assign(new Error(message), { code: 'SEND_FAILED' });
       }
     }
-    function applyConfig(controller, next, preserveData = false) {
+    function logStorageEnabled(controller, prefs = controller.prefs) {
+      return controller.logStore?.usesStoragePreference === false || prefs?.storage?.indexedDB === true;
+    }
+    function applyConfig(controller, next, preserveData = false, deferLogPrune = false) {
       const previous = controller.prefs;
+      const logStorageWasEnabled = logStorageEnabled(controller, previous);
       controller.prefs = next;
       if (!next.battle.smart || next.battle.mapId || !next.battle.enabled) {
         controller.smartDecision = null;
@@ -2125,8 +2297,9 @@ import { TLPolicy } from './policy.mjs';
       }
       if (!next.disguise.enabled && controller.panel?.cover) controller.panel.toggleDisguise();
       controller.panel?.paintDisguiseButton?.();
-      if (previous.storage.indexedDB !== next.storage.indexedDB) controller.logReady = controller.syncLogStorage(controller.logs, preserveData);
-      if (!preserveData && previous.logs.keepDays !== next.logs.keepDays) controller.pruneLogs();
+      if (logStorageWasEnabled !== logStorageEnabled(controller, next))
+        controller.logReady = controller.syncLogStorage(controller.logs, preserveData);
+      if (!preserveData && !deferLogPrune && previous.logs.keepDays !== next.logs.keepDays) controller.pruneLogs();
       controller.filler?.schedule();
       controller.timer.set(next.tickMs);
       controller.lastSettings = 0;
@@ -2186,7 +2359,7 @@ import { TLPolicy } from './policy.mjs';
         const visible = this.logs.filter((line) => visibleLog(line, role));
         const cached = quickLogs(role, this.prefs.logs.keepDays, previous ? undefined : visible);
         this.logs = mergedLogs(visible, cached);
-        if (this.prefs.storage.indexedDB && this.logStore.supported) this.logReady = this.syncLogStorage(cached);
+        if (logStorageEnabled(this) && this.logStore.supported) this.logReady = this.syncLogStorage(cached);
       }
       resetScoring() {
         this.stats?.resetPressure();
@@ -2253,6 +2426,7 @@ import { TLPolicy } from './policy.mjs';
         this.lastSettings = 0;
         this.manualUntil = 0;
         this.bridge = new Bridge((text, level) => this.log(text, level), this.roleHint);
+        this.bridge.onNativeAction = (packet) => this.towerActionRefusal(packet);
         this.bridge.scoringNow = now;
         this.bridge.onMessage = (type, packet) => this.received(type, packet);
         this.bridge.onManualEquipmentLockResponse = (roleId, equipId, locked) =>
@@ -2265,6 +2439,12 @@ import { TLPolicy } from './policy.mjs';
             role = sent && (!own || sent.id === own.id) ? sent : own;
           this.ensureStats(role?.id);
           if (!role || !this.stats) return;
+          const tower = features.towerRun ? this.towerMode(role.id) : null;
+          if (tower && (tower.enterAttempt || tower.phase === 'floors' || P.num(own?.mapId) === P.TOWER_MAP_ID ||
+              P.num(packet.data?.mapId ?? role.mapId) === P.TOWER_MAP_ID || this.bridge.cache.trial?.trial?.run)) {
+            this.stats.exclude();
+            return;
+          }
           let settings = packet.type === 'COMBAT_REWARD' ? role.settings || {} : {};
           try { if (typeof settings === 'string') settings = JSON.parse(settings); } catch { settings = {}; }
           this.stats.record(packet, { roleId: role.id, mapId: role.mapId, saleBalance, viewVersion: character?.viewVersion,
@@ -2285,6 +2465,11 @@ import { TLPolicy } from './policy.mjs';
           this.flushLogs();
         });
         this.bridge.onDisconnect = () => {
+          if (features.towerRun) {
+            if (this.towerRun) this.towerNeedsStatus = true;
+            this.towerRestoreTownCheck = null;
+            this.towerRestoreBlockedMode = null;
+          }
           this.reason = '等待游戏重连';
           if (!this.prefs.reconnect.enabled) this.pause('连接中断，自动恢复已关闭');
         };
@@ -2389,12 +2574,76 @@ import { TLPolicy } from './policy.mjs';
           clearIds: positiveIds(this.autoLockClearIds),
         });
       }
+      towerProtectedEquipmentIds(s) {
+        if (!features.towerRun) return [];
+        const ids = this.towerProtectedEquipmentSet(s);
+        return ids ? [...ids] : [];
+      }
+      towerProtectedEquipmentSet(s) {
+        if (!features.towerRun) return null;
+        const roleId = P.num(s?.role?.id);
+        if (!roleId) return null;
+        const active = readStorage(taggedKey('towerRun', roleId), null);
+        const recovery = readStorage(taggedKey('towerRecovery', roleId), null);
+        const validActive = active?.roleId === roleId && Number.isFinite(active.startedAt) &&
+          ['prepare', 'gear', 'enter', 'floors', 'restorePending', 'restore'].includes(active.phase) ? active : null;
+        const validRecovery = recovery && typeof recovery === 'object' && !Array.isArray(recovery) &&
+          (recovery.roleId == null || P.num(recovery.roleId) === roleId) ? recovery : null;
+        const positiveIds = values => P.array(values).map(value => P.num(value))
+          .filter(id => Number.isSafeInteger(id) && id > 0);
+        const activeIds = positiveIds(validActive?.original?.ids);
+        const recoveryIds = positiveIds(validRecovery?.ids);
+        if (!activeIds.length && !recoveryIds.length) return null;
+        const alternateIds = activeIds.length ? this.towerAlternateEquipmentIds(validActive, s) : [];
+        const protectedIds = new Set([...activeIds, ...recoveryIds, ...alternateIds]);
+        for (const rows of [P.array(s?.equipments), P.array(s?.warehouseEquips)])
+          for (const eq of rows) {
+            const id = P.num(eq?.id);
+            if (protectedIds.has(id) && eq.isEquipped) protectedIds.delete(id);
+          }
+        const remainingRecoveryIds = recoveryIds.filter(id => protectedIds.has(id));
+        if (remainingRecoveryIds.length < recoveryIds.length && Array.isArray(s?.equipments) && !storageBlocked) {
+          const key = taggedKey('towerRecovery', roleId);
+          try {
+            if (remainingRecoveryIds.length || validRecovery.entry)
+              host.storage.setItem(key, JSON.stringify({ ...validRecovery, ids: remainingRecoveryIds }));
+            else host.storage.removeItem(key);
+            host.storage.flush?.();
+          } catch {}
+        }
+        return protectedIds.size ? protectedIds : null;
+      }
+      towerActionRefusal(a, fallback) {
+        if (!features.towerRun) return '';
+        const payload = a?.payload || {};
+        let ids = [], reason = '不能出售';
+        if (a?.type === 'SHOP_SELL' && payload.bagItemId == null && payload.roleEquipId != null)
+          ids = [payload.roleEquipId];
+        else if (a?.type === 'SHOP_SELL_BATCH') ids = P.array(payload.roleEquipIds);
+        else if (a?.type === 'WAREHOUSE_DEPOSIT' && payload.roleEquipId != null) {
+          ids = [payload.roleEquipId];
+          reason = '不能存入仓库';
+        } else if (a?.type === 'SMITHY_SMELT_START' && payload.roleEquipId != null) {
+          ids = [payload.roleEquipId];
+          reason = '不能用于冶炼';
+        } else if (a?.type === 'MARKET_COMMAND' && ['create', 'offer'].includes(payload.action)) {
+          ids = P.array(payload.assets).filter(asset => asset?.kind === 'EQUIP').map(asset => asset.id);
+          reason = '不能上架';
+        }
+        if (!ids.length) return '';
+        const protectedIds = this.towerProtectedEquipmentSet(this.bridge.character?.() || fallback);
+        return protectedIds && ids.some(id => protectedIds.has(P.num(id)))
+          ? '浮屠原装备尚未恢复，' + reason
+          : '';
+      }
       autoLockContext(s) {
         const roleId = P.num(s?.role?.id);
         if (roleId) this.ensureAutoLockState(roleId);
         const moveIds = [...(this.autoLockMoveIds?.values?.() || [])].flat()
           .map(value => P.num(value)).filter(value => Number.isSafeInteger(value) && value > 0);
-        return { ...s, ledger: this.ledger, autoLockedIds: P.array(this.autoLockedIds), autoLockClearIds: P.array(this.autoLockClearIds),
+        return { ...s, ledger: this.ledger,
+          ...(features.towerRun && { towerProtectedEquipIds: this.towerProtectedEquipmentIds(s) }),
+          autoLockedIds: P.array(this.autoLockedIds), autoLockClearIds: P.array(this.autoLockClearIds),
           autoLockClearRequested: P.array(this.autoLockClearIds).length > 0,
           autoLockMoveIds: [...new Set(moveIds)] };
       }
@@ -2510,7 +2759,970 @@ import { TLPolicy } from './policy.mjs';
       saveProfile() {
         writeStorage(PREFIX + ':gearProfile:' + this.gearRoleId, this.gearProfile);
       }
+      towerMode(roleId) {
+        if (!features.towerRun) return null;
+        roleId = P.num(roleId);
+        if (!roleId) return null;
+        let raw;
+        try { raw = host.storage.getItem(taggedKey('towerRun', roleId)); }
+        catch { raw = null; }
+        if (this.towerRoleId !== roleId || this.towerRaw !== raw) {
+          this.towerRoleId = roleId;
+          this.towerRaw = raw;
+          const saved = P.parse(raw, null);
+          this.towerRun = saved?.roleId === roleId && Number.isFinite(saved.startedAt) &&
+            ['prepare', 'gear', 'enter', 'floors', 'restorePending', 'restore'].includes(saved.phase) ? saved : null;
+          this.towerNeedsStatus = !!this.towerRun;
+        }
+        return this.towerRun || null;
+      }
+      towerStopRequested(mode) {
+        if (!features.towerRun) return false;
+        return readStorage(taggedKey('towerStop', mode.roleId), null) === (mode.generation ?? mode.startedAt);
+      }
+      holdsTowerLease(roleId) {
+        const lease = readStorage(taggedKey('lease', roleId), null);
+        return !!lease && lease.id === this.id && lease.until > Date.now();
+      }
+      towerCanDispatch(mode, renew = false) {
+        // The persisted generation and stop marker fence cached work, including socket callbacks.
+        return this.holdsTowerLease(mode.roleId) && this.towerMode(mode.roleId) === mode &&
+          (mode.stopped || !this.towerStopRequested(mode)) && (!renew || this.acquireLease());
+      }
+      saveTower(mode, create = false, expected = mode) {
+        if (!features.towerRun) return false;
+        const current = this.towerMode(mode.roleId);
+        if (storageBlocked || !this.holdsTowerLease(mode.roleId) || (create ? current : current !== expected)) return false;
+        const key = taggedKey('towerRun', mode.roleId), raw = JSON.stringify(mode);
+        host.storage.setItem(key, raw);
+        if (host.storage.getItem(key) !== raw) return false;
+        this.towerRaw = raw;
+        this.towerRun = mode;
+        return true;
+      }
+      persistTower(mode, create = false, expected = mode) {
+        if (!this.saveTower(mode, create, expected)) throw Object.assign(new Error('无法保存浮屠状态'), { code: 'TOWER_INTERRUPTED' });
+        host.storage.flush?.();
+      }
+      finishTower(mode, { recovery = false } = {}) {
+        if (!this.holdsTowerLease(mode.roleId) || this.towerMode(mode.roleId) !== mode || storageBlocked) return;
+        if (recovery) {
+          const key = taggedKey('towerRecovery', mode.roleId), saved = readStorage(key, null);
+          const s = this.bridge.state(), worn = new Set(P.pieceIds(P.profilePieces(s || {})));
+          const ids = [...new Set([...P.array(saved?.ids), ...P.array(mode.original?.ids)])].filter(id => !worn.has(id));
+          const entry = saved?.entry ?? null;
+          if (ids.length || entry) host.storage.setItem(key, JSON.stringify({ ids, entry }));
+        }
+        host.storage.removeItem(taggedKey('towerRun', mode.roleId));
+        if (this.towerStopRequested(mode)) host.storage.removeItem(taggedKey('towerStop', mode.roleId));
+        host.storage.flush?.();
+        this.towerRaw = null;
+        this.towerRun = null;
+        this.towerNeedsStatus = false;
+        this.towerRestoreTownCheck = null;
+        this.towerRestoreBlockedMode = null;
+        if (!this.enabled) this.releaseLease();
+        this.paint();
+      }
+      towerCommand(s, command, requestId) {
+        return { ...P.action('TRIAL_COMMAND', { action: command, revision: s.trial?.revision,
+          ...(requestId && { requestId }) }, command === 'status' ? '读取浮屠状态' : '进入浮屠', 'trial',
+        { responseType: 'TRIAL_RESPONSE' }), towerRequest: true };
+      }
+      async towerRequest(a, mode, onSend) {
+        const phase = mode?.phase;
+        const beforeSend = () => {
+          if (mode) {
+            const state = this.bridge.state(), enter = a.type === 'TRIAL_COMMAND' && a.payload?.action === 'enter';
+            if (!this.towerCanDispatch(mode, true) || phase !== mode.phase || P.num(state?.role?.id) !== mode.roleId ||
+                (a.towerGear && (P.towerInside(state) || (mode.phase === 'restore' && mode.stopped
+                  ? !this.towerRestoreTown(state) : P.num(state.role.mapId) !== P.TOWER_TOWN_ID))) ||
+                (a.type === 'ENTER_MAP' && P.towerInside(state) && !(mode.ended && !state.trial?.run)))
+              throw Object.assign(new Error('浮屠状态已变化'), { code: 'TOWER_INTERRUPTED' });
+            if (a.towerGear || a.type === 'ENTER_MAP' || enter) this.towerCheckExclusive(state);
+            if ((a.towerGear || a.type === 'ENTER_MAP' || enter) && !mode.stopped && !mode.ended &&
+                !mode.adopt && !this.towerQuoteMatches(mode, state))
+              throw Object.assign(new Error('浮屠状态已变化，请重新确认'), { code: 'TOWER_QUOTE_CHANGED' });
+            if (enter && (mode.stopped || mode.enterAttempt || !this.towerQuoteMatches(mode, state) ||
+                P.num(state.role.mapId) !== P.TOWER_TOWN_ID || this.bridge.battle().stage !== 'idle'))
+              throw Object.assign(new Error('浮屠状态已变化，请重新确认'), { code: 'TOWER_QUOTE_CHANGED' });
+          }
+          onSend?.();
+          if (mode && (!this.towerCanDispatch(mode) || phase !== mode.phase))
+            throw Object.assign(new Error('浮屠状态已变化'), { code: 'TOWER_INTERRUPTED' });
+        };
+        ensureRequestId(a);
+        const reply = await this.bridge.request(a, TOWER_TIMEOUT_MS, beforeSend);
+        if (!(reply?.success ?? reply?.code === 200))
+          throw Object.assign(new Error(safeMessage(reply?.message || '操作未成功')), {
+            code: 'SERVER_ERROR', requestId: reply?.data?.requestId ?? reply?.requestId,
+          });
+        return reply;
+      }
+      towerCheckExclusive(s) {
+        const reason = this.towerExclusiveReason(s) || (s.manualBusy ? '有手动操作尚未完成' : '');
+        if (reason) throw Object.assign(new Error(reason), { code: 'TOWER_EXCLUSIVE' });
+      }
+      towerProgress(mode, phase) {
+        mode.phase = phase;
+        mode.retry = null;
+        mode.failures = {};
+        mode.reservationSince = null;
+        this.saveTower(mode);
+        this.timer?.soon?.(ACTION_GAP_MS);
+      }
+      towerRestoreCheckpoint(mode, s) {
+        const ids = new Set([...mode.original.ids, ...P.array(mode.relock), ...this.towerAlternateEquipmentIds(mode, s)]);
+        const pieces = (items) => P.array(items).filter(eq => eq.isEquipped || ids.has(P.num(eq.id)))
+          .map(eq => [P.num(eq.id), !!eq.isEquipped, !!eq.isLocked].join(':')).sort();
+        return JSON.stringify([mode.phase === 'restore' ? null : s?.role?.mapId,
+          s?.role?.level, s?.equipments?.length, !!s?.trial?.run,
+          s?.inventoryCapacity?.equip, !!s?.manualBusy, this.towerExclusiveReason(s),
+          pieces(s?.equipments), pieces(s?.warehouseEquips)]);
+      }
+      towerBlockRestore(mode, message) {
+        mode.restoreBlocked = this.towerRestoreCheckpoint(mode, this.bridge.state());
+        const repeated = mode.restoreBlockReason === message;
+        mode.restoreBlockReason = message;
+        mode.retry = null;
+        this.persistTower(mode);
+        this.towerRestoreBlockedMode = mode;
+        if (!repeated) this.log('浮屠：' + safeMessage(message) + '；原装备记录已保留', 'warning');
+      }
+      towerAbort(mode, message, terminal = false) {
+        if (!this.holdsTowerLease(mode.roleId) || this.towerMode(mode.roleId) !== mode) return;
+        if (terminal && mode.original && (mode.phase === 'restorePending' || mode.phase === 'restore')) {
+          this.towerBlockRestore(mode, message);
+          return;
+        }
+        if (!mode.warned) {
+          this.log('浮屠一轮已停止：' + safeMessage(message), 'warning');
+          mode.warned = true;
+        }
+        if (terminal && !mode.original) { this.finishTower(mode, { recovery: true }); return; }
+        mode.stopped = true;
+        this.towerProgress(mode, 'restorePending');
+        if (!mode.original && !mode.enterAttempt) this.finishTower(mode);
+      }
+      towerFailure(mode, key, label, error, partialGear = false) {
+        if (!this.towerCanDispatch(mode) || ['TOWER_INTERRUPTED', 'DISCONNECTED', 'CONNECTION_NOT_READY'].includes(error.code))
+          return false;
+        const restoring = mode.phase === 'restorePending' || mode.phase === 'restore';
+        if (error.code === 'TOWER_EXCLUSIVE' && !restoring) { this.towerAbort(mode, error.message); return false; }
+        if (error.code === 'TOWER_QUOTE_CHANGED') { this.towerAbort(mode, error.message); return false; }
+        if (responseBusy(error)) {
+          const now = Date.now();
+          mode.reservationSince ??= now;
+          if (now - mode.reservationSince < TOWER_RETRY_WINDOW_MS) {
+            mode.retry = { key, after: now + RESERVATION_RETRY_MS };
+            this.saveTower(mode);
+            this.timer?.soon?.(RESERVATION_RETRY_MS);
+            return false;
+          }
+          this.towerAbort(mode, label + '：操作持续占用', restoring || !!mode.enterAttempt);
+          return false;
+        }
+        mode.reservationSince = null;
+        const failures = mode.failures ||= {}, attempts = failures[key] = (failures[key] || 0) + 1;
+        mode.retry = { key, after: Date.now() + TOWER_STATUS_MS };
+        this.saveTower(mode);
+        if (attempts < TOWER_MAX_ATTEMPTS) {
+          this.timer?.soon?.(TOWER_STATUS_MS);
+          return false;
+        }
+        this.timer?.soon?.(ACTION_GAP_MS);
+        if (partialGear && error.code !== 'TOWER_EXCLUSIVE') return true;
+        this.towerAbort(mode, label + '失败 ' + TOWER_MAX_ATTEMPTS + ' 次（' + safeMessage(error.message) + '）',
+          restoring || !!mode.enterAttempt);
+        return true;
+      }
+      towerRunProgress(mode, run) {
+        const startFloor = P.num(run.startFloor) || mode.startFloor, floor = P.num(run.floor) || startFloor;
+        return { runId: run.runId ?? run.id ?? null, startFloor,
+          cleared: Math.max(0, P.num(run.cleared, floor - startFloor)), enterAttempt: null,
+          ...(mode.floor !== floor || mode.challenge && mode.challenge.floor !== floor
+            ? this.towerNextFloor(mode, floor, Date.now()) : { floor, floorProgressAt: mode.floorProgressAt ?? Date.now() }) };
+      }
+      towerNextFloor(mode, floor, now) {
+        const finished = mode.challenge;
+        const finishedBattles = P.array(mode.finishedBattles);
+        return { floor, floorProgressAt: now, challenge: null,
+          finishedBattles: finished?.battleId != null || finished?.sessionId != null
+            ? [...finishedBattles, { battleId: finished.battleId, sessionId: finished.sessionId }]
+            : finishedBattles };
+      }
+      towerAdopt(mode, s) {
+        const entered = !!mode.enterAttempt;
+        Object.assign(mode, this.towerRunProgress(mode, s.trial.run));
+        this.towerProgress(mode, mode.stopped ? 'restorePending' : 'floors');
+        this.log(entered ? '进入浮屠第 ' + mode.startFloor + ' 层' : '已在浮屠中，沿用当前装备');
+      }
+      async towerStatusRead(mode, s, failureKey = 'status', onReply) {
+        try {
+          const reply = await this.towerRequest(this.towerCommand(s, 'status'), mode);
+          const state = this.bridge.state();
+          if (!this.towerCanDispatch(mode) || P.num(state?.role?.id) !== mode.roleId) return null;
+          if (!reply.data?.trial || !this.towerTrialKnown(mode, state)) throw new Error('试炼状态不完整');
+          this.towerNeedsStatus = false;
+          if (mode.retry?.key === 'status') mode.retry = null;
+          if (mode.failures?.status) {
+            delete mode.failures.status;
+            this.saveTower(mode);
+          }
+          onReply?.(reply);
+          return state;
+        } catch (error) {
+          if (failureKey) this.towerFailure(mode, failureKey, '读取浮屠状态', error);
+          return null;
+        }
+      }
+      async towerTravel(mode, s, now) {
+        const fromSettledTower = mode.ended && P.num(s.role.mapId) === P.TOWER_MAP_ID;
+        if (!fromSettledTower && this.bridge.battle().stage !== 'idle') {
+          try {
+            if (!this.towerCanDispatch(mode, true)) return;
+            this.towerCheckExclusive(s);
+            if (mode.stopBattleAt != null) {
+              if (now - mode.stopBattleAt < TOWER_TIMEOUT_MS) return;
+              mode.stopBattleAt = null;
+              this.towerFailure(mode, 'stopBattle', '停止战斗', new Error('未收到战斗停止状态'));
+            } else if (this.bridge.sendManual('COMBAT_STOP', {})) {
+              mode.stopBattleAt = now;
+              this.saveTower(mode);
+              this.timer?.soon?.(TOWER_TIMEOUT_MS);
+            } else throw Object.assign(new Error('操作占用中'), { code: 'REQUEST_PENDING' });
+          } catch (error) {
+            this.towerFailure(mode, 'stopBattle', '停止战斗', error);
+          }
+          return;
+        }
+        mode.stopBattleAt = null;
+        if (P.num(s.role.mapId) === P.TOWER_TOWN_ID) return true;
+        const a = P.action('ENTER_MAP', { mapId: P.TOWER_TOWN_ID }, '前往洛阳', 'travel');
+        try {
+          await this.towerRequest(a, mode, () => {
+            if (mode.travelLogged) return;
+            mode.travelLogged = true;
+            this.log(a.label);
+          });
+          if (!this.towerCanDispatch(mode)) return false;
+          if (P.num(this.bridge.state()?.role?.mapId) !== P.TOWER_TOWN_ID) throw new Error('未确认到达洛阳');
+          return true;
+        } catch (error) {
+          this.towerFailure(mode, 'travel', a.label, error);
+          return false;
+        }
+      }
+      towerReconcileLock(mode, verifiedInventory) {
+        const pending = mode.pendingLock;
+        if (!pending) return;
+        const id = P.num(pending.roleEquipId), equipment = P.array(verifiedInventory || this.bridge.state()?.equipments)
+          .find(item => P.num(item.id) === id);
+        if (!equipment) {
+          if (verifiedInventory) pending.checkedAbsent = true;
+          return;
+        }
+        if (!!equipment.isLocked !== !!pending.locked) {
+          if (verifiedInventory) mode.pendingLock = null;
+          return;
+        }
+        const action = P.action('SET_EQUIPMENT_LOCK', { roleEquipId: id, locked: !!pending.locked },
+          '设置装备锁定', 'lock');
+        this.autoLockResult({ ...action, autoLockMove: !pending.locked }, mode.roleId, true);
+        if (pending.locked) mode.relock = P.array(mode.relock).filter(value => P.num(value) !== id);
+        mode.pendingLock = null;
+      }
+      towerReconcileWithdrawal(mode, s, pending = mode.pendingWithdrawal) {
+        if (!pending) return null;
+        const sourceId = P.num(pending.sourceId), original = mode.original;
+        if (pending === mode.pendingWithdrawal) mode.pendingWithdrawal = null;
+        if (mode.unidentifiedWithdrawals) delete mode.unidentifiedWithdrawals[sourceId];
+        if (P.array(s?.warehouseEquips).some(eq => P.num(eq.id) === sourceId)) {
+          return null;
+        }
+        const identity = pending.identity ?? original?.identities?.[sourceId];
+        const priorIds = new Set([...P.array(pending.bagIds).map(P.num),
+          ...P.array(original?.ids).filter(id => id !== sourceId)]);
+        const matches = this.towerGearMatches(s?.equipments, identity, priorIds);
+        if (matches.length !== 1) {
+          (mode.unidentifiedWithdrawals ||= {})[sourceId] = pending;
+          return null;
+        }
+        this.towerRemapGear(mode, sourceId, matches[0], pending.profile);
+        return matches[0];
+      }
+      towerGearMatches(inventory, identity, priorIds) {
+        if (!identity) return [];
+        return P.array(inventory).filter(eq => !priorIds.has(P.num(eq.id)) && towerEquipmentIdentity(eq) === identity)
+          .map(eq => P.num(eq.id));
+      }
+      towerObserveOriginalGear(mode, s) {
+        const original = mode.original;
+        if (!original) return;
+        const names = original.names ||= {}, identities = original.identities ||= {};
+        const inventory = P.array(s.equipments).concat(P.array(s.warehouseEquips));
+        const recorded = new Set(original.ids), present = new Set();
+        let changed = false;
+        for (const eq of inventory) {
+          const id = P.num(eq.id);
+          if (!recorded.has(id)) continue;
+          const name = P.template(eq).name;
+          if (!names[id] && name) { names[id] = name; changed = true; }
+          if (!identities[id]) {
+            const identity = towerEquipmentIdentity(eq);
+            if (identity) { identities[id] = identity; changed = true; }
+          }
+          if (identities[id]) present.add(identities[id]);
+        }
+        if (changed) original.inventoryIds ??= P.pieceIds(inventory);
+        // A second matching item already seen alongside the original cannot later stand in for it.
+        if (present.size && !mode.pendingWithdrawal && original.inventoryIds) {
+          const known = new Set(original.inventoryIds);
+          for (const eq of inventory) {
+            const id = P.num(eq.id);
+            if (!recorded.has(id) && !known.has(id) && present.has(towerEquipmentIdentity(eq))) {
+              original.inventoryIds.push(id);
+              known.add(id);
+              changed = true;
+            }
+          }
+        }
+        if (changed) this.persistTower(mode);
+      }
+      towerAlternateEquipmentIds(mode, s) {
+        const original = mode.original;
+        const withdrawals = [mode.pendingWithdrawal, ...Object.values(mode.unidentifiedWithdrawals || {})].filter(Boolean);
+        if (!original?.identities && !withdrawals.length) return [];
+        const bag = P.array(s?.equipments), warehouse = P.array(s?.warehouseEquips), inventory = bag.concat(warehouse);
+        const owned = new Set(inventory.map(eq => P.num(eq.id)));
+        const missing = P.array(original?.ids).filter(id => !owned.has(P.num(id)));
+        if (!missing.length && !withdrawals.length) return [];
+        const priorIds = new Set([...P.array(original?.inventoryIds), ...P.array(original?.ids)]);
+        const matches = missing.flatMap(id => this.towerGearMatches(inventory, original.identities?.[id], priorIds));
+        for (const pending of withdrawals) {
+          if (original?.ids.includes(pending.sourceId) && !warehouse.some(eq => P.num(eq.id) === pending.sourceId))
+            matches.push(...this.towerGearMatches(bag, pending.identity, new Set(P.array(pending.bagIds))));
+        }
+        return matches;
+      }
+      towerRemapGear(mode, oldId, newId, profile) {
+        if (oldId === newId) return;
+        const remap = values => P.array(values).map(value => P.num(value) === oldId ? newId : value);
+        if (Array.isArray(mode.target)) mode.target = remap(mode.target);
+        if (mode.original && Array.isArray(mode.original.ids)) {
+          const original = mode.original;
+          original.ids = remap(original.ids);
+          original.pending = remap(original.pending);
+          if (original.names?.[oldId]) original.names[newId] = original.names[oldId];
+          if (original.identities?.[oldId]) original.identities[newId] = original.identities[oldId];
+          if (original.failures?.[oldId]) original.failures[newId] = original.failures[oldId];
+        }
+        mode.relock = remap(mode.relock);
+        if (mode.pendingLock?.roleEquipId === oldId) mode.pendingLock.roleEquipId = newId;
+        const loadout = this.gearProfile?.loadouts?.[profile];
+        if (Array.isArray(loadout)) {
+          this.gearProfile.loadouts[profile] = remap(loadout);
+          this.saveProfile();
+        }
+      }
+      async towerVerifyMissingGear(mode) {
+        try {
+          const reply = await this.towerRequest({ ...P.action('ENTER_GAME', {}, '核对原装备', 'read'), towerGear: true }, mode);
+          const { role, equipments, warehouse, viewVersion } = reply.data || {}, character = this.bridge.character();
+          if (!this.towerCanDispatch(mode) || mode.phase !== 'restore') return;
+          if (P.num(role?.id) !== mode.roleId || P.num(character?.role?.id) !== mode.roleId ||
+              viewVersion && Number(character?.viewVersion) > Number(viewVersion) ||
+              !Array.isArray(equipments) || !Array.isArray(warehouse?.equips)) throw new Error('装备清单不完整');
+          const inventoryState = { equipments, warehouseEquips: warehouse.equips };
+          let remapped = this.towerReconcileWithdrawal(mode, inventoryState) != null;
+          for (const pending of Object.values(mode.unidentifiedWithdrawals || {}))
+            if (this.towerReconcileWithdrawal(mode, inventoryState, pending) != null) remapped = true;
+          const { original } = mode, inventory = equipments.concat(warehouse.equips);
+          const owned = new Set(inventory.map(eq => P.num(eq.id))),
+            priorIds = new Set([...P.array(original.inventoryIds), ...original.ids]);
+          const missing = original.ids.filter(id => !owned.has(id)), unidentified = [];
+          for (const id of missing) {
+            const identity = original.identities?.[id];
+            const matches = mode.unidentifiedWithdrawals?.[id] ||
+              missing.some(other => other !== id && original.identities?.[other] === identity) ? [] :
+              this.towerGearMatches(inventory, identity, priorIds);
+            if (matches.length === 1) {
+              this.towerRemapGear(mode, id, matches[0], original.profile);
+              remapped = true;
+            } else unidentified.push(id);
+          }
+          for (const id of original.ids) {
+            const duplicate = equipments.some(eq => P.num(eq.id) === id) && warehouse.equips.some(eq => P.num(eq.id) === id);
+            if ((mode.unidentifiedWithdrawals?.[id] || duplicate) && !unidentified.includes(id)) unidentified.push(id);
+          }
+          if (unidentified.length && !remapped) {
+            const names = unidentified.map(id => original.names?.[id] || this.gearProfile.names?.[id] || '#' + id);
+            this.towerBlockRestore(mode, '无法确认原装备「' + names.join('」「') + '」');
+            return;
+          }
+          mode.retry = null;
+          if (mode.failures) delete mode.failures.missingGear;
+          this.persistTower(mode);
+          this.timer?.soon?.(ACTION_GAP_MS);
+        } catch (error) {
+          this.towerFailure(mode, 'missingGear', '核对原装备', error);
+        }
+      }
+      async towerGear(mode, s) {
+        const phase = mode.phase, restore = phase === 'restore', desired = restore ? mode.original.ids : mode.target;
+        const profile = restore ? mode.original.profile : 'tower';
+        const gear = P.array(s.equipments), warehouse = P.array(s.warehouseEquips);
+        if (restore && mode.pendingLock) {
+          this.towerReconcileLock(mode);
+          if (!mode.pendingLock) this.persistTower(mode);
+        }
+        if (mode.gearPending || restore && mode.pendingLock && (!mode.pendingLock.checkedAbsent ||
+            gear.some(eq => P.num(eq.id) === P.num(mode.pendingLock.roleEquipId)))) {
+          try {
+            const reply = await this.towerRequest({ ...P.action('ENTER_GAME', {}, '核对换装结果', 'read'), towerGear: true }, mode);
+            if (!this.towerCanDispatch(mode) || mode.phase !== phase ||
+                P.num(this.bridge.state()?.role?.id) !== mode.roleId) return;
+            if ((mode.pendingLock || mode.pendingWithdrawal) &&
+                (P.num(reply.data?.role?.id) !== mode.roleId || !Array.isArray(reply.data?.equipments) ||
+                  mode.pendingWithdrawal && !Array.isArray(reply.data?.warehouse?.equips)))
+              throw new Error('装备清单不完整');
+            if (mode.pendingWithdrawal) this.towerReconcileWithdrawal(mode,
+              { equipments: reply.data.equipments, warehouseEquips: reply.data.warehouse.equips });
+            this.towerReconcileLock(mode, reply.data?.equipments);
+            mode.gearPending = false;
+            mode.retry = null;
+            if (mode.failures) delete mode.failures.verifyGear;
+            this.persistTower(mode);
+            this.timer?.soon?.(ACTION_GAP_MS);
+          } catch (error) {
+            if (this.towerFailure(mode, 'verifyGear', '核对换装结果', error, true)) {
+              if (restore) { this.towerBlockRestore(mode, '未能核对换装结果'); return; }
+              mode.gearPending = false;
+              mode.skipGear = mode.skipRelock = true;
+              mode.retry = null;
+              this.saveTower(mode);
+            }
+          }
+          return;
+        }
+        const unidentified = desired.filter(id => id === mode.pendingWithdrawal?.sourceId || mode.unidentifiedWithdrawals?.[id] ||
+          gear.some(eq => P.num(eq.id) === id) && warehouse.some(eq => P.num(eq.id) === id));
+        const context = this.autoLockContext(s);
+        const { move, partial, blocker } = mode.skipGear ? { move: null, partial: true } :
+          P.towerGearMove(context, this.prefs, desired, profile, restore, unidentified);
+        const unlock = move?.towerTakeOff ? gear.filter(e => P.num(e.id) === move.payload.roleEquipId &&
+          e.isLocked && this.autoLockedIds.includes(P.num(e.id))).map(e => P.num(e.id)) : P.autoLockMoveTargets(move, context);
+        const relock = !move && !mode.skipRelock ? P.array(mode.relock).find(id => gear.some(e => P.num(e.id) === id && !e.isLocked)) : null;
+        const lockId = unlock[0] ?? relock;
+        let a = move, equipId = move?.payload.roleEquipId;
+        if (lockId != null) a = P.action('SET_EQUIPMENT_LOCK', { roleEquipId: lockId, locked: relock != null }, '设置装备锁定', 'lock');
+        else if (move?.unequipFirst) {
+          equipId = move.unequipFirst;
+          a = P.action('EQUIP_ITEM', { roleEquipId: equipId }, '换下「' + move.unequipName + '」', 'gear');
+        }
+        if (a) {
+          const key = JSON.stringify([a.type, a.payload]);
+          let withdrawnId = null;
+          try {
+            const reply = await this.towerRequest({ ...a, towerGear: true }, mode, () => {
+              mode.gearPending = true;
+              if (a.type === 'SET_EQUIPMENT_LOCK')
+                mode.pendingLock = { roleEquipId: lockId, locked: !!a.payload.locked };
+              if (a.type === 'WAREHOUSE_WITHDRAW') {
+                const source = P.array(s.warehouseEquips).find(item => P.num(item.id) === P.num(a.payload.roleEquipId));
+                mode.pendingWithdrawal = source ? { sourceId: P.num(source.id), profile,
+                  bagIds: gear.map(item => P.num(item.id)), identity: towerEquipmentIdentity(source) } : null;
+              }
+              if (unlock.length && !mode.relock.includes(lockId)) {
+                mode.relock.push(lockId);
+              }
+              this.persistTower(mode);
+            });
+            if (!this.towerCanDispatch(mode) || mode.phase !== phase ||
+                P.num(this.bridge.state()?.role?.id) !== mode.roleId) return;
+            if (a.type === 'WAREHOUSE_WITHDRAW' && Array.isArray(reply.data?.equipments) &&
+                Array.isArray(reply.data?.warehouse?.equips))
+              withdrawnId = this.towerReconcileWithdrawal(mode,
+                { equipments: reply.data.equipments, warehouseEquips: reply.data.warehouse.equips });
+            const current = P.array(this.bridge.state()?.equipments).find(e => P.num(e.id) === (lockId ?? withdrawnId ?? equipId));
+            if (!this.towerCanDispatch(mode) || this.towerRoleId !== mode.roleId) return;
+            if (lockId != null) {
+              if (!current || !!current.isLocked !== a.payload.locked) throw new Error('未确认装备锁定状态');
+              this.autoLockResult({ ...a, autoLockMove: !a.payload.locked }, mode.roleId, true);
+              mode.pendingLock = null;
+              if (relock != null) mode.relock = mode.relock.filter(id => id !== relock);
+            } else {
+              const done = a.type === 'WAREHOUSE_WITHDRAW' ? withdrawnId != null :
+                !!current && !!current.isEquipped === !(move.unequipFirst || move.towerTakeOff);
+              if (!done) throw new Error('未确认换装结果');
+            }
+            if (this.towerRun !== mode) return;
+            mode.gearPending = false;
+            mode.retry = null;
+            if (mode.failures) delete mode.failures[key];
+            this.saveTower(mode);
+            this.timer?.soon?.(ACTION_GAP_MS);
+          } catch (error) {
+            if (this.towerRun !== mode) return;
+            if (error.code === 'SERVER_ERROR') {
+              if (!error.serverMessage) {
+                mode.gearPending = false;
+                mode.pendingLock = null;
+                mode.pendingWithdrawal = null;
+                this.saveTower(mode);
+              }
+            }
+            if (mode.stopped && !restore) return;
+            if (this.towerFailure(mode, key, a.label, error, true)) {
+              if (restore) { this.towerBlockRestore(mode, a.label + '失败：' + error.message); return; }
+              mode.skipGear = true;
+              if (relock != null) mode.skipRelock = true;
+              mode.retry = null;
+              this.saveTower(mode);
+            }
+          }
+          return;
+        }
+        const g = this.gearProfile;
+        if (restore) {
+          if (partial) {
+            const owned = new Set(gear.concat(warehouse).map(eq => P.num(eq.id)));
+            if (unidentified.length || desired.some(id => !owned.has(id))) await this.towerVerifyMissingGear(mode);
+            else this.towerBlockRestore(mode, blocker || '原装备暂时无法全部换回');
+            return;
+          }
+          if (mode.original.missing?.length) {
+            this.towerBlockRestore(mode, '无法确认原装备「' + mode.original.missing.join('」「') + '」');
+            return;
+          }
+          Object.assign(g, { worn: profile, pending: mode.original.pending, failures: mode.original.failures });
+          this.saveProfile();
+          this.finishTower(mode, { recovery: !!mode.pendingLock });
+        } else {
+          g.worn = 'tower';
+          if (!partial && !mode.partial && !mode.skipGear) g.loadouts.tower = P.pieceIds(P.profilePieces(s));
+          this.saveProfile();
+          if (partial || mode.partial || mode.skipRelock) this.log('浮屠：换装未全部完成，沿用已穿装备', 'warning');
+          mode.skipGear = mode.skipRelock = false;
+          this.towerProgress(mode, 'enter');
+        }
+      }
+      async towerEnter(mode, s) {
+        const fresh = await this.towerStatusRead(mode, s);
+        if (!fresh) return;
+        if (!this.towerQuoteMatches(mode, fresh)) {
+          this.towerAbort(mode, '浮屠状态或铜钱已变化，请重新确认');
+          return;
+        }
+        const a = this.towerCommand(fresh, 'enter', mode.confirmationId);
+        try {
+          const dispatch = () => this.towerRequest(a, mode, () => {
+            // Reconcile a lost reply against the balance immediately before this single dispatch.
+            const role = this.bridge.character()?.role, money = role?.money ?? role?.moneyCopper;
+            mode.enterAttempt = { id: a.payload.requestId,
+              moneyBefore: money == null ? null : P.num(money, null),
+              checkBy: Date.now() + TOWER_RETRY_WINDOW_MS };
+            this.persistTower(mode);
+          });
+          const locks = host.locks;
+          if (locks?.request) {
+            await locks.request(taggedKey('tower-payment', mode.roleId), { ifAvailable: true }, (lock) => {
+              if (!lock) throw Object.assign(new Error('浮屠门票操作占用中'), { code: 'REQUEST_PENDING' });
+              return dispatch();
+            });
+          } else await dispatch();
+          const updated = this.bridge.state();
+          if (!this.towerCanDispatch(mode) || P.num(updated?.role?.id) !== mode.roleId) return;
+          if (updated.trial?.run) this.towerAdopt(mode, updated);
+          else if (this.towerSettlement(mode, updated)) this.towerEnd(mode, updated);
+        } catch (error) {
+          if (!this.towerCanDispatch(mode) || mode.stopped) return;
+          if (!mode.enterAttempt) {
+            this.towerFailure(mode, 'enter', '进入浮屠', error);
+            return;
+          }
+          if (error.code === 'SERVER_ERROR' && String(error.requestId) === String(a.payload.requestId)) {
+            mode.enterAttempt = null;
+            this.towerAbort(mode, '进入浮屠：' + error.message);
+            return;
+          }
+        }
+        this.timer?.soon?.(ACTION_GAP_MS);
+      }
+      towerQuoteMatches(mode, s) {
+        return mode.revision != null && s.trial?.run === null && s.trial.revision === mode.revision &&
+          String(s.trial.lastSettlement?.runId ?? null) === String(mode.previousSettlement ?? null) &&
+          P.num(s.trial.startFloor) === mode.startFloor &&
+          P.towerFeeKnown(s) && P.num(s.trial.entryFee) === mode.quotedFee && P.num(s.role.money) >= mode.quotedFee;
+      }
+      async towerReconcileEntry(mode, s, now) {
+        const attempt = mode.enterAttempt;
+        attempt.checkBy ??= mode.entryCheckBy ?? now + TOWER_RETRY_WINDOW_MS;
+        const knownMoney = role => {
+          const money = role?.money ?? role?.moneyCopper;
+          return money != null && P.num(role.id) === mode.roleId ? P.num(money, null) : null;
+        };
+        let fresh = null, money = null;
+        // After an offline restart, spend one remaining read before applying the expired deadline.
+        if (P.num(attempt.reads) < TOWER_MAX_ATTEMPTS) {
+          attempt.reads = P.num(attempt.reads) + 1;
+          this.persistTower(mode);
+          fresh = await this.towerStatusRead(mode, s, null, reply => { money = knownMoney(reply.data?.roleInfo?.role); });
+        }
+        s = fresh || this.bridge.state();
+        if (!this.towerCanDispatch(mode) || P.num(s?.role?.id) !== mode.roleId) return;
+        if (s.trial?.run) { this.towerAdopt(mode, s); return; }
+        if (this.towerSettlement(mode, s)) {
+          this.towerEnd(mode, s);
+          if (mode.stopped && fresh) this.towerNoteTownStatus(mode, fresh);
+          return;
+        }
+        if (fresh?.trial.run === null) attempt.noRunConfirmed = true;
+        if (Date.now() < attempt.checkBy && P.num(attempt.reads) < TOWER_MAX_ATTEMPTS) {
+          const after = Math.min(attempt.checkBy, Date.now() + TOWER_STATUS_MS);
+          mode.retry = { key: 'reconcileEnter', after };
+          this.persistTower(mode);
+          this.timer?.soon?.(after - Date.now());
+          return;
+        }
+        if (money == null && Number.isFinite(attempt.moneyBefore) && !attempt.balanceRead &&
+            P.num(s.role.mapId) !== P.TOWER_MAP_ID) {
+          attempt.balanceRead = true;
+          this.persistTower(mode);
+          try {
+            const reply = await this.towerRequest(P.action('ENTER_GAME', {}, '核对浮屠门票余额', 'read'), mode);
+            money = knownMoney(reply.data?.role);
+          } catch {}
+          const updated = this.bridge.state();
+          if (!this.towerCanDispatch(mode) || P.num(updated?.role?.id) !== mode.roleId) return;
+          s = { ...updated, trial: updated.trial ?? s.trial };
+          if (s.trial?.run) { this.towerAdopt(mode, s); return; }
+          if (this.towerSettlement(mode, s)) { this.towerEnd(mode, s); return; }
+        }
+        const confirmedClosed = attempt.noRunConfirmed && P.num(s.role.mapId) !== P.TOWER_MAP_ID;
+        const balanceKnown = Number.isFinite(attempt.moneyBefore) && Number.isFinite(money) && Number.isFinite(mode.quotedFee);
+        const charged = balanceKnown && mode.quotedFee > 0 && attempt.moneyBefore - money >= mode.quotedFee;
+        mode.enterAttempt = null;
+        if (charged) {
+          if (!confirmedClosed) mode.stopped = true;
+          this.towerEnd(mode, s);
+        } else {
+          mode.stopped = true;
+          this.towerProgress(mode, 'restorePending');
+          if (confirmedClosed && balanceKnown) this.log('入塔未成功，未扣门票', 'warning');
+          else this.log('浮屠：未能查明此次入塔结果', 'warning');
+        }
+        if (!mode.original) this.finishTower(mode);
+        else if (mode.stopped) {
+          if (confirmedClosed) this.towerNoteTownStatus(mode, s);
+          else this.towerPauseTownStatus(mode, s);
+        }
+      }
+      towerSettlement(mode, s) {
+        const settlement = s.trial?.lastSettlement;
+        if (!settlement) return null;
+        if (mode.runId != null) return String(settlement.runId) === String(mode.runId) ? settlement : null;
+        return settlement.runId != null && String(settlement.runId) !== String(mode.previousSettlement) ? settlement : null;
+      }
+      towerTrialKnown(mode, s) {
+        return !!s.trial && (Object.hasOwn(s.trial, 'run') || !!this.towerSettlement(mode, s));
+      }
+      towerEnd(mode, s) {
+        if (!mode.ended) {
+          const settlement = this.towerSettlement(mode, s);
+          mode.ended = true;
+          mode.enterAttempt = null;
+          this.towerProgress(mode, 'restorePending');
+          this.log(P.towerSettlementText(mode, settlement) + '；预约技能 ' + P.num(mode.skillQueueCount) + ' 次',
+            settlement ? 'success' : 'info');
+        }
+      }
+      async towerReconcileFloor(mode, s, floor, key, starting, progressAt) {
+        const challenge = mode.challenge;
+        if (starting) challenge.resend = true;
+        const fresh = await this.towerStatusRead(mode, s, key);
+        if (!fresh) return;
+        const run = fresh.trial.run, id = run?.runId ?? run?.id;
+        if (!run && this.towerSettlement(mode, fresh) ||
+            id != null && mode.runId != null && String(id) !== String(mode.runId)) {
+          this.towerEnd(mode, fresh);
+          return;
+        }
+        if (P.num(run?.floor ?? fresh.trial.floor?.number) > floor) {
+          this.timer?.soon?.(ACTION_GAP_MS);
+          return;
+        }
+        const frame = this.combatFrames?.get(mode.roleId);
+        if (mode.challenge !== challenge || frame?.floor === floor && frame.progressAt > progressAt) return;
+        const label = starting ? '挑战第 ' + floor + ' 层' :
+          '等待第 ' + floor + (challenge?.started || run?.fighting ? ' 层结算' : ' 层开战');
+        this.towerFailure(mode, key, label, new Error(challenge?.refusal ||
+          (starting ? '未确认开战' : '层数未推进')));
+      }
+      async towerFloors(mode, s, now) {
+        const run = s.trial.run, floor = P.num(run.floor ?? s.trial.floor?.number);
+        if (!this.towerCanDispatch(mode) || mode.stopped) return;
+        const id = run.runId ?? run.id;
+        if (mode.runId != null && id != null && String(id) !== String(mode.runId)) {
+          this.towerEnd(mode, s);
+          return;
+        }
+        if (!floor || floor < mode.floor) {
+          const fresh = await this.towerStatusRead(mode, s, 'floorStatus');
+          if (fresh && !fresh.trial.run && this.towerSettlement(mode, fresh)) {
+            this.towerEnd(mode, fresh);
+            return;
+          }
+          if (fresh && (!fresh.trial.run || P.num(fresh.trial.run.floor ?? fresh.trial.floor?.number) < mode.floor))
+            this.towerFailure(mode, 'floorStatus', '核对浮屠层数', new Error('未确认当前层数'));
+          return;
+        }
+        if (floor !== mode.floor) {
+          Object.assign(mode, this.towerNextFloor(mode, floor, now));
+          mode.retry = null;
+          mode.failures = {};
+          this.saveTower(mode);
+        }
+        const cleared = Math.max(0, P.num(run.cleared, floor - mode.startFloor));
+        if (cleared !== mode.cleared) {
+          mode.cleared = cleared;
+          this.saveTower(mode);
+        }
+        const challenge = mode.challenge, key = 'floor:' + floor;
+        if (challenge?.started || run.autoContinue || !challenge?.resend && (run.fighting || challenge?.sentAt != null)) {
+          const frame = this.combatFrames?.get(mode.roleId);
+          const started = !!challenge?.started, starting = !started && challenge?.sentAt != null;
+          const progressFrame = started && frame?.floor === floor ? frame : null;
+          const progressAt = progressFrame?.progressAt ?? challenge?.startedAt ?? challenge?.sentAt ??
+            (mode.floorProgressAt ??= now);
+          const fightingDuration = Math.max(TOWER_FLOOR_STALL_MS, P.num(s.trial.floor?.seconds) * 1000);
+          const duration = progressFrame?.stage === 'idle' ? TOWER_FLOOR_GAP_MS :
+            started || !starting && run.fighting ? fightingDuration : TOWER_TIMEOUT_MS;
+          const delay = progressAt + duration - now;
+          if (!challenge?.refusal && delay > 0) { this.timer?.soon?.(delay); return; }
+          await this.towerReconcileFloor(mode, s, floor, key, starting, progressAt);
+          return;
+        }
+        if (P.num(s.role.mapId) !== P.TOWER_MAP_ID) return;
+        const gap = (mode.lastFloorStart ?? -Infinity) + TOWER_FLOOR_GAP_MS - now;
+        if (gap > 0) { this.timer?.soon?.(gap); return; }
+        if (!this.towerCanDispatch(mode) || mode.stopped) return;
+        mode.challenge = { floor, sentAt: now, dispatched: false };
+        mode.lastFloorStart = now;
+        this.persistTower(mode);
+        if (!this.towerCanDispatch(mode) || mode.stopped) return;
+        if (this.bridge.sendManual('COMBAT_START', { mapId: P.TOWER_MAP_ID })) {
+          mode.challenge.dispatched = true;
+          this.saveTower(mode);
+          this.log('挑战第 ' + floor + ' 层');
+          this.timer?.soon?.(TOWER_TIMEOUT_MS);
+        } else {
+          mode.challenge.resend = true;
+          this.towerFailure(mode, key, 'floor:' + floor,
+            new Error('\u672a\u80fd\u53d1\u9001\u6311\u6218\u6307\u4ee4'));
+        }
+      }
+      towerRestoreTown(s) {
+        const mapId = P.num(s?.role?.mapId);
+        return mapId === P.TOWER_TOWN_ID || P.array(s?.maps).some(map =>
+          P.num(map.id) === mapId && P.num(map.mapType) === 1);
+      }
+      towerTownStatus(mode, s) {
+        const mapId = P.num(s?.role?.mapId), check = this.towerRestoreTownCheck;
+        if (check?.mode === mode && check.mapId === mapId) return check;
+        return this.towerRestoreTownCheck = { mode, mapId, seen: false, attempts: 0, after: 0 };
+      }
+      towerNoteTownStatus(mode, s) {
+        if (this.towerRestoreTown(s) && this.towerTrialKnown(mode, s)) {
+          this.towerTownStatus(mode, s).seen = true;
+          this.towerNeedsStatus = false;
+        }
+      }
+      towerPauseTownStatus(mode, s) {
+        if (this.towerRestoreTown(s)) this.towerTownStatus(mode, s).after = Infinity;
+      }
+      async towerStoppedRestore(mode, s, now) {
+        if (P.num(s.role.mapId) === P.TOWER_MAP_ID) {
+          this.towerRestoreTownCheck = null;
+          return;
+        }
+        if (!this.towerRestoreTown(s)) {
+          this.towerRestoreTownCheck = null;
+          if (!mode.original && !mode.enterAttempt && !s.trial?.run && mode.runId == null) this.finishTower(mode);
+          return;
+        }
+        const check = this.towerTownStatus(mode, s);
+        if (!check.seen) {
+          if (now < check.after) return;
+          const fresh = await this.towerStatusRead(mode, s, null);
+          if (!this.towerCanDispatch(mode) || this.towerRestoreTownCheck !== check) return;
+          if (!fresh) {
+            const attempts = ++check.attempts;
+            if (attempts >= TOWER_MAX_ATTEMPTS) this.towerPauseTownStatus(mode, s);
+            else {
+              const delay = Math.min(TOWER_STATUS_MS, TOWER_TIMEOUT_MS * 2 ** (attempts - 1));
+              check.after = Date.now() + delay;
+              this.timer?.soon?.(delay);
+            }
+            return;
+          }
+          if (!this.towerRestoreTown(fresh)) return;
+          this.towerNoteTownStatus(mode, fresh);
+          s = fresh;
+        }
+        if (!this.towerCanDispatch(mode) || !this.towerRestoreTown(s) || P.num(s.role.id) !== mode.roleId || s.trial?.run) return;
+        if (!mode.ended && (mode.runId != null || mode.cleared != null ||
+            mode.enterAttempt && this.towerSettlement(mode, s))) this.towerEnd(mode, s);
+        await this.towerRestore(mode, s);
+      }
+      async towerRestore(mode, s) {
+        if (s.trial?.run || P.towerInside(s) && !mode.ended) return;
+        if (!mode.original) { this.finishTower(mode); return; }
+        const map = P.num(s.role.mapId);
+        const justSettled = mode.ended && [P.TOWER_MAP_ID, P.TOWER_TOWN_ID].includes(map);
+        if (mode.stopped) {
+          if (!this.towerRestoreTown(s) || !justSettled && this.bridge.battle().stage !== 'idle') return;
+        } else if ((!justSettled && this.bridge.battle().stage !== 'idle') || map !== P.TOWER_TOWN_ID) {
+          await this.towerTravel(mode, s, Date.now());
+          return;
+        }
+        if (mode.phase !== 'restore') {
+          this.log('换回原装备');
+          mode.skipGear = mode.skipRelock = false;
+          this.towerProgress(mode, 'restore');
+        }
+        await this.towerGear(mode, s);
+      }
+      towerMapConflict(mode, s) {
+        return !mode.ended && s?.trial && (s.trial.run
+          ? P.num(s.role.mapId) !== P.TOWER_MAP_ID
+          : P.num(s.role.mapId) === P.TOWER_MAP_ID &&
+            !((mode.phase === 'floors' || mode.runId != null || mode.enterAttempt) && this.towerSettlement(mode, s)));
+      }
+      async towerSyncMap(mode, s, alreadyRead = false, failureKey = 'mapStatus') {
+        const fresh = alreadyRead ? s : await this.towerStatusRead(mode, s, failureKey);
+        if (!fresh || !this.towerMapConflict(mode, fresh)) return;
+        try {
+          await this.towerRequest(P.action('ENTER_GAME', {}, '核对浮屠地图', 'read'), mode);
+          const updated = this.bridge.state();
+          // ENTER_GAME may reset the trial cache. Compare its map with the status just read.
+          if (!updated || this.towerMapConflict(mode, { ...updated, trial: updated.trial ?? fresh.trial }))
+            throw new Error('试炼与地图状态不一致');
+        } catch (error) {
+          this.towerFailure(mode, failureKey, '核对浮屠地图', error);
+        }
+      }
+      async towerStep(mode, now) {
+        let s = this.bridge.state();
+        if (!s || P.num(s.role.id) !== mode.roleId || !this.towerCanDispatch(mode)) return;
+        this.towerObserveOriginalGear(mode, s);
+        if (now < (mode.retry?.after ?? 0)) {
+          const advanced = mode.phase === 'floors' && !!s.trial?.run &&
+            P.num(s.trial.run.floor || s.trial.floor?.number) > mode.floor;
+          const settled = mode.retry.key !== 'travel' && !mode.ended && !s.trial?.run &&
+            (mode.enterAttempt || mode.phase === 'floors' || mode.stopped) && this.towerSettlement(mode, s);
+          if (!advanced && !settled) return;
+          mode.retry = null;
+        }
+        if (mode.enterAttempt && (!mode.stopped || P.num(s.role.mapId) !== P.TOWER_MAP_ID)) {
+          await this.towerReconcileEntry(mode, s, now);
+          return;
+        }
+        if (mode.restoreBlocked) {
+          // Safe autopilot travel can leave town while a piece is still blocked.
+          if (mode.phase === 'restore' && !this.towerRestoreTown(s)) {
+            this.towerRestoreBlockedMode = mode;
+            return;
+          }
+          if (this.towerRestoreBlockedMode === mode && mode.restoreBlocked === this.towerRestoreCheckpoint(mode, s)) return;
+          delete mode.restoreBlocked;
+          this.towerProgress(mode, mode.phase);
+        }
+        if (mode.stopped && (mode.phase === 'restorePending' || mode.phase === 'restore')) {
+          await this.towerStoppedRestore(mode, s, now);
+          return;
+        }
+        if (this.towerMapConflict(mode, s)) { await this.towerSyncMap(mode, s); return; }
+        if (this.towerNeedsStatus || !this.towerTrialKnown(mode, s) ||
+            mode.phase !== 'floors' && now - P.num(s.trial.at) >= TOWER_STATUS_MS) {
+          s = await this.towerStatusRead(mode, s);
+          if (!s) return;
+          if (this.towerMapConflict(mode, s)) { await this.towerSyncMap(mode, s, true); return; }
+        }
+        if (mode.phase === 'restorePending' || mode.phase === 'restore') {
+          if (!s.trial.run && !mode.ended && (mode.runId != null || mode.cleared != null ||
+              mode.enterAttempt && this.towerSettlement(mode, s))) this.towerEnd(mode, s);
+          await this.towerRestore(mode, s);
+          return;
+        }
+        if (mode.phase === 'floors') {
+          if (s.trial.run) { await this.towerFloors(mode, s, now); return; }
+          if (!this.towerSettlement(mode, s)) {
+            s = await this.towerStatusRead(mode, s);
+            if (!s || s.trial.run) return;
+          }
+          this.towerEnd(mode, s);
+          await this.towerRestore(mode, s);
+          return;
+        }
+        if (mode.adopt) {
+          const run = s.trial.run;
+          if (run && String(run.runId ?? run.id ?? null) === String(mode.adoptRunId)) this.towerAdopt(mode, s);
+          else this.towerAbort(mode, '当前浮屠已变化，请重新确认');
+          return;
+        }
+        if (!this.towerQuoteMatches(mode, s)) { this.towerAbort(mode, '浮屠状态或铜钱已变化，请重新确认'); return; }
+        if (mode.phase === 'prepare') {
+          if (!(await this.towerTravel(mode, s, now)) || !this.towerCanDispatch(mode) || mode.stopped) return;
+          s = this.bridge.state();
+          if (!s || P.towerInside(s) || P.num(s.role.mapId) !== P.TOWER_TOWN_ID) return;
+          if (mode.target) {
+            this.towerCheckExclusive(s);
+            const g = this.gearProfile;
+            const pieces = P.profilePieces(s);
+            mode.original = { profile: g.worn, ids: P.pieceIds(pieces), pending: [...g.pending], failures: { ...g.failures },
+              names: Object.fromEntries(pieces.map(eq => [P.num(eq.id), P.template(eq).name])),
+              identities: Object.fromEntries(pieces.map(eq => [P.num(eq.id), towerEquipmentIdentity(eq)])),
+              inventoryIds: P.pieceIds(P.array(s.equipments).concat(P.array(s.warehouseEquips))) };
+            this.towerProgress(mode, 'gear');
+            this.persistTower(mode);
+            if (g.worn !== 'tower') g.loadouts[g.worn] = mode.original.ids;
+            Object.assign(g, { worn: 'tower', pending: [], failures: {} });
+            this.saveProfile();
+            this.log('换上浮屠方案');
+          } else this.towerProgress(mode, 'enter');
+          return;
+        }
+        if (P.num(s.role.mapId) !== P.TOWER_TOWN_ID || this.bridge.battle().stage !== 'idle') {
+          if (!(await this.towerTravel(mode, s, now))) return;
+          s = this.bridge.state();
+          if (!s || !this.towerCanDispatch(mode) || mode.stopped || P.towerInside(s)) return;
+        }
+        if (mode.phase === 'gear') await this.towerGear(mode, s);
+        else if (mode.phase === 'enter') await this.towerEnter(mode, s);
+      }
+      async towerTurn(mode, now) {
+        if (this.towerStarting || this.towerWork || this.busy) return;
+        this.setRole(mode.roleId);
+        if (!this.acquireLease()) return;
+        mode = this.towerMode(mode.roleId);
+        if (!mode) {
+          if (!this.enabled) this.releaseLease();
+          return;
+        }
+        if (!this.holdsTowerLease(mode.roleId)) return;
+        if (this.towerStopRequested(mode) && !mode.stopped) this.applyTowerStop(mode);
+        if (!this.bridge.connected || !this.bridge.sessionReady) return;
+        this.towerWork = mode;
+        try { await this.towerStep(mode, now); }
+        catch (error) { this.towerFailure(mode, 'tower', '推进浮屠状态', error); }
+        finally {
+          if (this.towerWork === mode) this.towerWork = null;
+          this.paint();
+        }
+      }
       towerEnded() {
+        if (features.towerRun && this.towerMode(this.bridge.character()?.role?.id)) return;
         if (this.prefs.gear.profile !== 'tower') return;
         saveConfigField(this, 'gear', 'profile', 'auto');
         if (this.panel?.pending) this.panel.pending.gear.profile = 'auto';
@@ -2561,7 +3773,8 @@ import { TLPolicy } from './policy.mjs';
       // A click on 装备方案 changes the gear at once, also while 托管 is paused: the stored loadout of the chosen
       // profile first, then the best gains by that profile's score, one item at a time. The tick waits meanwhile.
       async switchProfile() {
-        if (this.reloading || this.profileRun || !this.bridge.connected || !this.bridge.sessionReady) return;
+        if (this.reloading || this.profileRun || (features.towerRun && this.towerMode(this.bridge.character()?.role?.id)) ||
+            !this.bridge.connected || !this.bridge.sessionReady) return;
         const first = this.bridge.state();
         if (!first?.role) return;
         if (P.profileLocked(first)) { this.log('新三环或无相浮屠进行中，暂不换装', 'warning'); return; }
@@ -2646,7 +3859,7 @@ import { TLPolicy } from './policy.mjs';
       }
       updateGearCheck(s, now = Date.now()) {
         const check = this.gearCheck;
-        if (!check) return;
+        if (!check || (features.towerRun && this.towerMode(s?.role?.id))) return;
         if (check.verdict?.state === 'worse' && P.gearCheckRestored(check, s)) {
           this.finishGearCheck(check.verdict, s, now, true);
           return;
@@ -2687,11 +3900,11 @@ import { TLPolicy } from './policy.mjs';
           role: roleTag(this),
           time: P.logTime(at),
           level,
-          text: String(text).slice(0, 260),
+          text: safeMessage(text),
         };
         this.logs.unshift(entry);
         this.logs = this.logs.slice(0, 500);
-        if (this.prefs?.storage.indexedDB && this.logStore?.supported && !this.logError) this.logQueue.push(entry);
+        if (logStorageEnabled(this) && this.logStore?.supported && !this.logError) this.logQueue.push(entry);
         if (Date.now() - (this.logWriteAt || 0) >= 5000) this.flushLogs();
         else if (!this.logTimer) this.logTimer = setTimeout(() => { this.logTimer = null; this.flushLogs(); }, 5000 - (Date.now() - this.logWriteAt));
         this.paint();
@@ -2703,7 +3916,7 @@ import { TLPolicy } from './policy.mjs';
         this.logs = P.logPrune(this.logs, this.prefs.logs.keepDays);
         writeStorage(taggedKey('log', roleTag(this)), this.logs.slice(0, 60));
         this.logWriteAt = Date.now();
-        if (!this.logDatabaseOn || !this.prefs.storage.indexedDB || this.logClearing || !this.logQueue.length) return Promise.resolve();
+        if (!this.logDatabaseOn || !logStorageEnabled(this) || this.logClearing || !this.logQueue.length) return Promise.resolve();
         const batch = P.logPrune(this.logQueue, this.prefs.logs.keepDays);
         this.logQueue = [];
         const write = this.logStore.append(batch).then(() => {
@@ -2725,7 +3938,7 @@ import { TLPolicy } from './policy.mjs';
         const epoch = ++this.logEpoch, role = roleTag(this);
         this.logDatabaseOn = false;
         this.logError = '';
-        if (!this.prefs.storage.indexedDB || !this.logStore.supported) {
+        if (!logStorageEnabled(this) || !this.logStore.supported) {
           this.logQueue = [];
           return;
         }
@@ -2735,11 +3948,11 @@ import { TLPolicy } from './policy.mjs';
             cached = this.logs;
           }
           await this.logStore.open();
-          if (epoch !== this.logEpoch || !this.prefs.storage.indexedDB) return;
+          if (epoch !== this.logEpoch || !logStorageEnabled(this)) return;
           if (!preserveData) await this.logStore.prune(P.logCutoff(this.prefs.logs.keepDays, Date.now()));
           await Promise.all(Array.from(this.logBatches, (batch) => batch.write));
           const saved = await this.logStore.read(500, role), usage = await this.logStore.summary();
-          if (epoch !== this.logEpoch || !this.prefs.storage.indexedDB) return;
+          if (epoch !== this.logEpoch || !logStorageEnabled(this)) return;
           const imported = cached.filter((entry) => !entry.databaseCleared).reverse();
           this.logQueue = P.logMissing([...P.logMissing(imported, this.logQueue), ...this.logQueue], saved);
           this.logs = mergedLogs(this.logs, saved);
@@ -2752,7 +3965,7 @@ import { TLPolicy } from './policy.mjs';
         }
       }
       logStorageStatus() {
-        return !this.prefs.storage.indexedDB ? '未启用' : !this.logStore.supported ? '浏览器不支持'
+        return !logStorageEnabled(this) ? '未启用' : !this.logStore.supported ? '浏览器不支持'
           : this.logError ? '打开失败：' + this.logError : this.logDatabaseOn ? '可用' : '未启用';
       }
       logUsage() {
@@ -2779,7 +3992,7 @@ import { TLPolicy } from './policy.mjs';
         this.logs = P.logPrune(this.logs, this.prefs.logs.keepDays);
         this.logQueue = P.logPrune(this.logQueue, this.prefs.logs.keepDays);
         writeStorage(taggedKey('log', roleTag(this)), this.logs.slice(0, 60));
-        if (this.logDatabaseOn && this.prefs.storage.indexedDB && !this.logClearing) {
+        if (this.logDatabaseOn && logStorageEnabled(this) && !this.logClearing) {
           try {
             await this.logStore.prune(P.logCutoff(this.prefs.logs.keepDays, Date.now()));
             await this.queryLogUsage();
@@ -2799,7 +4012,7 @@ import { TLPolicy } from './policy.mjs';
             await this.logStore.open();
             await this.logStore.clear(role);
             this.logError = '';
-            this.logDatabaseOn = this.prefs.storage.indexedDB;
+            this.logDatabaseOn = logStorageEnabled(this);
           }
           // Cleared cache entries remain visible but are not imported into the database again.
           this.logs = this.logs.map((entry) => !visibleLog(entry, role) || this.logQueue.includes(entry) ? entry : { ...entry, databaseCleared: true });
@@ -2887,14 +4100,28 @@ import { TLPolicy } from './policy.mjs';
           if (missing.length) await this.logStore.append(missing);
         }
       }
+      beginTransferImport() {
+        if (storageBlocked || restoringData) throw new Error('全量配置已在导入');
+        restoringData = true;
+      }
+      commitTransferImport() {
+        restoringData = false;
+        storageBlocked = true;
+      }
+      cancelTransferImport() {
+        restoringData = false;
+      }
       // Writes the keys of a merged full import (P.transferMergeData), adds missing logs and reloads.
       async importData(data, logs) {
         if (storageBlocked || restoringData) throw new Error('全量配置已在导入');
         const previousReload = this.reloading, written = [];
+        const importedData = Object.fromEntries(Object.entries(data).map(([key, value]) =>
+          [key, /^log(?::|$)/.test(key) ? redactImportedLogs(value) : value]));
+        const importedLogs = redactImportedLogs(logs);
         restoringData = true;
         this.reloading = true;
         try {
-          for (const [key, value] of Object.entries(data)) {
+          for (const [key, value] of Object.entries(importedData)) {
             if (!P.transferKey(key)) continue;
             const storageKey = PREFIX + ':' + key, previous = host.storage.getItem(storageKey);
             const next = JSON.stringify(value);
@@ -2902,7 +4129,7 @@ import { TLPolicy } from './policy.mjs';
             host.storage.setItem(storageKey, next);
             written.push({ storageKey, previous, next });
           }
-          await this.mergeTransferLogs(logs);
+          await this.mergeTransferLogs(importedLogs);
           this.log('已导入全量配置');
           await this.flushLogs();
           saveRunning(this, this.enabled);
@@ -3175,6 +4402,10 @@ import { TLPolicy } from './policy.mjs';
         }
         this.provisionalResume = false;
         this.enabled = true;
+        if (features.towerRun) {
+          this.towerRestoreTownCheck = null;
+          this.towerRestoreBlockedMode = null;
+        }
         this.timeoutPause = null;
         this.timeoutResume = null;
         this.lastPause = null;
@@ -3216,7 +4447,7 @@ import { TLPolicy } from './policy.mjs';
         this.provisionalResume = false;
         saveRunning(this, false);
         this.reason = reason;
-        this.releaseLease();
+        if (!features.towerRun || !this.towerMode(roleTag(this))) this.releaseLease();
         this.log(reason, 'warning');
       }
       pauseForTimeout(reason) {
@@ -3253,7 +4484,8 @@ import { TLPolicy } from './policy.mjs';
       }
       responseTimeout(now = Date.now()) {
         const role = this.bridge?.sessionRoleId || roleTag(this),
-          base = Math.max(this.prefs.requestTimeoutMs, now < this.bridge?.sessionGraceUntil ? GRACE_TIMEOUT_MS : 0);
+          base = Math.min(P.MAX_TIMER_MS, Math.max(this.prefs.requestTimeoutMs,
+            now < this.bridge?.sessionGraceUntil ? GRACE_TIMEOUT_MS : 0));
         if ((this.adaptiveTimeoutRole || 0) !== role) this.loadAdaptiveTimeout(role, now);
         if (this.adaptiveTimeout && now >= this.adaptiveTimeout.until) {
           const previous = this.adaptiveTimeout.ms;
@@ -3261,7 +4493,7 @@ import { TLPolicy } from './policy.mjs';
           if (previous > base && !this.adaptiveTimeout)
             this.log('服务器回应恢复正常，等待时间恢复为 ' + base / 1000 + ' 秒');
         }
-        return Math.max(base, this.adaptiveTimeout?.ms || 0);
+        return Math.min(P.MAX_TIMER_MS, Math.max(base, this.adaptiveTimeout?.ms || 0));
       }
       responseTimeoutEvents() {
         // Keep each waiter so a late reply clears only its own timeout. Count bursts by send time, even if deadlines differ.
@@ -3319,14 +4551,14 @@ import { TLPolicy } from './policy.mjs';
         this.paint();
         return stopped;
       }
-      updateConfig(value, { preserveData = false, roleId = this.roleId || this.roleHint || 0 } = {}) {
+      updateConfig(value, { preserveData = false, deferLogPrune = false, roleId = this.roleId || this.roleHint || 0 } = {}) {
         const next = P.config(value), changed = next.roleConfig !== this.prefs.roleConfig;
         if (!changed) next.roleConfig = readStorage(CONFIG, {})?.roleConfig === 'per-role' ? 'per-role' : 'shared';
         this.configRole = next.roleConfig === 'per-role' ? roleId : 0;
         if (changed && this.configRole) saveConfig(next, 0);
         saveConfig(next, this.configRole);
         if (changed && next.roleConfig === 'shared') clearRoleConfigs();
-        applyConfig(this, next, preserveData);
+        applyConfig(this, next, preserveData, deferLogPrune);
         this.log('策略配置已保存');
         return copy(this.prefs);
       }
@@ -3503,6 +4735,7 @@ import { TLPolicy } from './policy.mjs';
             attempts: ledger?.arena.attempts ?? 0, liked: s.arena.board.liked,
             reward: s.arena.board.reward } : null,
           rings: P.ringsStatus(s, this.prefs, this.ringsDaily(s?.rings, roleId)),
+          ...(features.towerRun && { tower: this.towerStatus(s, battle) }),
           invasion: P.invasionStatus(s, this.prefs, ledger?.invasion, Date.now()),
           hidden: s?.trial?.weapon ? { level: s.trial.level, quality: s.trial.weapon.quality,
             sand: s.trial.balances?.sand, jade: s.trial.balances?.jade,
@@ -3520,8 +4753,284 @@ import { TLPolicy } from './policy.mjs';
           version: '2.1.0',
         };
       }
+      towerReason(s, checkFee = true, battleSnapshot = undefined, resume = false) {
+        const battle = s && (battleSnapshot !== undefined ? battleSnapshot : this.bridge.battle?.());
+        const mode = this.towerMode(s?.role?.id);
+        return P.towerStartReason(s, {
+          enabled: this.enabled && !resume,
+          ready: !this.reloading && this.bridge.connected && this.bridge.sessionReady,
+          active: !resume && mode && !this.towerAdoptable(s, mode),
+          manual: this.busy || this.profileRun || this.towerWork || this.bridge.waiter || this.bridge.manualResponse ||
+            this.bridge.queryWaiters?.size || s?.manualBusy,
+          party: P.array(battle?.party).length || s?.party?.id || s?.partyId || s?.role?.partyId,
+          activity: this.activity || s?.activity,
+          arenaPending: this.arenaPending,
+          invasionVisit: this.invasionVisit,
+        }, checkFee) || (this.arenaPending ? '比武进行中' : this.invasionVisit ? '宵小入侵进行中' : '');
+      }
+      towerExclusiveReason(s, battleSnapshot = undefined) {
+        const battle = s && (battleSnapshot !== undefined ? battleSnapshot : this.bridge.battle?.());
+        return P.towerExclusiveReason(s, {
+          party: P.array(battle?.party).length || s?.party?.id || s?.partyId || s?.role?.partyId,
+          activity: this.activity || s?.activity,
+          arenaPending: this.arenaPending,
+          invasionVisit: this.invasionVisit,
+        });
+      }
+      towerStatus(s, battleSnapshot) {
+        if (!features.towerRun) return null;
+        if (s === undefined) s = this.bridge.towerState ? this.bridge.towerState() : this.bridge.state();
+        const mode = this.towerMode(s?.role?.id), run = s?.trial?.run;
+        const floor = P.num(run?.floor ?? mode?.floor);
+        const cleared = run?.floor != null && run.startFloor != null
+          ? Math.max(0, P.num(run.floor) - P.num(run.startFloor))
+          : P.num(mode?.cleared);
+        const phase = mode && !mode.stopped && this.towerStopRequested(mode) ? 'restorePending' : mode?.phase;
+        const restoring = phase === 'restore' || phase === 'restorePending';
+        const resumable = this.towerResumable(s, mode);
+        const adoptable = this.towerAdoptable(s, mode);
+        const reason = this.towerReason(s, !resumable, battleSnapshot, resumable);
+        const text = phase === 'floors' ? `浮屠：第 ${floor} 层 · 已通 ${cleared} 层 · 预约技能中` :
+          restoring && mode.restoreBlocked && mode.restoreBlockReason ? '浮屠：' + safeMessage(mode.restoreBlockReason) :
+          phase === 'restore' ? '浮屠：换回原装备' : resumable ?
+            `浮屠：已停止，本轮未结束（第 ${floor} 层）。可继续浮屠，或手动打完/认负后自动换回原装备` :
+          phase === 'restorePending' ? '浮屠：等待离塔后恢复装备' :
+            phase === 'gear' ? '浮屠：换上浮屠方案' : phase === 'enter' ? '浮屠：等待进入试炼' : mode ? '浮屠：准备中' : '';
+        const statusReason = restoring && (!resumable && !adoptable || !reason) ? text : reason;
+        return { active: !!mode, phase: phase || '', canStart: !reason,
+          canStop: !!mode && !restoring, reason: statusReason, text, floor, cleared,
+          ...(resumable && { canResume: true }), ...(adoptable && { canAdopt: true }) };
+      }
+      towerStoppedRunId(mode) {
+        return Object.hasOwn(mode, 'stoppedRunId') ? mode.stoppedRunId : mode.runId ?? mode.adoptRunId ?? null;
+      }
+      towerResumable(s, mode) {
+        if (!mode || mode.ended || P.num(s?.role?.mapId) !== P.TOWER_MAP_ID ||
+            !(mode.stopped ? mode.phase === 'restorePending' : this.towerStopRequested(mode))) return false;
+        const stoppedRunId = this.towerStoppedRunId(mode), run = s.trial?.run;
+        return stoppedRunId != null && (!Object.hasOwn(s.trial || {}, 'run') ||
+          String(run?.runId ?? run?.id ?? null) === String(stoppedRunId));
+      }
+      towerAdoptable(s, mode) {
+        if (!mode || !(mode.stopped || this.towerStopRequested(mode))) return false;
+        const runId = s.trial?.run?.runId ?? s.trial?.run?.id;
+        return runId != null && String(runId) !== String(this.towerStoppedRunId(mode));
+      }
+      towerQuote(s) {
+        const roleId = P.num(s.role.id), run = s.trial.run;
+        this.ensureGearState(roleId);
+        const loadout = run ? null : P.towerLoadout(this.autoLockContext(s), this.prefs, this.gearProfile.loadouts.tower);
+        return { roleId, floor: P.num(run?.startFloor ?? s.trial.startFloor), fee: run ? 0 : P.num(s.trial.entryFee),
+          money: P.num(s.role.money), revision: s.trial.revision, adopt: !!run, runId: run?.runId ?? run?.id ?? null,
+          target: loadout?.available ? loadout.ids : null, changes: loadout?.changes ?? 0, partial: !!loadout?.partial,
+          worn: P.pieceIds(P.profilePieces(s)), previousSettlement: s.trial.lastSettlement?.runId ?? null };
+      }
+      async previewTower() {
+        if (!features.towerRun) return { ok: false, message: TOWER_DISABLED_MESSAGE };
+        let s = this.bridge.state();
+        const mode = this.towerMode(s?.role?.id);
+        if (this.towerResumable(s, mode)) {
+          const reason = this.towerReason(s, false, undefined, true);
+          if (reason) return { ok: false, message: reason };
+          const quote = { resume: true, roleId: mode.roleId, fee: 0,
+            runId: this.towerStoppedRunId(mode),
+            resumeGeneration: mode.generation ?? mode.startedAt };
+          return { ok: true, message: '', data: { quote, lines: [] } };
+        }
+        const reason = this.towerReason(s, false);
+        if (reason) return { ok: false, message: reason };
+        if (!s.trial || !Object.hasOwn(s.trial, 'run') || !Number.isFinite(s.trial.at) || Date.now() - s.trial.at >= TOWER_STATUS_MS) {
+          const roleId = s.role.id;
+          try { await this.towerRequest(this.towerCommand(s, 'status')); }
+          catch (error) { return { ok: false, message: '读取浮屠状态失败：' + safeMessage(error.message) }; }
+          s = this.bridge.state();
+          if (s?.role?.id !== roleId) return { ok: false, message: '角色已变化，请重新打开浮屠' };
+        }
+        const refusal = this.towerReason(s);
+        if (refusal) return { ok: false, message: refusal };
+        if (!s.trial || !Object.hasOwn(s.trial, 'run') || P.towerInside(s) && !s.trial.run ||
+            !s.trial.run && (!P.towerFeeKnown(s) || s.trial.revision == null))
+          return { ok: false, message: '浮屠状态或门票数据无法确认' };
+        const quote = { ...this.towerQuote(s), confirmationId: requestId() };
+        if (!Number.isSafeInteger(quote.floor) || quote.floor < 1) return { ok: false, message: '浮屠起始层数据无法确认' };
+        const gear = quote.adopt ? '已在浮屠中，沿用当前装备' : !quote.target ? '浮屠方案数据不足，使用当前装备' :
+          quote.changes ? `浮屠方案：更换 ${quote.changes} 件` : '浮屠方案与当前装备相同';
+        const lines = [`起始层：第 ${quote.floor} 层`, quote.adopt ? '门票：已进入，无需再次支付' : `门票：${P.coins(quote.fee)}（失败不退）`,
+          `当前铜钱：${P.coins(quote.money)}`, `支付后剩余：${P.coins(quote.money - quote.fee)}`, gear];
+        return { ok: true, message: '', data: { quote, lines } };
+      }
+      async startTower(quote) {
+        if (!features.towerRun) return { ok: false, message: TOWER_DISABLED_MESSAGE };
+        if (this.towerStarting) return { ok: false, message: '正在确认浮屠状态' };
+        if (quote?.resume === true) return this.resumeTower(quote);
+        let s = this.bridge.state();
+        const reason = this.towerReason(s, false);
+        if (reason) return { ok: false, message: reason };
+        const roleId = P.num(s.role.id);
+        const previous = this.towerMode(roleId);
+        if (previous && (!quote?.adopt || !this.towerAdoptable(s, previous)))
+          return { ok: false, message: '当前浮屠已变化，请重新确认' };
+        if (quote?.roleId !== roleId || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(quote.confirmationId))
+          return { ok: false, message: '浮屠状态已变化，请重新确认' };
+        this.setRole(roleId);
+        if (!this.acquireLease()) return { ok: false, message: '此角色已在另一标签页托管' };
+        this.towerStarting = true;
+        let mode;
+        try {
+          const requireLease = () => {
+            if (!this.holdsTowerLease(roleId) || this.towerMode(roleId) !== previous ||
+                P.num(this.bridge.character()?.role?.id) !== roleId)
+              throw new Error('角色或浮屠状态已变化，请重新确认');
+          };
+          const reply = await this.towerRequest(this.towerCommand(s, 'status'), null, requireLease);
+          requireLease();
+          s = this.bridge.state();
+          const refusal = this.towerReason(s);
+          if (refusal) return { ok: false, message: refusal };
+          if (!reply.data?.trial || !s.trial || !Object.hasOwn(s.trial, 'run'))
+            return { ok: false, message: '浮屠状态或门票数据无法确认' };
+          const current = this.towerQuote(s);
+          if (!Number.isSafeInteger(current.floor) || current.floor < 1 ||
+              !current.adopt && (!P.towerFeeKnown(s) || current.revision == null))
+            return { ok: false, message: '浮屠状态或门票数据无法确认' };
+          if (!Object.keys(current).every(key => JSON.stringify(quote[key]) === JSON.stringify(current[key])))
+            return { ok: false, message: '浮屠状态已变化，请重新确认' };
+          const recoveryKey = taggedKey('towerRecovery', roleId), recovery = readStorage(recoveryKey, null);
+          if (recovery?.entry) {
+            const settlement = this.towerSettlement(recovery.entry, s);
+            if (P.array(recovery.ids).length) host.storage.setItem(recoveryKey, JSON.stringify({ ...recovery, entry: null }));
+            else host.storage.removeItem(recoveryKey);
+            host.storage.flush?.();
+            if (settlement) this.log(P.towerSettlementText(recovery.entry, settlement), 'success');
+            else if (!current.adopt) this.log('浮屠：未能查明此前入塔结果', 'warning');
+          }
+          mode = { roleId, generation: requestId(), confirmationId: quote.confirmationId,
+            phase: 'prepare', startedAt: Date.now(), floor: current.floor,
+            startFloor: current.floor, quotedFee: current.fee, revision: current.revision,
+            previousSettlement: current.previousSettlement, adopt: current.adopt, adoptRunId: current.runId,
+            target: current.target, partial: current.partial, relock: [], skillQueueCount: 0 };
+          if (previous?.original) mode.original = previous.original;
+          if (previous) {
+            mode.relock = P.array(previous.relock);
+            mode.pendingLock = previous.pendingLock;
+            mode.pendingWithdrawal = previous.pendingWithdrawal;
+            mode.unidentifiedWithdrawals = previous.unidentifiedWithdrawals;
+            mode.gearPending = previous.gearPending;
+            mode.finishedBattles = this.towerNextFloor(previous, current.floor, Date.now()).finishedBattles;
+          }
+          this.persistTower(mode, !previous, previous);
+          this.towerNeedsStatus = false;
+          this.towerRestoreTownCheck = null;
+          this.towerRestoreBlockedMode = null;
+        } catch (error) {
+          return { ok: false, message: '浮屠启动失败：' + safeMessage(error.message) };
+        } finally {
+          this.towerStarting = false;
+          if (!this.enabled && !this.towerMode(roleId)) this.releaseLease();
+        }
+        this.timer?.soon?.(0);
+        this.paint();
+        return { ok: true, message: mode.adopt ? '已接管当前浮屠一轮' : '浮屠一轮已开始' };
+      }
+      async resumeTower(quote) {
+        let s = this.bridge.state();
+        const roleId = P.num(s?.role?.id), mode = this.towerMode(roleId);
+        const changed = { ok: false, message: '当前浮屠已变化，请重新确认' };
+        if (!this.towerResumable(s, mode) || quote.roleId !== roleId ||
+            String(quote.runId ?? null) !== String(this.towerStoppedRunId(mode)) ||
+            quote.resumeGeneration !== (mode.generation ?? mode.startedAt)) return changed;
+        const reason = this.towerReason(s, false, undefined, true);
+        if (reason) return { ok: false, message: reason };
+        this.setRole(roleId);
+        if (!this.acquireLease()) return { ok: false, message: '此角色已在另一标签页托管' };
+        if (this.towerMode(roleId) !== mode || this.towerWork) return changed;
+        this.towerStarting = true;
+        try {
+          if (!mode.stopped) this.applyTowerStop(mode);
+          s = await this.towerStatusRead(mode, s, null);
+          const run = s?.trial?.run, runId = run?.runId ?? run?.id;
+          if (!run || !this.towerCanDispatch(mode) || !this.towerResumable(s, mode) ||
+              String(runId) !== String(quote.runId)) return changed;
+          const stopKey = taggedKey('towerStop', roleId), generation = mode.generation ?? mode.startedAt;
+          const resumed = { ...mode, ...this.towerRunProgress(mode, run), generation: requestId(), phase: 'floors',
+            stopped: false, floorProgressAt: Date.now(), retry: null, failures: {}, reservationSince: null };
+          delete resumed.stoppedRunId;
+          delete resumed.entryCheckBy;
+          delete resumed.entryUnresolved;
+          delete resumed.autoWait;
+          delete resumed.restoreBy;
+          delete resumed.restoreBlocked;
+          this.persistTower(resumed, false, mode);
+          this.towerNeedsStatus = false;
+          this.towerRestoreTownCheck = null;
+          this.towerRestoreBlockedMode = null;
+          if (readStorage(stopKey, null) === generation) {
+            host.storage.removeItem(stopKey);
+            host.storage.flush?.();
+          }
+          this.timer?.soon?.(0);
+          this.paint();
+          return { ok: true, message: '已继续本轮浮屠自动挑战' };
+        } catch (error) {
+          return { ok: false, message: '继续浮屠失败：' + safeMessage(error.message) };
+        } finally {
+          this.towerStarting = false;
+        }
+      }
+      applyTowerStop(mode) {
+        mode.stoppedRunId = mode.runId ?? mode.adoptRunId ?? null;
+        mode.stopped = true;
+        this.towerProgress(mode, 'restorePending');
+        this.log('浮屠：已停止自动挑战');
+        this.timer?.soon?.(0);
+        this.persistTower(mode);
+      }
+      stopTower() {
+        if (!features.towerRun) return { ok: false, message: TOWER_DISABLED_MESSAGE };
+        const roleId = P.num(this.bridge.character?.()?.role?.id) || roleTag(this), mode = this.towerMode(roleId);
+        if (!mode) return { ok: false, message: '没有正在运行的浮屠一轮' };
+        if (!mode.stopped && mode.phase !== 'restore' && mode.phase !== 'restorePending') {
+          try {
+            if (storageBlocked) throw new Error('无法保存浮屠停止状态');
+            host.storage.setItem(taggedKey('towerStop', mode.roleId), JSON.stringify(mode.generation ?? mode.startedAt));
+            host.storage.flush?.();
+            if (!this.towerStopRequested(mode)) throw new Error('无法确认浮屠停止状态');
+            if (this.holdsTowerLease(mode.roleId) && this.towerMode(mode.roleId) === mode) this.applyTowerStop(mode);
+            this.timer?.soon?.(0);
+          } catch (error) { return { ok: false, message: '保存浮屠停止状态失败：' + safeMessage(error.message) }; }
+        }
+        this.paint();
+        return { ok: true, message: '已停止自动挑战' };
+      }
+      sameTowerBattle(previous, data) {
+        if (previous?.battleId != null && data?.battleId != null)
+          return String(previous.battleId) === String(data.battleId);
+        return previous?.sessionId != null && data?.sessionId != null &&
+          String(previous.sessionId) === String(data.sessionId);
+      }
+      towerFrameMatches(tower, data, role) {
+        if (tower.phase !== 'floors' || tower.stopped || this.towerNeedsStatus ||
+            P.num(data?.mapId ?? data?.combatProgress?.mapId ?? role?.mapId) !== P.TOWER_MAP_ID) return false;
+        const trial = this.bridge.cache.trial?.trial, run = trial?.run, runId = run?.runId ?? run?.id;
+        const floor = P.num(run?.floor ?? trial?.floor?.number);
+        if (!run || floor !== tower.floor || runId != null && tower.runId != null &&
+            String(runId) !== String(tower.runId)) return false;
+        const challenge = tower.challenge?.floor === floor ? tower.challenge : null;
+        const pinned = challenge?.battleId != null || challenge?.sessionId != null;
+        if (pinned && !this.sameTowerBattle(challenge, data)) return false;
+        const finished = P.array(tower.finishedBattles);
+        if (finished.length && (data?.battleId == null && data?.sessionId == null ||
+            finished.some(battle => this.sameTowerBattle(battle, data)))) return false;
+        if (data?.stage !== 'running') return pinned;
+        return !!(run.fighting || challenge?.started || challenge?.sentAt != null && challenge.dispatched !== false);
+      }
+      towerRestoreYields(mode, role) {
+        return !!mode.restoreBlocked && this.towerRestoreBlockedMode === mode &&
+          !P.towerInside({ role, trial: this.bridge.cache.trial?.trial });
+      }
       // At most one 预约 a second, while the autopilot runs; the next state shows whether the queue took it.
-      queueSkill(data, now = Date.now()) {
+      queueSkill(data, now = Date.now(), frameValidated = false) {
+        if (features.towerRun) return this.queueTowerSkill(data, now, frameValidated);
         if (this.reloading || !this.enabled || now - (this.queuedSkillAt || 0) < 1000) return;
         const character = this.bridge.character?.();
         if (this.prefs.roleConfig === 'per-role') {
@@ -3533,8 +5042,128 @@ import { TLPolicy } from './policy.mjs';
         const id = P.queueChoice(data, character?.characterSkills);
         if (id && this.bridge.sendManual('COMBAT_QUEUE_SKILL', { skillId: id })) this.queuedSkillAt = now;
       }
+      queueTowerSkill(data, now, frameValidated) {
+        if (this.reloading || now - (this.queuedSkillAt ?? -Infinity) < 1000) return;
+        const character = this.bridge.character?.();
+        const role = character?.role;
+        let tower = this.towerMode(role?.id);
+        if (tower && this.towerRestoreYields(tower, role) &&
+            P.num(data?.mapId ?? data?.combatProgress?.mapId) !== P.TOWER_MAP_ID) tower = null;
+        if (tower ? !this.towerFrameMatches(tower, data, role) : !this.enabled) return;
+        if (!frameValidated && P.num(role?.id) && !this.ownedCombatFrame(data, role, !!tower, tower?.floor)) return;
+        if (this.prefs.roleConfig === 'per-role') {
+          const role = P.num(character?.role?.id);
+          if (!Number.isSafeInteger(role) || role <= 0) return;
+          if (this.configRole !== role || this.provisionalResume) observeRole(this, role);
+        }
+        if (!tower && (!this.enabled || !this.prefs.battle.queueSkills)) return;
+        const id = P.queueChoice(data, character?.characterSkills);
+        if (!id) return;
+        if (tower && !this.towerCanDispatch(tower)) return;
+        if (!this.bridge.sendManual('COMBAT_QUEUE_SKILL', { skillId: id })) return;
+        this.queuedSkillAt = now;
+        if (tower) {
+          tower.skillQueueCount = P.num(tower.skillQueueCount) + 1;
+          this.saveTower(tower);
+        }
+      }
+      ownedCombatFrame(data, role, tower = true, floor) {
+        if (!data || typeof data !== 'object' || !role?.id) return false;
+        const roleId = P.num(role.id), memberList = P.array(data.partyMembers),
+          explicitRoleIds = [data.roleId, data.player?.roleId, data.roleInfo?.role?.id];
+        if (explicitRoleIds.some((id) => id != null && String(id) !== String(role.id)) ||
+            memberList.length && !memberList.some((member) => String(member?.roleId) === String(role.id))) return false;
+        if (!tower) return true;
+        const mapId = P.num(data.mapId ?? data.combatProgress?.mapId ?? role.mapId);
+        if (data.mapId != null && P.num(role.mapId) && mapId !== P.num(role.mapId)) return false;
+
+        const current = this.bridge.battleFrame?.();
+        if (current === null || current && (String(current.sessionId) !== String(data.sessionId) ||
+            data.sequence != null && Number(current.sequence) !== Number(data.sequence))) return false;
+
+        const frames = this.combatFrames ||= new Map(), previous = frames.get(roleId),
+          sequence = data.sequence == null ? NaN : Number(data.sequence),
+          serverTime = data.serverTime == null ? NaN : Number(data.serverTime);
+        if (previous && Number.isFinite(serverTime) && Number.isFinite(previous.serverTime) &&
+            serverTime < previous.serverTime) return false;
+        const sameBattle = this.sameTowerBattle(previous, data) ||
+          previous?.sessionId == null && data.sessionId == null && previous?.battleId == null && data.battleId == null;
+        if (sameBattle && Number.isFinite(sequence) &&
+            Number.isFinite(previous?.sequence) && sequence <= previous.sequence) return false;
+        const progress = floor == null ? null : [data.stage, data.combatProgress?.defeated,
+          ...P.array(data.monsterSlots).map(monster => monster?.currentHp)].join(':');
+        const at = Date.now(), progressed = !sameBattle || previous?.floor !== floor || previous?.progress !== progress;
+        frames.set(roleId, {
+          battleId: data.battleId ?? null,
+          sessionId: data.sessionId ?? null,
+          sequence: Number.isFinite(sequence) ? sequence : null,
+          serverTime: Number.isFinite(serverTime) ? serverTime : null,
+          mapId,
+          stage: data.stage,
+          at, floor, progress, progressed, progressAt: progressed ? at : previous.progressAt,
+        });
+        return true;
+      }
+      receiveTowerPacket(type, packet) {
+        const role = this.bridge.character?.()?.role, tower = this.towerMode(role?.id);
+        const check = this.towerRestoreTownCheck;
+        if (tower && check?.mode === tower && !check.seen &&
+            (type === 'TRIAL_RESPONSE' || type === 'ENTER_MAP_RESPONSE') && (packet.success ?? packet.code === 200)) {
+          const data = packet.data, responseRole = data?.roleInfo?.role?.id ?? data?.roleId ?? packet.roleId;
+          if (responseRole == null || P.num(responseRole) === tower.roleId) {
+            if (type === 'ENTER_MAP_RESPONSE' && check.after === Infinity) this.towerRestoreTownCheck = null;
+            if (type === 'TRIAL_RESPONSE' && data?.trial && !tower.enterAttempt) {
+              this.towerNoteTownStatus(tower, this.bridge.state());
+              if (!check.seen && check.after === Infinity) this.towerRestoreTownCheck = null;
+            }
+          }
+        }
+        if (type === 'EQUIP_ITEM_RESPONSE' && packet.success) {
+          const character = this.bridge.character();
+          if (Array.isArray(character?.equipments)) this.towerProtectedEquipmentIds(character);
+        }
+        const floorMode = tower?.phase === 'floors' ? tower : null;
+        // A rejected battle must never update the frame ordering or pin the current floor.
+        if (type === 'COMBAT_STATE' && (packet.success === false ||
+            floorMode && !this.towerFrameMatches(floorMode, packet.data, role) ||
+            role?.id && !this.ownedCombatFrame(packet.data, role, !!floorMode, floorMode?.floor))) return false;
+        if (tower && (type === 'TRIAL_RESPONSE' || type === 'ENTER_GAME_RESPONSE' || type === 'ENTER_MAP_RESPONSE' ||
+            type === 'COMBAT_STATE' && tower.phase === 'prepare' && packet.data?.stage === 'idle'))
+          this.timer?.soon?.(ACTION_GAP_MS);
+        if (floorMode && type === 'COMBAT_STATE' && this.towerCanDispatch(tower)) {
+          const challenge = tower.challenge?.floor === tower.floor ? tower.challenge : null;
+          const { battleId, sessionId, stage } = packet.data, frame = this.combatFrames.get(tower.roleId);
+          const key = 'floor:' + tower.floor;
+          if (stage === 'running' && (!challenge?.started ||
+              challenge.battleId == null && battleId != null || challenge.sessionId == null && sessionId != null)) {
+            tower.challenge = { ...challenge, floor: tower.floor, started: true,
+              startedAt: challenge?.startedAt ?? frame.at, refusal: null, resend: false,
+              ...(battleId != null && { battleId }), ...(sessionId != null && { sessionId }) };
+            tower.retry = null;
+            delete tower.failures?.[key];
+            this.saveTower(tower);
+          } else if (tower.failures?.[key] && frame.progressed) {
+            delete tower.failures[key];
+            if (tower.retry?.key === key) tower.retry = null;
+            this.saveTower(tower);
+          }
+        }
+        if (tower?.phase === 'floors' && tower.challenge?.sentAt != null && !tower.challenge.started &&
+            type === 'COMBAT_ERROR' &&
+            (packet.data?.roleId == null || String(packet.data.roleId) === String(role?.id)) &&
+            (packet.data?.mapId == null || P.num(packet.data.mapId) === P.TOWER_MAP_ID)) {
+          tower.challenge.refusal = safeMessage(packet.message || '服务器拒绝挑战');
+          this.saveTower(tower);
+          this.timer?.soon?.(ACTION_GAP_MS);
+        }
+        if (tower && type === 'ENTER_GAME_RESPONSE' && packet.success) this.towerNeedsStatus = true;
+        return true;
+      }
       received(type, packet) {
-        if (type === 'COMBAT_STATE') this.queueSkill?.(packet?.data);
+        if (features.towerRun) {
+          if (!this.receiveTowerPacket(type, packet)) return;
+          if (type === 'COMBAT_STATE') this.queueSkill?.(packet?.data, Date.now(), true);
+        } else if (type === 'COMBAT_STATE') this.queueSkill?.(packet?.data);
         if (type === 'XIAOXIAO_STATE') {
           const roleId = P.num(this.bridge.character()?.role?.id);
           if (roleId && (!packet.data?.roleInfo?.role || roleId === packet.data.roleInfo.role.id)) {
@@ -3761,18 +5390,21 @@ import { TLPolicy } from './policy.mjs';
       planningPass(state, prefs, now = Date.now()) {
         const clock = this.planNow || monotonicNow, started = clock();
         try {
+          const towerPhase = features.towerRun ? this.towerMode(state?.role?.id)?.phase : null;
+          const restoringTowerGear = towerPhase === 'restorePending' || towerPhase === 'restore';
           const base = this.autoLockContext(state),
             context = prefs.trade?.enabled ? this.tradeContext(base) : {
             ...base, warehouseSuppressed: this.suppressed,
             warehouseReservations: [...this.warehouseReservationMap(P.num(state?.role?.id)).values()],
           };
           const gear = this.gearState(context, now);
-          this.reconcileAutoLockState(gear);
+          if (!restoringTowerGear) this.reconcileAutoLockState(gear);
           const s = { ...this.autoLockContext(gear),
             warehouseReservations: [...this.warehouseReservationMap(P.num(state?.role?.id)).values()] };
           const finish = (plans) => {
+            if (restoringTowerGear) plans = plans.filter(a => !gearAction(a));
             this.reconcileWarehouseNeeds(plans, P.num(state?.role?.id), now);
-            this.reconcileAutoLockMoves(plans);
+            if (!restoringTowerGear) this.reconcileAutoLockMoves(plans);
             return plans;
           };
           const onLocked = (notice) => {
@@ -4027,6 +5659,7 @@ import { TLPolicy } from './policy.mjs';
           if (!this.enabled || current?.key !== a.key || P.num(before.role.mapId) !== 6 || this.invasionVisit?.travel) return;
         }
         if (P.profileLocked(before) && (a.type === 'EQUIP_ITEM' || a.family === 'gear')) return;
+        if (features.towerRun && this.towerMode(before.role?.id) && gearAction(a)) return;
         const ringsCommand = a.type === 'RINGS_COMMAND', ringsEpoch = this.bridge.ringsEpoch;
         if (a.family === 'rings') {
           const current = P.ringsPlan({ ...before, activity: this.activity || this.arenaPending,
@@ -4079,6 +5712,10 @@ import { TLPolicy } from './policy.mjs';
           equipId: P.num(a.payload?.roleEquipId), locked: !!a.payload?.locked } : null;
         let dispatched = false;
         const beforeSend = () => {
+          if (features.towerRun) {
+            const towerRefusal = this.towerActionRefusal(a, before);
+            if (towerRefusal) throw Object.assign(new Error(towerRefusal), { code: 'TOWER_GEAR_PROTECTED' });
+          }
           dispatched = true;
           this.reservationWaits?.delete(a.autoLockMoveKey || a.key || a.type);
           if (autoLockRequest) this.autoLockInflight = autoLockRequest;
@@ -4322,6 +5959,11 @@ import { TLPolicy } from './policy.mjs';
             this.suppress(a, 15000);
             return;
           }
+          if (e.code === 'TOWER_GEAR_PROTECTED') {
+            this.log(safeMessage(e.message), 'warning');
+            this.suppress(a, 60000);
+            return;
+          }
           if (a.readOnly && e.code === 'DISCONNECTED') return;
           if (a.autoLock && e.code === 'SERVER_ERROR') {
             this.autoLockResult(a, P.num(before.role?.id), false, safeMessage(e.serverMessage || e.message));
@@ -4538,7 +6180,12 @@ import { TLPolicy } from './policy.mjs';
         if (this.adaptiveTimeout) this.responseTimeout();
         this.syncKeepAwake();
         this.ensureStats(statsRole?.id);
-        if (statsRole) this.stats?.tick(statsRole.mapId);
+        const tower = features.towerRun ? this.towerMode(id || roleTag(this)) : null;
+        let restoringTowerGear = false;
+        if (statsRole) {
+          if (tower && (P.num(statsRole.mapId) === P.TOWER_MAP_ID || tower.phase === 'floors')) this.stats?.exclude?.();
+          else this.stats?.tick(statsRole.mapId);
+        }
         const now = Date.now();
         const sampleBattle = this.mapRates || this.smartDecision ? this.sampleMaps(character, now) : null;
         const needsSocket = statsRole?.id && !this.bridge.connected;
@@ -4546,6 +6193,13 @@ import { TLPolicy } from './policy.mjs';
         if (needsSocket && !reconnectModal && now >= (this.nextSocketProbe ?? 0)) {
           this.nextSocketProbe = now + 30000;
           try { this.bridge.stores().get('online-lottery')?.query?.('open', 0); } catch {}
+        }
+        if (tower) {
+          if (this.enabled && (!this.bridge.connected || reconnectModal)) this.maybeReload(now);
+          if (!reconnectModal || this.towerStopRequested(tower))
+            await this.towerTurn(tower, now);
+          restoringTowerGear = this.towerRestoreYields(tower, statsRole);
+          if (!restoringTowerGear || !this.enabled) return;
         }
         if (!this.enabled) {
           if (this.autoLockClearIds?.length && !this.busy && this.bridge.connected && this.bridge.sessionReady &&
@@ -4636,7 +6290,7 @@ import { TLPolicy } from './policy.mjs';
           if (move) { await this.execute(move); return; }
         }
         const rings = P.RINGS_MAP_IDS.includes(P.num(s.role.mapId));
-        if (!actionBlocked) this.updateProfile(s, now);
+        if (!actionBlocked && !restoringTowerGear) this.updateProfile(s, now);
         const autoRings = this.prefs.rings?.enabled && P.num(s.role.level) >= 56;
         if (autoRings) {
           const mapId = P.num(s.role.mapId), prior = this.ringsMap, town = P.num(s.rings?.townId);
@@ -4685,7 +6339,7 @@ import { TLPolicy } from './policy.mjs';
         }
         this.watchedRingsMap = rings && !autoRings ? P.num(s.role.mapId) : null;
         if (!actionBlocked) {
-          this.updateGearCheck(s, now);
+          if (!restoringTowerGear) this.updateGearCheck(s, now);
           if (!rings && this.maybeApplyUpdate(now)) return;
         }
         // A manual run is left alone; a ring map without a run (all rewards taken, run over) is not.
@@ -4975,8 +6629,8 @@ import { TLPolicy } from './policy.mjs';
     }
     const arraySafe = (v) => (Array.isArray(v) ? v : []);
     return {
-      Stats, MapRates, statsNumber, statsDuration, requestAllowed, matchesResponse, mergeTargets, Controller, Bridge, ALLOWED, PREFIX, readStorage, writeStorage, taggedKey, readTagged, saveConfigField, day, safeMessage, createTicker, createKeepAwake, createLogStore, createPaintScheduler, scoringState, copy,
-      useHost, memoryStorage, raw, storeField, arraySafe, gameDay, day,
+      Stats, MapRates, statsNumber, statsDuration, requestAllowed, matchesResponse, mergeTargets, Controller, Bridge, ALLOWED, PREFIX, readStorage, writeStorage, taggedKey, readTagged, saveConfigField, day, safeMessage, redactImportedLogs, createTicker, createKeepAwake, createLogStore, createPaintScheduler, scoringState, copy,
+      useHost, memoryStorage, raw, storeField, arraySafe, gameDay, day, features, TOWER_DISABLED_MESSAGE,
     };
   })();
   if (typeof module !== 'undefined' && module.exports) module.exports.TLRuntime = TLRuntime;

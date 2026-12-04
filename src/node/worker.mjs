@@ -8,17 +8,23 @@ import { atomicWriteSync, fileLogStore, fileStorage, createHost } from './host.m
 import { accountPaths, acquireAccountLock, readAccounts } from './accounts.mjs';
 import { GameState, createPage } from './state.mjs';
 import { ManualActions, ResponseRegistry } from './manual-actions.mjs';
-import { buildGameView, createViewTracker } from './views.mjs';
+import { buildGameView, createViewTracker, createWorkshopView } from './views.mjs';
 import { createAutopilotView } from './autopilot-view.mjs';
 import { createViewPublisher, VIEW_SCREENS } from './view-publisher.mjs';
-import { configImportRecords, parseConfigImport, previewConfigImport,
+import { configImportChoices, configImportIsIdentical, configImportReport, configImportRecords, parseConfigImport, previewConfigImport,
   readConfigImport } from './config-import.mjs';
+import { isCliSettingEditable } from './config-settings.mjs';
+import { SETTING_CHOICES, SETTING_FIELDS } from '../core/settings.mjs';
 
 const { account, home, requireRegisteredAccount } = workerData;
+let gameConnection;
+const accountCredentials = () => [account?.password, gameConnection?.sessionToken];
+const logCredentials = () => ({ values: accountCredentials(), mask: '[已隐藏]' });
 function redact(value) {
-  const text = String(value ?? '');
-  const password = String(account?.password ?? '');
-  return password ? text.split(password).join('[已隐藏]') : text;
+  let text = String(value ?? '');
+  for (const credential of accountCredentials())
+    if (typeof credential === 'string' && credential) text = text.split(credential).join('[已隐藏]');
+  return text;
 }
 
 function publicData(value) {
@@ -30,6 +36,25 @@ function publicData(value) {
   return Object.fromEntries(Object.entries(value)
     .filter(([key]) => key !== 'password' && key !== 'sessionToken')
     .map(([key, child]) => [key, publicData(child)]));
+}
+
+function sanitizeImportedLogs(entries) {
+  return TLRuntime.redactImportedLogs(entries, logCredentials());
+}
+
+function sanitizeImportedTransferData(data) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return data;
+  return Object.fromEntries(Object.entries(data).map(([key, value]) =>
+    [key, /^log(?::|$)/.test(key) ? sanitizeImportedLogs(value) : value]));
+}
+
+function sanitizeFullImportFile(file) {
+  const source = typeof file === 'string' ? JSON.parse(file) : TLPolicy.clone(file);
+  if (!source || typeof source !== 'object' || Array.isArray(source)) return file;
+  if (source.data && typeof source.data === 'object' && !Array.isArray(source.data))
+    source.data = sanitizeImportedTransferData(source.data);
+  if (Array.isArray(source.logs)) source.logs = sanitizeImportedLogs(source.logs);
+  return source;
 }
 
 const messageOf = (error) => redact(error instanceof Error ? error.message : error);
@@ -74,7 +99,7 @@ class HeadlessController extends TLRuntime.Controller {
   log(text, level) {
     if (String(text).startsWith('计时器：')) return;
     if (this.suppressRetrySocketOpen && text === '连接已打开，等待游戏进入角色') return;
-    super.log(redact(text), level);
+    super.log(text, level);
     parentPort.postMessage({ type: 'log', entry: this.logs[0] });
   }
 
@@ -144,21 +169,108 @@ function configImportLocalData(entries) {
   return local;
 }
 
-function offlineConfigImportPreview(storagePath, { file }) {
+function readOfflineLogRows(filePath) {
+  let content = '';
+  try { content = fs.readFileSync(filePath, 'utf8'); }
+  catch (error) { if (error.code !== 'ENOENT') throw new Error('读取日志文件失败', { cause: error }); }
+  return content.split(/\r?\n/).flatMap((line) => {
+    if (!line) return [];
+    try {
+      const entry = JSON.parse(line);
+      return Number.isFinite(entry?.at) ? [entry] : [];
+    } catch { return []; }
+  });
+}
+
+function offlineConfigImportPreview({ storage: storagePath, logs: logsPath }, importOnly) {
   let saved = {};
   try { saved = JSON.parse(fs.readFileSync(storagePath, 'utf8')); }
   catch (error) { if (error.code !== 'ENOENT') throw new Error('读取存储文件失败', { cause: error }); }
   if (!saved || typeof saved !== 'object' || Array.isArray(saved)) throw new Error('存储文件内容格式错误');
   const local = configImportLocalData(Object.entries(saved));
-  return previewConfigImport(file, {
-    local, targetSite: account.site, targetRoleId: saved['tl-cli:gameRoleId'],
-  });
+  const targetRoleId = saved['tl-cli:gameRoleId'];
+  let file = importOnly.file;
+  let parsed = parseConfigImport(file);
+  if (parsed.kind === 'full' && parsed.logs.some((entry) => !entry || typeof entry !== 'object' || Array.isArray(entry)))
+    throw new Error('全量配置日志格式不对');
+  if (parsed.kind === 'full') {
+    file = sanitizeFullImportFile(file);
+    parsed = parseConfigImport(file);
+  }
+  const localLogs = readOfflineLogRows(logsPath);
+  const previewOptions = { local, targetSite: account.site, targetRoleId, localLogs, durableLogs: localLogs };
+  const initialPreview = previewConfigImport(file, previewOptions);
+  const choices = resolveConfigImportChoices(initialPreview, importOnly);
+  return previewConfigImport(file, { ...previewOptions, choices });
 }
 
 function sendConfigImportResult(value, failure) {
   parentPort.postMessage({ type: 'configImportResult', ok: !failure,
     ...(failure ? { error: messageOf(failure) } : { value: publicData(value) }) });
   parentPort.close();
+}
+
+function resolveConfigImportChoices(preview, options) {
+  if (options.choices && typeof options.choices === 'object') {
+    const choices = options.choices;
+    if (preview.sharedSettings && choices.shared === undefined && !choices.roleSettings && Array.isArray(choices.settings) &&
+        preview.rolePreviews.some(({ role }) => choices.settings?.includes(role) || choices.settings?.includes(String(role)))) {
+      return { ...choices, shared: true };
+    }
+    return choices;
+  }
+  if (options.settingsMode) return configImportChoices(preview, {
+    settingsMode: options.settingsMode,
+    settings: options.settings,
+    records: options.records,
+  });
+  if (options.overwriteSettings) {
+    const settings = (preview.rolePreviews || []).filter((entry) => entry.settingsAvailable)
+      .map((entry) => Number(entry.role));
+    return { settings, shared: true, template: true };
+  }
+  return undefined;
+}
+
+async function offlineImportNoop(importOnly, local, targetRoleId, logStore, logsPath) {
+  let file = importOnly.file;
+  let parsed = parseConfigImport(file);
+  if (parsed.kind === 'full' && parsed.logs.some((entry) => !entry || typeof entry !== 'object' || Array.isArray(entry)))
+    throw new Error('全量配置日志格式不对');
+  if (parsed.kind === 'full') {
+    file = sanitizeFullImportFile(file);
+    parsed = parseConfigImport(file);
+  }
+  const localLogs = parsed.kind === 'full' && logStore.supported ? await logStore.read(Infinity) : [];
+  const previewOptions = { targetSite: account.site, targetRoleId, local, localLogs, durableLogs: localLogs };
+  let preview = previewConfigImport(file, {
+    ...previewOptions,
+  });
+  if (!preview.scopeMatches) return null;
+  const choices = resolveConfigImportChoices(preview, importOnly);
+  preview = previewConfigImport(file, { ...previewOptions, choices });
+  let changed = false;
+  if (parsed.kind === 'full') {
+    const merged = TLPolicy.transferMergeData(local, parsed, targetRoleId || 0, choices,
+      { durableLogs: localLogs });
+    changed = Object.entries(merged.data).some(([key, value]) =>
+      JSON.stringify(local[key]) !== JSON.stringify(value));
+    if (!changed && parsed.logs.length && logStore.supported)
+      changed = TLPolicy.logMissing(parsed.logs, localLogs).length > 0;
+  } else {
+    changed = preview.compactSettings.length > 0 &&
+      !(importOnly.settingsMode === 'keep' && !preview.compactLocalDefaults);
+  }
+  if (changed) return null;
+  const report = configImportReport(preview, choices, { settingsMode: importOnly.settingsMode || 'ui' });
+  const identical = configImportIsIdentical(preview);
+  return {
+    reloading: false,
+    changed: false,
+    identical,
+    report,
+    message: identical ? '文件与本地一致，没有改动' : '本地设置已保留',
+  };
 }
 
 async function runLocked() {
@@ -171,7 +283,7 @@ async function runLocked() {
   const paths = accountPaths(home, account.id);
   if (workerData.importOnly?.previewOnly) {
     let value, failure;
-    try { value = offlineConfigImportPreview(paths.storage, workerData.importOnly); }
+    try { value = offlineConfigImportPreview(paths, workerData.importOnly); }
     catch (error) { failure = error; }
     finally { await releaseAccountLock(); }
     sendConfigImportResult(value, failure);
@@ -185,13 +297,32 @@ async function runLocked() {
   }
   const storage = fileStorage(paths.storage, { onWarning: warnHost });
   const logStore = fileLogStore(paths.logs, { onWarning: warnHost });
-  const initialConfigImportData = configImportLocalData(Array.from({ length: storage.length }, (_, index) => {
-    const key = storage.key(index);
-    return [key, storage.getItem(key)];
-  }));
+  const transferPrefix = `${TLRuntime.PREFIX}:`;
+  const initialConfigImportData = workerData.importOnly ? configImportLocalData(
+    Array.from({ length: storage.length }, (_, index) => storage.key(index))
+      .filter((key) => key?.startsWith(transferPrefix) && TLPolicy.transferKey(key.slice(transferPrefix.length)))
+      .map((key) => [key, storage.getItem(key)]),
+  ) : null;
+  if (workerData.importOnly) {
+    const targetRoleId = Number(storage.getItem('tl-cli:gameRoleId')) || null;
+    let noOp;
+    try {
+      noOp = await offlineImportNoop(workerData.importOnly, initialConfigImportData, targetRoleId,
+        logStore, paths.logs);
+    } catch (error) {
+      await releaseAccountLock();
+      sendConfigImportResult(undefined, error);
+      return;
+    }
+    if (noOp) {
+      await releaseAccountLock();
+      sendConfigImportResult(noOp, null);
+      return;
+    }
+  }
   const connectionOptions = { url: workerData.importOnly ? undefined : testServerUrl(process.env.TL_SERVER_URL) };
   if (workerData.connectionTimings) connectionOptions.timings = workerData.connectionTimings;
-  const connection = new GameConnection(account, connectionOptions);
+  const connection = gameConnection = new GameConnection(account, connectionOptions);
   const state = new GameState();
   const page = createPage(state, connection);
   const exitCallbacks = [];
@@ -205,22 +336,24 @@ async function runLocked() {
   let reloginPromise = null;
   let resumeAfterRelogin = false, resumeAfterReconnect = false, lastOnlineEnabled = false;
 
-  const host = createHost({ storage, site: SITE_HOSTS[account.site], page,
+  const host = createHost({ storage, site: SITE_HOSTS[account.site], page, logCredentials,
     onExit: (callback) => exitCallbacks.push(callback), reload: requestReload });
   const savedGameRoleId = Number(storage.getItem('tl-cli:gameRoleId'));
   if (Number.isSafeInteger(savedGameRoleId) && savedGameRoleId > 0)
     host.session.setItem(`${TLRuntime.PREFIX}:role`, String(savedGameRoleId));
   TLRuntime.useHost(host);
   controller = new HeadlessController({ logStore });
-  state.autoSaleProtected = (item) => {
-    const character = state.character;
-    if (!character.role) return true;
+  state.autoSaleProtection = (character) => {
+    if (!character.role) return () => true;
     const roleId = TLPolicy.num(character.role.id);
     if (roleId && controller.gearRoleId !== roleId) controller.ensureGearState(roleId);
     const current = { ...character,
       artifactSkills: Array.from(character.artifactSkillConfigs?.values?.() || []),
       gearProfile: controller.gearProfile };
-    return Boolean(TLPolicy.autoLockReason(item, current, controller.prefs, controller.ledger));
+    const autoProtected = (item) => Boolean(TLPolicy.autoLockReason(item, current, controller.prefs, controller.ledger));
+    if (!TLRuntime.features.towerRun) return autoProtected;
+    const towerIds = controller.towerProtectedEquipmentSet(character);
+    return towerIds ? (item) => towerIds.has(TLPolicy.num(item?.id)) || autoProtected(item) : autoProtected;
   };
   const controllerTakeOff = controller.takeOff.bind(controller);
   controller.takeOff = async (...args) => {
@@ -281,12 +414,16 @@ async function runLocked() {
   controller.bridge.request = requestWithReservation;
   const manual = new ManualActions({ state, connection, controller, storage, responseRegistry,
     timeout: workerData.manualTimeoutMs });
+  if (TLRuntime.features.towerRun)
+    controller.bridge.manualBusy = () => manual.active || manual.lateReservations.size > 0;
   const manualTasks = new Set();
   const viewTracker = createViewTracker();
   const autopilotView = createAutopilotView(controller, logStore, {
     getConfigImport: (roleId) => readConfigImport(storage, roleId),
   });
+  const workshopView = createWorkshopView();
   const views = createViewPublisher((screen, params, now, immediate) => {
+    if (screen === 'workshop') return workshopView({ state, controller, now, params, immediate });
     const context = { state, controller, status: status(), now, params, viewTracker, immediate };
     return screen === 'autopilot' ? autopilotView(context) : buildGameView(screen, context);
   }, (message) => parentPort.postMessage({ ...message, model: publicData(message.model) }), {
@@ -407,7 +544,7 @@ async function runLocked() {
     const sale = waiter?.responseType === 'SHOP_SELL_RESPONSE';
     const lateUntil = Number(waiter?.lateUntil);
     if (error?.code !== 'RESPONSE_TIMEOUT' || !waiter || waiter.answered ||
-        (waiter.requestId != null && !sale)) return false;
+        (waiter.requestId != null && !sale && !(TLRuntime.features.towerRun && waiter.towerRequest))) return false;
     if (!Number.isFinite(lateUntil) || lateUntil <= Date.now()) return false;
     const entry = reservation.entry;
     entry.waiter = waiter;
@@ -763,6 +900,7 @@ async function runLocked() {
       reloginAt: revocation?.retryAt ?? null,
       battle: { stage, party: party.length, hpPct: percent(player?.currentHp, player?.base?.hp),
         mpPct: percent(player?.currentMp, player?.base?.mp) },
+      ...(TLRuntime.features.towerRun && { tower: controller.towerStatus() }),
       rates: hourlyRates(recent),
       version,
     };
@@ -1018,12 +1156,66 @@ async function runLocked() {
     return null;
   }
 
-  async function importConfig(file, choices, { overwriteSettings = false, sourceFileName,
-    expectedTargetRoleId } = {}) {
+  async function importLogContext() {
+    await controller.logReady;
+    const pendingBefore = [
+      ...(controller.logQueue || []),
+      ...Array.from(controller.logBatches || [], (batch) => batch.entries).flat(),
+    ];
+    let durableLogs = [];
+    if (controller.logDatabaseOn && logStore.supported) durableLogs = await logStore.read(Infinity);
+    const pendingAfter = [
+      ...(controller.logQueue || []),
+      ...Array.from(controller.logBatches || [], (batch) => batch.entries).flat(),
+    ];
+    const counts = new Map();
+    for (const rows of [durableLogs, pendingBefore, pendingAfter]) {
+      const sourceCounts = new Map();
+      for (const entry of rows) {
+        const key = JSON.stringify([entry.role, entry.at, entry.time, entry.level, entry.text]);
+        sourceCounts.set(key, (sourceCounts.get(key) || 0) + 1);
+        if (!counts.has(key)) counts.set(key, { entry, count: 0 });
+      }
+      for (const [key, count] of sourceCounts) counts.get(key).count = Math.max(counts.get(key).count, count);
+    }
+    return {
+      durableLogs,
+      localLogs: Array.from(counts.values()).flatMap(({ entry, count }) => Array(count).fill(entry)),
+    };
+  }
+
+  function fullImportLocalData(logContext) {
+    const local = workerData.importOnly ? { ...initialConfigImportData } : controller.storageSnapshot();
+    if (workerData.importOnly) {
+      for (const [key, value] of Object.entries(controller.storageSnapshot())) {
+        if (/^log(?::|$)/.test(key)) local[key] = value;
+      }
+    }
+    const role = Number(controller.roleId || controller.roleHint || 0);
+    const key = role > 0 ? `log:${role}` : 'log';
+    const cached = Array.isArray(local[key]) ? local[key] : [];
+    const localOnly = TLPolicy.logMissing(controller.logs || [], logContext?.durableLogs || []);
+    const additions = TLPolicy.logMissing(localOnly, cached);
+    if (additions.length) local[key] = [...additions, ...cached].slice(0, 500);
+    return local;
+  }
+
+  function roleImportProvenanceKeys() {
+    const prefix = 'tl-cli:configImport:';
+    return Array.from({ length: storage.length }, (_, index) => storage.key(index))
+      .filter((key) => key?.startsWith(prefix) && /^\d+$/.test(key.slice(prefix.length)));
+  }
+
+  async function importConfig(file, choices, { overwriteSettings = false, settingsMode, settings, records,
+    sourceFileName, expectedTargetRoleId } = {}) {
     if (file === undefined) throw new Error('缺少配置文件');
-    const parsed = parseConfigImport(file);
+    let parsed = parseConfigImport(file);
     if (parsed.kind === 'full' && parsed.logs.some((entry) => !entry || typeof entry !== 'object' || Array.isArray(entry)))
       throw new Error('全量配置日志格式不对');
+    if (parsed.kind === 'full') {
+      file = sanitizeFullImportFile(file);
+      parsed = parseConfigImport(file);
+    }
     const actualTargetRole = targetGameRoleId();
     const expectedRole = Number(expectedTargetRoleId);
     if (Number.isSafeInteger(expectedRole) && expectedRole > 0 && actualTargetRole !== expectedRole)
@@ -1032,56 +1224,104 @@ async function runLocked() {
       throw new Error('目标账号按角色保存策略，请先加载游戏角色后再导入精简配置');
     if (parsed.kind === 'full') {
       const role = actualTargetRole;
-      controller.reloading = true;
-      let targetSettingsAvailable;
+      const createPlan = (local, { durableLogs }) => {
+        const importedLogs = controller.logDatabaseOn && logStore.supported
+          ? TLPolicy.logMissing(parsed.logs, durableLogs) : [];
+        const previewOptions = {
+          targetSite: account.site, targetRoleId: role, local, durableLogs, missingDatabaseLogs: importedLogs,
+        };
+        const initialPreview = previewConfigImport(file, previewOptions);
+        const choicesForPlan = resolveConfigImportChoices(initialPreview, {
+          choices, settingsMode, settings, records, overwriteSettings,
+        });
+        const preview = previewConfigImport(file, { ...previewOptions, choices: choicesForPlan });
+        const merged = TLPolicy.transferMergeData(local, parsed, role || 0, choicesForPlan, { durableLogs });
+        const changedData = Object.entries(merged.data).filter(([key, value]) => TLPolicy.transferKey(key) &&
+          JSON.stringify(local[key]) !== JSON.stringify(value));
+        const changedSettingKeys = changedData.map(([key]) => key)
+          .filter((key) => /^config(?::|$)/.test(key));
+        const importedRoleIds = changedSettingKeys.map((key) => {
+          const match = /^config:(\d+)$/.exec(key);
+          return match ? Number(match[1]) : null;
+        }).filter(Boolean);
+        const changedGlobalSettings = changedSettingKeys.includes('config');
+        const sharedSettingsImported = changedGlobalSettings && merged.scope.after === 'shared';
+        const importRecords = configImportRecords(parsed, sourceFileName, { roleIds: importedRoleIds });
+        if (sharedSettingsImported || changedGlobalSettings && preview.template?.stored)
+          importRecords.push(...configImportRecords(parsed, sourceFileName, { roleIds: [], all: true }));
+        return { choices: choicesForPlan, preview, merged, changedData, changedSettingKeys,
+          sharedSettingsImported, importRecords, importedLogs, changed: changedData.length > 0 || importedLogs.length > 0 };
+      };
+      let transferImportStarted = false, transferImportCommitted = false;
       try {
         await verifyPersistence();
+        controller.reloading = true;
+        await controller.logReady;
         for (const callback of exitCallbacks) callback();
-        const local = workerData.importOnly ? initialConfigImportData : controller.storageSnapshot();
-        const merge = TLPolicy.transferMerge(local, parsed, role || 0);
-        targetSettingsAvailable = role
-          ? merge.roles.some(({ current, after }) => current && after)
-          : undefined;
-        const selectedChoices = choices || (overwriteSettings
-          ? { settings: merge.roles.filter(({ after }) => after)
-            .map(({ role: roleId }) => roleId) }
-          : undefined);
-        const selectedSettings = new Set(Array.isArray(selectedChoices?.settings)
-          ? selectedChoices.settings.map(Number) : []);
-        const importedRoleIds = merge.roles.filter(({ before, after, role: roleId }) =>
-          after && (!before || selectedSettings.has(roleId))).map(({ role: roleId }) => roleId);
-        const { data } = TLPolicy.transferMergeData(local, parsed, role || 0, selectedChoices);
-        const sharedSettingsImported = importedRoleIds.length === 0 && local.config === undefined && data.config !== undefined;
-        const importRecords = importedRoleIds.length || sharedSettingsImported
-          ? configImportRecords(parsed, sourceFileName, { roleIds: importedRoleIds, all: sharedSettingsImported })
-          : [];
-        let importedLogs = [];
-        if (controller.prefs.storage.indexedDB && logStore.supported) {
-          await controller.logReady;
-          await controller.flushLogs();
-          await Promise.all(Array.from(controller.logBatches, (batch) => batch.write));
-          importedLogs = TLPolicy.logMissing(parsed.logs, await logStore.read(Infinity));
-        }
-        await controller.mergeTransferLogs(parsed.logs);
+        controller.beginTransferImport();
+        transferImportStarted = true;
         const before = controller.storageSnapshot();
-        const affected = Object.keys(data).filter(TLPolicy.transferKey);
-        const beforeImportRecords = importRecords.map(({ key }) => [key, storage.getItem(key)]);
-        const runningKeys = workerData.importOnly ? [] : [
+        await controller.flushLogs();
+        await Promise.all(Array.from(controller.logBatches, (batch) => batch.write));
+        await logStore.flush();
+        const logContext = await importLogContext();
+        const plan = createPlan(fullImportLocalData(logContext), logContext);
+        const reportFor = (value) => configImportReport(value.preview, value.choices, {
+            settingsMode: settingsMode || 'ui', settingsScope: value.merged.scope,
+          });
+        const summaryFor = (value) => value.preview.writeSummary || {
+          settings: value.changedSettingKeys.length,
+          records: value.changedData.length - value.changedSettingKeys.length,
+          logs: value.importedLogs.length,
+          scopeChanged: value.merged.scope?.before !== value.merged.scope?.after,
+        };
+        const identical = configImportIsIdentical(plan.preview);
+        if (!plan.changed) {
+          const report = reportFor(plan);
+          return { reloading: false, changed: false, identical,
+            targetSettingsAvailable: plan.preview.targetSettingsAvailable, report,
+            writeSummary: summaryFor(plan),
+            message: report.join('；') || (identical ? '文件与本地一致，没有改动' : '本地数据已保留，没有写入改动') };
+        }
+
+        const affected = plan.changedData.map(([key]) => key);
+        const staleProvenance = plan.sharedSettingsImported ? roleImportProvenanceKeys() : [];
+        const provenanceChanges = [
+          ...staleProvenance.map((key) => ({ key, remove: true })),
+          ...plan.importRecords.map(({ key, value }) => ({ key, value })),
+        ];
+        const beforeImportRecords = [...new Set(provenanceChanges.map(({ key }) => key))]
+          .map((key) => [key, storage.getItem(key)]);
+        const runningKeys = !workerData.importOnly && plan.changedData.length ? [
           ...(controller.roleId || controller.roleHint
             ? [`${TLRuntime.PREFIX}:running:${controller.roleId || controller.roleHint}`] : []),
           `${TLRuntime.PREFIX}:running`,
-        ];
+        ] : [];
         const beforeRunning = runningKeys.map((key) => [key, storage.getItem(key)]);
+        let importedLogsWritten = [];
         try {
-          for (const [key, value] of Object.entries(data)) {
-            if (TLPolicy.transferKey(key)) storage.setItem(`${TLRuntime.PREFIX}:${key}`, JSON.stringify(value));
+          if (plan.importedLogs.length) {
+            await logStore.append(plan.importedLogs);
+            importedLogsWritten = plan.importedLogs;
           }
-          for (const { key, value } of importRecords) storage.setItem(key, JSON.stringify(value));
-          if (!workerData.importOnly) {
+          for (const [key, value] of plan.changedData)
+            storage.setItem(`${TLRuntime.PREFIX}:${key}`, JSON.stringify(value));
+          for (const change of provenanceChanges) {
+            if (change.remove) storage.removeItem(change.key);
+            else storage.setItem(change.key, JSON.stringify(change.value));
+          }
+          if (runningKeys.length) {
             const running = JSON.stringify(controller.enabled);
             for (const key of runningKeys) storage.setItem(key, running);
           }
-          storage.flush();
+          if (plan.changedData.length || provenanceChanges.length) storage.flush();
+          if (plan.changedData.length) {
+            controller.commitTransferImport();
+            transferImportCommitted = true;
+          } else {
+            controller.cancelTransferImport();
+            transferImportStarted = false;
+          }
         } catch (error) {
           const rollbackFailures = [];
           const restore = (key, value) => {
@@ -1098,42 +1338,84 @@ async function runLocked() {
           }
           for (const [key, value] of [...beforeRunning, ...beforeImportRecords]) restore(key, value);
           try { storage.flush(); } catch (failure) { rollbackFailures.push(failure); }
-          if (importedLogs.length) {
-            try { await logStore.remove(importedLogs); }
+          if (importedLogsWritten.length) {
+            try { await logStore.remove(importedLogsWritten); }
             catch (failure) { rollbackFailures.push(failure); }
           }
           if (rollbackFailures.length)
             throw new Error(`配置保存失败，且回滚失败：${rollbackFailures.map(messageOf).join('；')}`, { cause: error });
           throw error;
         }
-        controller.log('已导入全量配置');
-        if (!workerData.importOnly) controller.reloadPage();
+        const report = reportFor(plan);
+        const writeSummary = summaryFor(plan);
+        if (plan.changedData.length) {
+          controller.log('已导入全量配置');
+          const auditEntry = controller.logs[0];
+          if (auditEntry && controller.logDatabaseOn && logStore.supported) {
+            controller.logQueue = controller.logQueue.filter((entry) => entry !== auditEntry);
+            try { await logStore.append([auditEntry]); } catch {}
+          }
+        }
+        if (!workerData.importOnly && plan.changedData.length) controller.reloadPage();
+        return {
+          reloading: !workerData.importOnly && plan.changedData.length > 0,
+          changed: true,
+          identical: false,
+          targetSettingsAvailable: plan.preview.targetSettingsAvailable,
+          report,
+          writeSummary,
+          message: report.join('；') || '配置已导入',
+        };
       } finally {
+        if (transferImportStarted && !transferImportCommitted) controller.cancelTransferImport();
         if (!reloadRequested && !quitting) controller.reloading = false;
       }
-      return targetSettingsAvailable === undefined
-        ? { reloading: true }
-        : { reloading: true, targetSettingsAvailable };
     }
     const currentRoleId = actualTargetRole || parsed.meta.roleId;
     if (actualTargetRole && controller.prefs.roleConfig === 'per-role' && controller.configRole !== actualTargetRole)
       controller.setRole(actualTargetRole);
-    const importRecords = configImportRecords(parsed, sourceFileName,
-      { roleIds: currentRoleId ? [currentRoleId] : [], all: !currentRoleId });
     const previousConfig = controller.prefs;
-    const beforeImportRecords = importRecords.map(({ key }) => [key, storage.getItem(key)]);
+    const compactChoices = settingsMode === 'keep' ? { ...choices, shared: false } : choices;
+    const preview = previewConfigImport(file, {
+      targetSite: account.site, targetRoleId: currentRoleId, local: controller.storageSnapshot(), choices: compactChoices,
+    });
+    const keepCustomized = settingsMode === 'keep' && !preview.compactLocalDefaults && preview.compactSettings.length > 0;
+    const report = configImportReport(preview, choices || {}, { settingsMode: settingsMode || 'ui' });
+    if (keepCustomized) {
+      return { ...previousConfig, changed: false, identical: false, report,
+        message: report.join('；') || '本地设置已保留' };
+    }
+    const changedCount = preview.compactSettings.length;
+    if (!changedCount) {
+      return { ...previousConfig, changed: false, identical: true, report: ['文件与本地一致，没有改动'],
+        message: '文件与本地一致，没有改动' };
+    }
+    const importRecords = configImportRecords(parsed, sourceFileName,
+      { roleIds: currentRoleId ? [currentRoleId] : [], all: !currentRoleId || controller.prefs.roleConfig === 'shared' });
+    const staleProvenance = controller.prefs.roleConfig === 'shared' ? roleImportProvenanceKeys() : [];
+    const provenanceChanges = [
+      ...staleProvenance.map((key) => ({ key, remove: true })),
+      ...importRecords.map(({ key, value }) => ({ key, value })),
+    ];
+    const beforeImportRecords = [...new Set(provenanceChanges.map(({ key }) => key))]
+      .map((key) => [key, storage.getItem(key)]);
     try {
-      const result = controller.updateConfig({ ...parsed.config, roleConfig: controller.prefs.roleConfig }, { roleId: currentRoleId || 0 });
-      for (const { key, value } of importRecords) storage.setItem(key, JSON.stringify(value));
+      const result = controller.updateConfig({ ...parsed.config, roleConfig: controller.prefs.roleConfig },
+        { roleId: currentRoleId || 0, deferLogPrune: true });
+      for (const change of provenanceChanges) {
+        if (change.remove) storage.removeItem(change.key);
+        else storage.setItem(change.key, JSON.stringify(change.value));
+      }
       storage.flush();
-      return result;
+      if (previousConfig.logs.keepDays !== result.logs.keepDays) await controller.pruneLogs();
+      return { ...result, changed: true, identical: false, report, message: report.join('；') || '配置已导入' };
     } catch (error) {
       for (const [key, value] of beforeImportRecords) {
         if (value === null) storage.removeItem(key);
         else storage.setItem(key, value);
       }
       try {
-        controller.updateConfig(previousConfig, { roleId: currentRoleId || 0 });
+        controller.updateConfig(previousConfig, { roleId: currentRoleId || 0, deferLogPrune: true });
         storage.flush();
       } catch {}
       throw error;
@@ -1195,6 +1477,166 @@ async function runLocked() {
     }).catch(fatal);
   }
 
+  function configValueAt(config, path) {
+    return path.split('.').reduce((value, key) => value?.[key], config);
+  }
+
+  function setConfigValueAt(config, path, value) {
+    const parts = path.split('.');
+    const leaf = parts.pop();
+    const parent = parts.reduce((value, key) => value?.[key], config);
+    if (!parent || typeof parent !== 'object' || Array.isArray(parent) || !Object.hasOwn(parent, leaf))
+      throw new Error('设置路径不存在');
+    parent[leaf] = value;
+  }
+
+  function configTransactionKeys() {
+    const keys = Array.from({ length: storage.length }, (_, index) => storage.key(index));
+    if (TLRuntime.features.towerRun) return keys;
+    return keys.filter((key) => !key?.startsWith(transferPrefix) ||
+      !/^(?:towerRun|towerStop|towerRecovery)(?::|$)/.test(key.slice(transferPrefix.length)));
+  }
+
+  function storageSnapshot() {
+    return new Map(configTransactionKeys().map((key) => [key, storage.getItem(key)]));
+  }
+
+  function restoreStorage(snapshot) {
+    const keys = new Set([...configTransactionKeys(), ...snapshot.keys()]);
+    for (const key of keys) {
+      if (snapshot.has(key)) storage.setItem(key, snapshot.get(key));
+      else storage.removeItem(key);
+    }
+  }
+
+  async function updateConfigAndFlush(next, options = {}) {
+    const previousConfig = TLPolicy.clone(controller.prefs);
+    const previousStorage = storageSnapshot();
+    try {
+      const saved = controller.updateConfig(next, { ...options, deferLogPrune: true });
+      storage.flush();
+      if (!options.preserveData && previousConfig.logs.keepDays !== saved.logs.keepDays)
+        await controller.pruneLogs();
+      return saved;
+    } catch (error) {
+      try { controller.updateConfig(previousConfig, { ...options, deferLogPrune: true }); } catch {}
+      try {
+        restoreStorage(previousStorage);
+        storage.flush();
+      } catch {}
+      throw error;
+    }
+  }
+
+  function normalizedConfigResult(requested, saved, path) {
+    const value = TLPolicy.clone(configValueAt(saved, path));
+    const adjusted = JSON.stringify(requested) !== JSON.stringify(value);
+    const trade = path === 'trade.sell' || path === 'trade.buy';
+    const message = !adjusted ? '配置已保存' : trade ? '交易规则已保存，部分字段已调整'
+      : `配置已调整为 ${Array.isArray(value) ? value.join('、') : String(value)}`;
+    return { ok: true, message, value };
+  }
+
+  function validateSettingRequest(path, args) {
+    const field = SETTING_FIELDS[path];
+    const kind = field?.valueKind;
+    if (kind === 'rule-list') {
+      if (args.value !== undefined || !args.operation || typeof args.operation !== 'object' || Array.isArray(args.operation))
+        throw new Error('交易规则需要使用规则操作保存');
+      if (!['add', 'update', 'delete'].includes(args.operation.type)) throw new Error('未知交易规则操作');
+      if (['add', 'update'].includes(args.operation.type) &&
+          (!args.operation.value || typeof args.operation.value !== 'object' || Array.isArray(args.operation.value)))
+        throw new Error('交易规则格式不对');
+      return;
+    }
+    if (args.operation !== undefined) throw new Error('该设置不接受交易规则操作');
+    const value = args.value;
+    if (kind === 'choice') {
+      const choices = field.choices || SETTING_CHOICES[path] || [];
+      if (!choices.some(([choice]) => Array.isArray(choice) ? Array.isArray(value) : typeof value === typeof choice))
+        throw new Error('该设置的选项类型无效');
+    } else if (kind === 'id-list') {
+      if (!Array.isArray(value) || value.some((id) => !Number.isSafeInteger(id) || id <= 0))
+        throw new Error('请选择有效的 ID 列表');
+    } else if (kind === 'boolean') {
+      if (typeof value !== 'boolean') throw new Error('该设置需要开关值');
+    } else if (kind === 'number') {
+      if (typeof value !== 'number' || !Number.isFinite(value)) throw new Error('该设置需要有效数字');
+    } else if (kind === 'string') {
+      if (typeof value !== 'string') throw new Error('该设置需要文本值');
+    } else if (kind === 'array') {
+      if (!Array.isArray(value)) throw new Error('该设置需要数组值');
+    } else {
+      throw new Error('该设置暂不支持修改');
+    }
+  }
+
+  async function setConfigPath(args = {}) {
+    const { path, operation } = args;
+    if (!isCliSettingEditable(path)) throw new Error('该设置在命令行版不可编辑');
+    validateSettingRequest(path, args);
+    await verifyPersistence();
+    const next = TLPolicy.clone(controller.prefs);
+    const current = configValueAt(next, path);
+    let requested;
+
+    if (SETTING_FIELDS[path]?.valueKind === 'rule-list') {
+      const rules = Array.isArray(current) ? current.slice() : [];
+      if (operation.type === 'add') {
+        if (rules.length >= 10) throw new Error('最多添加 10 条交易规则');
+        if (!operation.value || typeof operation.value !== 'object' || Array.isArray(operation.value))
+          throw new Error('交易规则格式不对');
+        rules.push({ ...operation.value, on: false });
+      } else if (operation.type === 'update' || operation.type === 'delete') {
+        const index = operation.index;
+        const existing = Number.isInteger(index) && index >= 0 ? rules[index] : null;
+        if (!existing || typeof operation.ruleId !== 'string' || operation.ruleId !== existing.id)
+          throw new Error('交易规则已变化，请重新打开后再编辑');
+        if (operation.type === 'delete') rules.splice(index, 1);
+        else {
+          if (!operation.value || typeof operation.value !== 'object' || Array.isArray(operation.value))
+            throw new Error('交易规则格式不对');
+          const changes = { ...operation.value };
+          delete changes.id;
+          rules[index] = { ...existing, ...changes, id: existing.id };
+        }
+      } else throw new Error('未知交易规则操作');
+      requested = rules;
+      setConfigValueAt(next, path, rules);
+    } else {
+      const value = args.value;
+      const choices = SETTING_FIELDS[path]?.choices || SETTING_CHOICES[path];
+      const selectedChoice = Array.isArray(choices)
+        ? choices.find(([choice]) => Array.isArray(choice) && Array.isArray(value)
+          ? JSON.stringify(choice) === JSON.stringify(value) : Object.is(choice, value)) : null;
+      if (Array.isArray(choices)) {
+        if (!selectedChoice) throw new Error('该设置的选项无效');
+        requested = selectedChoice[0];
+      } else if (SETTING_FIELDS[path]?.valueKind === 'id-list') {
+        requested = [...new Set(value)];
+      } else if (SETTING_FIELDS[path]?.valueKind === 'boolean') {
+        requested = value;
+      } else if (SETTING_FIELDS[path]?.valueKind === 'number') {
+        requested = value;
+      } else if (SETTING_FIELDS[path]?.valueKind === 'string') {
+        if (path === 'welfare.numbers' && !TLPolicy.welfareNumbers(value))
+          throw new Error('需要 3 个 1～25 的不同数字');
+        requested = value;
+      } else throw new Error('该设置暂不支持修改');
+      setConfigValueAt(next, path, requested);
+    }
+
+    const saved = await updateConfigAndFlush(next);
+    return normalizedConfigResult(requested, saved, path);
+  }
+
+  async function resetConfig() {
+    await verifyPersistence();
+    const defaults = { ...TLPolicy.clone(TLPolicy.DEFAULTS), roleConfig: controller.prefs.roleConfig };
+    const saved = await updateConfigAndFlush(defaults, { preserveData: true });
+    return { ok: true, message: '已重置配置', value: TLPolicy.clone(saved) };
+  }
+
   async function command(name, args) {
     switch (name) {
       case 'start':
@@ -1218,17 +1660,29 @@ async function runLocked() {
       case 'stopBattle': return controller.stopBattle();
       case 'clearAutoLocks': return controller.clearAutoLocks();
       case 'preview': return controller.preview();
-      case 'previewConfigImport': return previewConfigImport(args.file, {
-        targetSite: account.site, targetRoleId: targetGameRoleId(), local: controller.storageSnapshot(),
-      });
+      case 'previewConfigImport': {
+        const parsed = parseConfigImport(args.file);
+        const full = parsed.kind === 'full';
+        if (full && parsed.logs.some((entry) => !entry || typeof entry !== 'object' || Array.isArray(entry)))
+          throw new Error('全量配置日志格式不对');
+        const logs = full ? await importLogContext() : {};
+        return previewConfigImport(full ? sanitizeFullImportFile(args.file) : args.file, {
+          targetSite: account.site, targetRoleId: targetGameRoleId(),
+          local: full ? fullImportLocalData(logs) : controller.storageSnapshot(),
+          choices: args.choices, ...logs,
+        });
+      }
       case 'status': return status();
       case 'statistics': return controller.stats?.summary() ?? null;
       case 'inventory': return inventory();
       case 'getConfig': return controller.prefs;
       case 'exportConfig': return controller.exportConfig();
+      case 'setConfigPath': return setConfigPath(args);
+      case 'resetConfig': return resetConfig();
       case 'setConfig':
         if (!args.config || typeof args.config !== 'object' || Array.isArray(args.config)) throw new Error('配置格式不对');
-        return controller.updateConfig(args.config);
+        await verifyPersistence();
+        return updateConfigAndFlush(args.config);
       case 'exportFull':
         await verifyPersistence();
         controller.stats?.flush();
@@ -1238,6 +1692,7 @@ async function runLocked() {
         return controller.exportData();
       case 'importConfig': return importConfig(args.file, args.choices, {
         overwriteSettings: Boolean(args.overwriteSettings), sourceFileName: args.sourceFileName,
+        settingsMode: args.settingsMode, settings: args.settings, records: args.records,
         expectedTargetRoleId: args.expectedTargetRoleId,
       });
       default: throw new Error('未知指令：' + name);
@@ -1268,12 +1723,21 @@ async function runLocked() {
     const { id, name, args = {} } = request;
     const reply = (ok, result) => parentPort.postMessage({ type: 'reply', id, ok,
       ...(ok ? { value: publicData(result) } : { error: messageOf(result) }) });
+    const towerAction = request.type === 'action' && (name === 'previewTower' || name === 'startTower' || name === 'stopTower');
+    if (towerAction && !TLRuntime.features.towerRun) {
+      reply(true, { ok: false, message: TLRuntime.TOWER_DISABLED_MESSAGE });
+      return;
+    }
     if (quitting || reloadRequested) {
       reply(false, '工作线程即将退出');
       return;
     }
     if (request.type === 'action') {
-      const task = manual.execute(name, args ?? {})
+      const operation = towerAction
+        ? Promise.resolve().then(() => name === 'previewTower' ? controller.previewTower()
+          : name === 'startTower' ? controller.startTower(args?.quote) : controller.stopTower())
+        : manual.execute(name, args ?? {});
+      const task = operation
         .then((value) => reply(true, value), (error) => reply(false, error))
         .catch(fatal)
         .finally(() => manualTasks.delete(task));
@@ -1309,6 +1773,9 @@ async function runLocked() {
       try {
         value = await importConfig(workerData.importOnly.file, workerData.importOnly.choices, {
           overwriteSettings: Boolean(workerData.importOnly.overwriteSettings),
+          settingsMode: workerData.importOnly.settingsMode,
+          settings: workerData.importOnly.settings,
+          records: workerData.importOnly.records,
           sourceFileName: workerData.importOnly.sourceFileName,
           expectedTargetRoleId: workerData.importOnly.expectedTargetRoleId,
         });
