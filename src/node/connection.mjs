@@ -9,9 +9,13 @@ export const SITE_HOSTS = Object.freeze({
 
 const DEFAULT_TIMINGS = Object.freeze({
   primaryRetry: 3000,
+  primarySlowRetry: 10_000,
   primaryExtendedRetry: 60_000,
+  primarySlowRetryAfter: 30_000,
+  primaryExtendedRetryAfter: 300_000,
   updateRetry: 10_000,
-  primaryLimit: 100,
+  rateLimitInitialRetry: 30_000,
+  rateLimitMaxRetry: 300_000,
   primaryOpenTimeout: 15_000,
   stageResponseTimeout: 15_000,
   laneTicketTimeout: 15_000,
@@ -22,6 +26,18 @@ const DEFAULT_TIMINGS = Object.freeze({
   recoveryWatchdog: 20_000,
   noticeAckTimeout: 10_000,
 });
+
+function isLoginRateLimit(packet, state) {
+  if (!['login', 'entering', 'recovering'].includes(state) ||
+      !['RECONNECT_RESPONSE', 'LOGIN_RESPONSE', 'ENTER_GAME_RESPONSE', 'ERROR'].includes(packet.type))
+    return false;
+  return [packet.message, packet.data?.message].some((message) =>
+    typeof message === 'string' && message.includes('频繁'));
+}
+
+function jitter(delay) {
+  return Math.round(delay * (0.8 + Math.random() * 0.4));
+}
 
 function mainUrl(account, suppliedUrl) {
   if (suppliedUrl) return new URL(suppliedUrl);
@@ -141,7 +157,8 @@ export class GameConnection extends EventTarget {
     this.channels = new Map();
     this.battleReady = false;
     this.messagesReadyBefore = false;
-    this.retryAttempts = 0;
+    this.retryStartedAt = null;
+    this.rateLimitDelay = 0;
     this.stopped = true;
     this.terminal = false;
     this.recoveryPending = false;
@@ -175,7 +192,7 @@ export class GameConnection extends EventTarget {
     if (!this.stopped) return this;
     this.stopped = false;
     this.terminal = false;
-    this.retryAttempts = 0;
+    this._resetPrimaryRetry();
     this._setState('connecting', '正在连接服务器');
     this._openPrimary('login');
     return this;
@@ -193,7 +210,7 @@ export class GameConnection extends EventTarget {
     if (socket && socket.readyState < this.WebSocketImpl.CLOSING) socket.close(1000, 'relogin');
     this.stopped = false;
     this.terminal = false;
-    this.retryAttempts = 0;
+    this._resetPrimaryRetry();
     this.sessionToken = null;
     this.localRoleId = null;
     this.receivedRoleVersion = 0;
@@ -384,7 +401,7 @@ export class GameConnection extends EventTarget {
 
   _openPrimary(mode) {
     if (this.stopped || this.terminal) return;
-    const retryAttempt = this.retryAttempts > 0;
+    const retryAttempt = this.retryStartedAt !== null;
     this._clearPrimaryTimers();
     this.battleReady = false;
     this.messagesReadyBefore = false;
@@ -392,9 +409,7 @@ export class GameConnection extends EventTarget {
     this.receivedRoleVersion = 0;
     this._closeChannels();
 
-    if (this.retryAttempts >= this.timings.primaryLimit)
-      this._setState('recovering', '服务器暂时无法连接，每分钟重试', 'warning', { retryAttempt });
-    else if (!(mode === 'login' && this.retryAttempts === 0 && this.connectionState === 'connecting'))
+    if (retryAttempt || this.connectionState !== 'connecting')
       this._setState('recovering', mode === 'login' ? '正在重新登录' : '正在恢复连接', undefined,
         { retryAttempt });
 
@@ -488,6 +503,11 @@ export class GameConnection extends EventTarget {
   _receive(packet, socket, source) {
     const owningPrimary = this.primary;
     if (source === 'primary' && socket !== owningPrimary) return;
+    if (source === 'primary' && isLoginRateLimit(packet, this.connectionState)) {
+      this.rateLimitDelay ||= this.timings.rateLimitInitialRetry;
+      this._retryCurrentPrimary();
+      return;
+    }
     const rawCombatPacket = packet.type === 'COMBAT_STATE' ? packet : null;
     if (typeof packet.message === 'string') packet = { ...packet, message: this._safeMessage(packet.message) };
     if (packet.data && typeof packet.data === 'object' && typeof packet.data.message === 'string')
@@ -638,6 +658,7 @@ export class GameConnection extends EventTarget {
         this._sendOn(this.primary, 'SYSTEM_HISTORY', {});
         if (!entryMode) return;
         if (entryMode === 'reconnect') {
+          this.rateLimitDelay = 0;
           this.recoveryRoleLoaded = true;
           this._startRecoveryWatchdog();
           this._beginRecoveryWait();
@@ -655,7 +676,7 @@ export class GameConnection extends EventTarget {
           }
         }
         else {
-          this.retryAttempts = 0;
+          this._resetPrimaryRetry();
           this.recoveryPending = false;
           this.recoveryRoleLoaded = false;
           this.recoveryAccepted = false;
@@ -737,26 +758,48 @@ export class GameConnection extends EventTarget {
       return;
     }
 
-    this._schedulePrimary(this.timings.primaryRetry, this.sessionToken ? 'reconnect' : 'login');
+    this._schedulePrimaryRetry();
   }
 
-  _schedulePrimary(delay, mode, message = '连接中断，正在重试', level) {
+  _schedulePrimaryRetry(message = '连接中断，正在重试') {
+    const mode = this.sessionToken ? 'reconnect' : 'login';
+    if (this.rateLimitDelay) {
+      const delay = jitter(this.rateLimitDelay);
+      this.rateLimitDelay = Math.min(this.timings.rateLimitMaxRetry, this.rateLimitDelay * 2);
+      this._schedulePrimary(delay, mode, `服务器限制登录频率，${Math.ceil(delay / 1000)} 秒后重试`, 'warning', 'rateLimit');
+      return;
+    }
+
+    const elapsed = this.retryStartedAt === null ? 0 : Date.now() - this.retryStartedAt;
+    if (elapsed >= this.timings.primaryExtendedRetryAfter) {
+      this._schedulePrimary(jitter(this.timings.primaryExtendedRetry), mode,
+        '服务器暂时无法连接，每分钟重试', 'warning', 'extended');
+      return;
+    }
+    const delay = elapsed >= this.timings.primarySlowRetryAfter ? this.timings.primarySlowRetry : this.timings.primaryRetry;
+    this._schedulePrimary(jitter(delay), mode, message);
+  }
+
+  _schedulePrimary(delay, mode, message, level, retryKind) {
     if (this.stopped || this.terminal) return;
-    const exhausted = this.retryAttempts >= this.timings.primaryLimit;
-    const retryDelay = exhausted ? this.timings.primaryExtendedRetry : delay;
-    if (!exhausted) this.retryAttempts += 1;
-    this._setState('recovering', exhausted ? '服务器暂时无法连接，每分钟重试' : message,
-      exhausted ? 'warning' : level, { retrying: true });
+    const now = Date.now();
+    this.retryStartedAt ??= now;
     clearTimeout(this.primaryTimer);
     this.primaryTimer = setTimeout(() => {
       this.primaryTimer = null;
       this._openPrimary(mode);
-    }, retryDelay);
+    }, delay);
+    this._setState('recovering', message, level, { retrying: true, retryAt: now + delay, retryKind });
+  }
+
+  _resetPrimaryRetry() {
+    this.retryStartedAt = null;
+    this.rateLimitDelay = 0;
   }
 
   _retryAfterSocketFailure(error) {
     this.dispatchEvent(event('error', { error }));
-    this._schedulePrimary(this.timings.primaryRetry, this.sessionToken ? 'reconnect' : 'login');
+    this._schedulePrimaryRetry();
   }
 
   _authenticationFailure(message) {
@@ -780,7 +823,6 @@ export class GameConnection extends EventTarget {
 
   _retryCurrentPrimary(message) {
     if (this.stopped || this.terminal) return;
-    const retryMessage = this._safeMessage(message, '连接中断，正在重试');
     const socket = this.primary;
     this.primary = null;
     this.facade = null;
@@ -802,7 +844,7 @@ export class GameConnection extends EventTarget {
       if (socket.terminate) socket.terminate();
       else socket.close(1011, 'retry');
     }
-    this._schedulePrimary(this.timings.primaryRetry, this.sessionToken ? 'reconnect' : 'login', retryMessage);
+    this._schedulePrimaryRetry(this._safeMessage(message, '连接中断，正在重试'));
   }
 
   _fail(message) {
@@ -1028,7 +1070,7 @@ export class GameConnection extends EventTarget {
     this.recoveryAccepted = false;
     this.recoveryCombatData = null;
     this._clearRecoveryTimers();
-    this.retryAttempts = 0;
+    this._resetPrimaryRetry();
     this._setState('online', '已连接');
   }
 

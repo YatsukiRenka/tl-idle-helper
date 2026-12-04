@@ -73,6 +73,7 @@ function hourlyRates(recent) {
 class HeadlessController extends TLRuntime.Controller {
   log(text, level) {
     if (String(text).startsWith('计时器：')) return;
+    if (this.suppressRetrySocketOpen && text === '连接已打开，等待游戏进入角色') return;
     super.log(redact(text), level);
     parentPort.postMessage({ type: 'log', entry: this.logs[0] });
   }
@@ -697,7 +698,7 @@ async function runLocked() {
     releaseReducerSaleResponse(detail);
     manual.receive(detail);
   });
-  let retryStartedAt = 0, retryCount = 0, loggedExtendedRetry = false;
+  let retryStartedAt = 0, retryCount = 0, loggedExtendedRetry = false, loggedRateLimitRetry = false;
   connection.addEventListener('state', ({ detail }) => {
     const { state: next, message, level } = detail;
     if (next !== 'online') {
@@ -710,13 +711,19 @@ async function runLocked() {
       manual.clearPending('连接已断开，正在等待重连');
     }
     if (detail.retrying) {
+      controller.suppressRetrySocketOpen = true;
       if (!retryStartedAt) {
         retryStartedAt = Date.now();
         retryCount = 0;
         loggedExtendedRetry = false;
-        controller.log('连接中断，正在重试', 'warning');
+        loggedRateLimitRetry = false;
+        if (detail.retryKind !== 'rateLimit') controller.log('连接中断，正在重试', 'warning');
       }
-      if (message === '服务器暂时无法连接，每分钟重试' && !loggedExtendedRetry) {
+      if (detail.retryKind === 'rateLimit' && !loggedRateLimitRetry) {
+        loggedRateLimitRetry = true;
+        controller.log(message, 'warning');
+      }
+      if (detail.retryKind === 'extended' && !loggedExtendedRetry) {
         loggedExtendedRetry = true;
         controller.log(message, 'warning');
       }
@@ -729,11 +736,15 @@ async function runLocked() {
       retryStartedAt = 0;
       retryCount = 0;
       loggedExtendedRetry = false;
+      loggedRateLimitRetry = false;
+      controller.suppressRetrySocketOpen = false;
     }
     if (['failed', 'revoked'].includes(next)) {
       retryStartedAt = 0;
       retryCount = 0;
       loggedExtendedRetry = false;
+      loggedRateLimitRetry = false;
+      controller.suppressRetrySocketOpen = false;
     }
     const quietRecovery = detail.retrying || detail.retryAttempt || retryStartedAt > 0 || recoveredRetry;
     if (next === 'recovering' && connectionStatus.state === 'online') {
@@ -754,13 +765,14 @@ async function runLocked() {
         persistenceError = `保存账号下线状态失败：${messageOf(error)}`;
       }
     }
-    if (next !== connectionStatus.state || message !== connectionStatus.message) {
-      const displayMessage = persistenceError && next === 'revoked' ? persistenceError : message;
-      connectionStatus = { state: next, message: displayMessage };
-      if (!quietRecovery) {
-        controller.log(displayMessage, level ?? (next === 'online' ? 'success' :
-          ['recovering', 'revoked', 'failed'].includes(next) ? 'warning' : 'info'));
-      }
+    const displayMessage = persistenceError && next === 'revoked' ? persistenceError : message;
+    const connectionChanged = next !== connectionStatus.state || displayMessage !== connectionStatus.message;
+    connectionStatus = { state: next, message: displayMessage };
+    if (Number.isFinite(detail.retryAt)) connectionStatus.retryAt = detail.retryAt;
+    if (typeof detail.retryKind === 'string') connectionStatus.retryKind = detail.retryKind;
+    if (connectionChanged && !quietRecovery) {
+      controller.log(displayMessage, level ?? (next === 'online' ? 'success' :
+        ['recovering', 'revoked', 'failed'].includes(next) ? 'warning' : 'info'));
     }
     if (next === 'revoked' || next === 'failed') {
       if (controller.enabled || lastOnlineEnabled) resumeAfterRelogin = true;

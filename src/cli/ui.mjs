@@ -105,6 +105,18 @@ function getProfile(role) {
   return model.profile || model.role || model.character || model;
 }
 
+function retrySeconds(connection, now) {
+  if (connection?.state !== 'recovering' || !Number.isFinite(connection.retryAt)) return null;
+  return Math.max(0, Math.ceil((connection.retryAt - now) / 1000));
+}
+
+function connectionLabel(connection, seconds) {
+  const label = CONNECTION_LABELS[connection?.state] || '连接中';
+  if (seconds === null) return label;
+  const wait = `${seconds} 秒后重试`;
+  return connection?.retryKind === 'rateLimit' ? `服务器限制登录频率，${wait}` : `${label}，${wait}`;
+}
+
 function topBarText(role, now, width) {
   if (!role) return 'TL挂机助手 · 按 + 添加账号';
   const status = role.status || {};
@@ -121,17 +133,26 @@ function topBarText(role, now, width) {
   const copper = activeRole.moneyCopper ?? profile?.moneyCopper ?? profile?.money;
   const yuanbao = activeRole.yuanbao ?? profile?.yuanbao ?? profile?.yuanbaoAmount;
   const wallet = [copper == null ? '' : formatMoney(copper), yuanbao == null ? '' : `元宝 ${formatLargeNumber(yuanbao)}`].filter(Boolean);
-  const connection = CONNECTION_LABELS[status.connection?.state] || '连接中';
+  const seconds = retrySeconds(status.connection, now);
+  const connection = connectionLabel(status.connection, seconds);
   const automation = status.enabled && Number(status.manualUntil) > now
     ? `让行 ${Math.max(1, Math.ceil((status.manualUntil - now) / 1000))} 秒` : status.enabled ? '托管中' : '已暂停';
   const full = [...identity, place, ...wallet, connection, automation].filter(Boolean).join(' · ');
   if (displayWidth(full) <= width) return full;
 
   const compactWallet = wallet.join(' ');
-  const compactStatus = `${connection} ${automation}`;
+  const compactConnection = seconds === null ? connection : `${seconds} 秒后重试`;
+  const compactStatus = `${compactConnection} ${automation}`;
   const core = [identity.join(' '), place].filter(Boolean).join(' · ');
   const compactRight = [compactWallet, compactStatus].filter(Boolean).join(' · ');
-  if (displayWidth(compactRight) + 8 > width) return truncateDisplay(`${core} · ${compactStatus}`, width);
+  if (displayWidth(compactRight) + 8 > width) {
+    if (seconds !== null) {
+      const retryStatus = truncateDisplay(compactStatus, width);
+      const coreWidth = Math.max(0, width - displayWidth(retryStatus) - 3);
+      return coreWidth ? `${truncateDisplay(core, coreWidth)} · ${retryStatus}` : retryStatus;
+    }
+    return truncateDisplay(`${core} · ${compactStatus}`, width);
+  }
   return `${truncateDisplay(core, width - displayWidth(compactRight) - 3)} · ${compactRight}`;
 }
 
