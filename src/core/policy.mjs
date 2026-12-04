@@ -59,15 +59,21 @@
       21: 'poisonIgnoreDef',
       22: 'holyIgnoreDef',
     };
-    const STAT_KEYS = Object.keys(WEIGHTS);
+    const IGNORE_RESISTANCE_WEIGHTS = { iceIgnoreDef: 'iceAtk', fireIgnoreDef: 'fireAtk',
+      poisonIgnoreDef: 'poisonAtk', holyIgnoreDef: 'holyAtk' };
+    const STAT_KEYS = [...Object.keys(WEIGHTS), ...Object.keys(IGNORE_RESISTANCE_WEIGHTS)];
     const ENHANCE = [0, 10, 20, 30, 45, 65, 90, 120, 155, 195],
       ENHANCE_RATE = [0, 100, 90, 90, 80, 65, 50, 35, 25, 15];
     const GEM_TYPES = {
       attack: ['希望宝石', '智慧宝石', '玄微宝石', '幻冥宝石'],
       defense: ['生命宝石', '魅力宝石', '命运宝石', '天机宝石'],
     };
-    const ATTACK_SLOTS = [1, 6, 8, 7, 11],
-      DEFENSE_SLOTS = [3, 10, 2, 9, 4, 5];
+    function gemFitsSlot(gemType, slotType) {
+      const slot = num(slotType);
+      if (gemType === '胜利宝石') return [1, 4, 6, 7, 8, 11, 12, 13].includes(slot);
+      if (GEM_TYPES.attack.includes(gemType)) return [1, 6, 7, 8, 11, 12, 13].includes(slot);
+      return GEM_TYPES.defense.includes(gemType) && [2, 3, 4, 5, 9, 10, 13].includes(slot);
+    }
     const NPC = {
       petKeeper: 'npc_pet_keeper',
       arena: 'npc_biwu',
@@ -333,7 +339,7 @@
       return changes;
     }
     // Storage keys a full export carries. Equipment lock ownership and pending withdrawals belong to the local account and site.
-    const transferKey = key => !/^(?:(?:running|lastPause|reloads|adaptiveTimeout|autoLocked|warehouseNeeds)(?::|$)|lease:|(?:updates|panel|role)$|keep-awake)/.test(key);
+    const transferKey = key => !/^(?:(?:running|lastPause|reloads|adaptiveTimeout|autoLocked|warehouseNeeds|towerRun|towerStop|towerRecovery)(?::|$)|lease:|(?:updates|panel|role)$|keep-awake)/.test(key);
     const transferRoleKey = key => /^config:\d+$/.test(key);
     const transferRoleId = value => {
       if (typeof value !== 'number' && typeof value !== 'string') return 0;
@@ -949,6 +955,8 @@
       for (const name of PROFILE_IDS)
         for (const id of array(profile?.loadouts?.[name])) reasons.set(num(id), longLabel(name) + '的装备');
       for (const id of array(profile?.pending)) reasons.set(num(id), longLabel(profile.worn) + '的装备');
+      if (s.towerProtectedEquipIds?.length)
+        for (const id of array(s.towerProtectedEquipIds)) reasons.set(num(id), '浮屠原装备尚未恢复');
       return reasons;
     }
     function sellPlanFrom(s, prefs, ledger, now, onLocked) {
@@ -1114,7 +1122,8 @@
       return lookup(gemInfos, id) || array(eq?.gemInfos).find((g) => num(g?.id) === num(id));
     }
     function scoreStats(values, weights = WEIGHTS) {
-      return Object.entries(values).reduce((sum, [k, n]) => sum + num(n) * num(weights[k]), 0);
+      return Object.entries(values).reduce((sum, [k, n]) =>
+        sum + num(n) * num(weights[k] ?? weights[IGNORE_RESISTANCE_WEIGHTS[k]]), 0);
     }
     const SCORE_UNIT = 10000;
     let scoringPass = null;
@@ -1174,7 +1183,7 @@
     function characterScoreFrom(stats, state, prefs) {
       if (!array(state?.monsters).length) return null;
       const weights = gearWeights(state, prefs), ctx = combatContext(state, prefs);
-      const values = Object.fromEntries(Object.keys(WEIGHTS).map((k) => [k, num(stats?.[k])]));
+      const values = Object.fromEntries(STAT_KEYS.map((k) => [k, num(stats?.[k])]));
       if (!ctx) return scoreStats(values, weights);
       const key = wornSignature(state) + ':' + scoringKey([values, weights]);
       return scoreMemo(ctx, 'character', key, () => {
@@ -1280,7 +1289,7 @@
     function equipmentValues(items, state, ctx) {
       const old = wornBaseline(state, ctx), next = sumEquipment(items, state);
       const sets = setEffects(items, state), jade = bloodJadeSet(items), values = { ...ctx.me };
-      for (const k of Object.keys(WEIGHTS)) {
+      for (const k of STAT_KEYS) {
         // The blood jade set bonus scales the attack sum with the equipment in it; 1 keeps the old arithmetic exact.
         const [now, was] = BLOOD_JADE_SET.includes(k) ? [jade, old.jade] : [1, 1], mult = ctx.statMult[k] ?? 1;
         // The client's order (its M1, 2026-11-29): a set's 外攻 and 内攻 join the gear before the blood jade bonus and
@@ -1393,8 +1402,11 @@
         main += denominator ? atk * atk / denominator : 0;
       }
       main *= 1 + 0.005 * (la - ld);
-      for (const [element, attack, defense] of ELEMENT_STATS)
-        elem += Math.max(0, num(a[attack]) - num(d[defense])) * ELEMENT_RATE * (mult[element] ?? 1);
+      for (const [element, attack, defense, ignore] of ELEMENT_STATS) {
+        const baseResistance = num(d[defense]),
+          resistance = baseResistance - Math.min(Math.max(0, baseResistance), num(a[ignore]));
+        elem += Math.max(0, num(a[attack]) - resistance) * ELEMENT_RATE * (mult[element] ?? 1);
+      }
       result.main = main;
       result.elem = elem;
       return result;
@@ -1415,7 +1427,7 @@
     }
     const elements = ['ice', 'fire', 'poison', 'holy'];
     const MAIN_STATS = [['extAtk', 'extDef'], ['intAtk', 'intDef']],
-      ELEMENT_STATS = elements.map((e) => [e, e + 'Atk', e + 'Def']), EMPTY_MULT = {};
+      ELEMENT_STATS = elements.map((e) => [e, e + 'Atk', e + 'Def', e + 'IgnoreDef']), EMPTY_MULT = {};
     const calcType = (effect) => String(effect.calc || '').toUpperCase();
     const effectValue = (effect, level) => num(effect.base) + num(effect.grow) * (level - 1);
     function skillTargets(s, state) {
@@ -1591,7 +1603,7 @@
         cache.set(prefs, { key, ctx: shared });
         return shared;
       }
-      const me = Object.fromEntries(Object.keys(WEIGHTS).map((k) =>
+      const me = Object.fromEntries(STAT_KEYS.map((k) =>
         [k, num(state.finalAttributes[k])]));
       me.level = num(state.role?.level);
       me.weaponId = weaponId(array(state.equipments).filter((e) => !!e.isEquipped));
@@ -2047,7 +2059,19 @@
       array(s.bagItems)
         .filter((b) => materialId(b) === num(id) && materialUsable(s, b))
         .reduce((n, b) => n + integer(b.count), 0);
-    function gemUsable(s, bag) {
+    function gemUsable(bag, s) {
+      const t = bag?.itemTmpl;
+      return bagUsable(s, bag, 1, !!s) && !!t.gemType && num(t.gemLevel) >= 1 && t.gemEnabled !== false &&
+        (t.gemAttributes == null ? !!GEM_ATTR[num(t.subType)] : Object.keys(gemAttributeStats(t)).length > 0);
+    }
+    function gemSynthUsable(bag, s) {
+      return gemUsable(bag, s) && bag.itemTmpl.gemAttributes == null &&
+        Number.isInteger(num(bag.itemTmpl.gemLevel)) && num(bag.itemTmpl.gemLevel) < 6;
+    }
+    function standardGemType(type) {
+      return GEM_TYPES.attack.includes(type) || GEM_TYPES.defense.includes(type);
+    }
+    function legacyWorkshopGem(s, bag) {
       const t = bag?.itemTmpl;
       return (
         bagUsable(s, bag) &&
@@ -2055,7 +2079,7 @@
         num(t.gemLevel) <= 6 &&
         Number.isInteger(num(t.gemLevel)) &&
         !!GEM_ATTR[num(t.subType)] &&
-        GEM_TYPES.attack.concat(GEM_TYPES.defense).includes(t.gemType)
+        standardGemType(t.gemType)
       );
     }
     const gemTemplate = (s, id) => lookup(s.gemInfos, id) || bagItem(s, id)?.itemTmpl || null;
@@ -2096,6 +2120,10 @@
       if ([5052, 5053].includes(id) || !itemRange(bag.itemTmpl, '宝石')) return '';
       return fn === 4 ? 'remove' : fn === 5 ? 'polish' : '';
     }
+    function manualInlayCharm(s, bag) {
+      return charmUsable(s, bag) && num(bag.itemTmpl.functionType) === 1 &&
+        ![5058, 5059, 5069, 5060].includes(materialId(bag));
+    }
     function charmCompatible(s, bag, kind, gem) {
       const embedded =
         kind === 'remove' &&
@@ -2104,11 +2132,14 @@
           (num(gem.itemTmpl.gemLevel) >= 1 &&
             num(gem.itemTmpl.gemLevel) <= 6 &&
             !!GEM_ATTR[num(gem.itemTmpl.subType)]));
+      const usable = kind === 'synth' ? gemSynthUsable(gem, s)
+        : kind === 'inlay' ? gemUsable(gem, s) : legacyWorkshopGem(s, gem);
+      const matchesKind = kind === 'inlay' ? manualInlayCharm(s, bag) : gemCharmKind(s, bag) === kind;
       if (
-        gemCharmKind(s, bag) !== kind ||
-        !(embedded || gemUsable(s, gem)) ||
+        !matchesKind ||
+        !(embedded || usable) ||
         (kind === 'remove' && materialId(bag) === 5055 && requiresAdvancedGemRemoval(gem)) ||
-        !materialSupports(bag, '宝石', num(gem.itemTmpl.gemLevel))
+        (kind !== 'inlay' && !materialSupports(bag, '宝石', num(gem.itemTmpl.gemLevel)))
       )
         return false;
       return kind !== 'synth' || materialId(bag) === (num(gem.itemTmpl.gemLevel) <= 4 ? 5058 : 5059);
@@ -2170,9 +2201,15 @@
       const p = config(prefs), payload = a.payload || {},
         bagEquipment = (id) => array(s.equipments).find((e) => String(e.id) === String(id)),
         storedEquipment = (id) => array(s.warehouseEquips).find((e) => String(e.id) === String(id)),
-        reasons = [];
+        reasons = [], towerIds = s?.towerProtectedEquipIds,
+        marketListing = a.type === 'MARKET_COMMAND' && ['create', 'offer'].includes(payload.action),
+        towerProtected = towerIds?.length && (a.type === 'WAREHOUSE_DEPOSIT' || a.type === 'SHOP_SELL' ||
+          a.type === 'SHOP_SELL_BATCH' || a.type === 'SMITHY_SMELT_START' || marketListing)
+          ? new Set(array(towerIds).map(num)) : null;
       const add = (eq, reason, { allowAutoMove = false, protectAuto = false } = {}) => {
         if (!eq) return;
+        if (towerProtected?.has(num(eq.id)))
+          reasons.push('浮屠原装备尚未恢复，' + reason);
         const protectedByRule = protectAuto && autoLockReason(eq, s, p, ledger);
         if (protectedByRule) reasons.push('装备符合自动锁定条件：' + protectedByRule);
         else if (eq.isLocked && !(allowAutoMove && autoLockedByScript(eq, s)))
@@ -2196,7 +2233,7 @@
       if (['SMITHY_INSCRIBE', 'YANHOU_REROLL', 'YANHOU_BLOOD_JADE'].includes(a.type))
         add(bagEquipment(payload.roleEquipId), '不修改装备');
       if (a.type === 'ARTIFACT_ADVANCE') add(bagEquipment(payload.equipId), '不进阶', { protectAuto: true });
-      if (a.type === 'MARKET_COMMAND' && payload.action === 'create')
+      if (marketListing)
         for (const asset of array(payload.assets))
           if (asset?.kind === 'EQUIP') add(bagEquipment(asset.id), '不上架', { protectAuto: true });
       return reasons.length ? { ok: false, reason: reasons[0] } : null;
@@ -2217,12 +2254,11 @@
           const amounts = new Map();
           for (const id of ids) amounts.set(num(id), (amounts.get(num(id)) || 0) + 1);
           const bags = [...amounts].map(([id, count]) => ({ bag: byId(id), count }));
-          if (bags.some(({ bag, count }) => !gemUsable(s, bag) || !bagUsable(s, bag, count)))
+          if (bags.some(({ bag, count }) => !gemSynthUsable(bag, s) || !bagUsable(s, bag, count)))
             return fail('合成宝石不存在、等级不可用或数量不足');
           const first = bags[0].bag,
             t = first.itemTmpl;
           if (
-            num(t.gemLevel) >= 6 ||
             bags.some(
               ({ bag }) =>
                 materialId(bag) !== materialId(first) ||
@@ -2242,7 +2278,7 @@
         if (a.type === 'GEM_POLISH') {
           const gem = byId(payload.gemBagItemId);
           if (
-            !gemUsable(s, gem) ||
+            !legacyWorkshopGem(s, gem) ||
             !['智慧宝石', '魅力宝石'].includes(gem.itemTmpl.gemType) ||
             String(gem.itemTmpl.name || '').startsWith('纯净')
           )
@@ -2276,17 +2312,12 @@
             ? ok
             : fail('打孔材料数量、使用等级或装备适用范围不匹配');
         }
-        const types = ATTACK_SLOTS.includes(num(template(eq).slotType))
-          ? GEM_TYPES.attack
-          : DEFENSE_SLOTS.includes(num(template(eq).slotType))
-            ? GEM_TYPES.defense
-            : [];
         if (a.type === 'GEM_INLAY') {
           const gem = byId(payload.gemBagItemId);
           if (
             !holes.includes(0) ||
-            !gemUsable(s, gem) ||
-            !types.includes(gem.itemTmpl.gemType) ||
+            !gemUsable(gem, s) ||
+            !gemFitsSlot(gem.itemTmpl.gemType, template(eq).slotType) ||
             !materialSupports(gem, '装备', level)
           )
             return fail('镶嵌需要开放孔位、足够宝石及适用部位/等级');
@@ -2294,7 +2325,7 @@
           if (current.some((g) => !g) || !canInlayGemType(s, holes, gem.itemTmpl))
             return fail('已镶宝石数据不完整或与新宝石类型重复');
           const charm = byId(payload.charmBagItemId);
-          return charmCompatible(s, charm, 'inlay', gem) && materialSupports(charm, '装备', level)
+          return charmCompatible(s, charm, 'inlay', gem)
             ? ok
             : fail('镶嵌符数量、用途或适用等级不匹配');
         }
@@ -2488,10 +2519,11 @@
       );
     }
     const RINGS_MAP_IDS = [20100, 20101, 20102];
+    const TOWER_MAP_ID = 20070, TOWER_TOWN_ID = 4;
     const ASSAULT_PROFILES = {
       rings: { label: '三环', longLabel: '攻坚方案·新三环', maps: RINGS_MAP_IDS, reference: ringsTargets,
         survival: (s) => s.profileStats?.rings?.survival, waiting: '三环：等待怪物数据（56 级开放）' },
-      tower: { label: '浮屠', longLabel: '攻坚方案·无相浮屠', maps: [20070], reference: towerTargets,
+      tower: { label: '浮屠', longLabel: '攻坚方案·无相浮屠', maps: [TOWER_MAP_ID], reference: towerTargets,
         survival: () => ({ weight: 1 }), waiting: '浮屠：等待试炼数据' },
     };
     const ASSAULT_IDS = Object.keys(ASSAULT_PROFILES), PROFILE_IDS = ['farm', ...ASSAULT_IDS];
@@ -2605,6 +2637,138 @@
       return ringsPlan(s, p, daily, now, { ignoreRefresh: true })?.payload.action === 'enter' ? 'rings' : 'farm';
     }
     const gearChange = (a) => a.family === 'gear' && ['EQUIP_ITEM', 'WAREHOUSE_WITHDRAW'].includes(a.type);
+    function profileWearAction(s, eq, inBag, profile, outgoing) {
+      const off = inBag ? takeOffFirst(s, eq, outgoing?.id) : {};
+      return action(inBag ? 'EQUIP_ITEM' : 'WAREHOUSE_WITHDRAW', { roleEquipId: num(eq.id) },
+        longLabel(profile) + '：' + (inBag ? '穿戴' : '取出') + '「' + template(eq).name + '」' +
+          (off.unequipName ? '（换下「' + off.unequipName + '」）' : ''),
+        'gear', { inBattle: true, profileSwitch: profile, ...off });
+    }
+    const towerInside = (s) => !!s?.trial?.run || num(s?.role?.mapId) === TOWER_MAP_ID;
+    const towerFeeKnown = (s) => s?.trial?.entryFee != null && Number.isSafeInteger(num(s.trial.entryFee, NaN)) && num(s.trial.entryFee) >= 0;
+    const TOWER_ACTIVITY_LABELS = { zl: '珍珑棋局', camp: '伪宋军', bear: '熊林' };
+    function towerActivityName(s, activity) {
+      const mapId = num(s?.role?.mapId), mapName =
+        String(roleMap(s)?.name || s?.role?.mapName || '').trim();
+      const value = typeof activity === 'string' ? activity : activity?.name;
+      const name = typeof value === 'string' ? value.trim() : '';
+      const activityName = TOWER_ACTIVITY_LABELS[name] || name;
+      if ([20050, 20051, 20052].includes(mapId)) return mapName || activityName;
+      if (activityName) return activityName;
+      if (activity && num(activity.mapId) === mapId && mapName) return mapName;
+      return '';
+    }
+    function towerExclusiveReason(s, { party, activity, arenaPending, invasionVisit } = {}) {
+      const mapId = num(s?.role?.mapId);
+      if (s?.rings?.run || RINGS_MAP_IDS.includes(mapId)) return '新三环进行中';
+      if (s?.arenaMatch?.active || arenaPending) return '比武进行中';
+      if (s?.qinhuang?.myParty) return '秦皇地宫队伍进行中，请先离队';
+      if (party || s?.party?.id || s?.partyId || s?.role?.partyId) return '队伍进行中，请先离队';
+      const mapName = towerActivityName(s, activity);
+      if (mapName) return mapName + '进行中';
+      const invasion = invasionVisit || s?.invasionVisit;
+      if ([20050, 20051, 20052].includes(mapId))
+        return num(invasion?.mapId) === mapId ? '宵小入侵进行中' : '活动战斗进行中';
+      if (invasion) return '宵小入侵进行中';
+      if (activity) return '活动进行中';
+      return '';
+    }
+    function towerStartReason(s, context = {}, checkFee = true) {
+      const { enabled, ready, active, manual } = context;
+      if (active) return '浮屠一轮正在进行';
+      if (enabled) return '托管运行中，暂停后可用';
+      if (!ready || !s?.role?.id) return '角色未在线或数据尚未加载';
+      if (num(s.role.level) < 50) return '等级不足 50';
+      const exclusive = towerExclusiveReason(s, context);
+      if (exclusive) return exclusive;
+      if (manual) return '有手动操作尚未完成';
+      if (checkFee && !towerInside(s) && towerFeeKnown(s) && num(s.role.money) < num(s.trial.entryFee))
+        return '铜钱不足（需 ' + coins(s.trial.entryFee) + '）';
+      return '';
+    }
+    const profilePieces = (s) => array(s?.equipments).filter((e) => e.isEquipped && num(template(e).slotType) !== 12);
+    const pieceIds = (pieces) => pieces.map((e) => num(e.id));
+    const canMoveProfilePiece = (e, s) => !e.isLocked || autoLockedByScript(e, s);
+    function towerLoadout(s, p, saved) {
+      const original = profilePieces(s), currentIds = pieceIds(original), bag = array(s.equipments);
+      const eligible = (e) => profileWearable(e, s, p) && num(template(e).slotType) > 0 && canMoveProfilePiece(e, s);
+      const pool = bag.filter(eligible).concat(p.gear.fromWarehouse
+        ? array(s.warehouseEquips).filter((e) => !e.isLocked && eligible(e)) : []);
+      let worn = original;
+      const presets = array(saved).map(num);
+      for (const id of presets) {
+        if (worn.some((e) => num(e.id) === id)) continue;
+        const eq = pool.find((e) => num(e.id) === id),
+          option = eq && gearOptions(eq, worn, s).find(({ replaced }) => !replaced || !presets.includes(num(replaced.id)));
+        if (option) worn = option.rest.concat(eq);
+      }
+      const usefulPreset = worn.some((eq) => presets.includes(num(eq.id)));
+      const view = profileView(s, p, 'tower'), ctx = !usefulPreset && assaultAvailable(s, p, 'tower') && combatContext(view.state, view.prefs);
+      if (ctx) {
+        const candidates = pool.filter((e) => !e.isEquipped);
+        for (let step = 0; step < 15 && candidates.length; step++) {
+          const base = combatValue(equipmentValues(worn, view.state, ctx), ctx);
+          let best = null, score = base;
+          for (const eq of candidates) {
+            if (worn.includes(eq)) continue;
+            for (const { rest } of gearOptions(eq, worn, s)) {
+              const next = rest.concat(eq), nextScore = combatValue(equipmentValues(next, view.state, ctx), ctx);
+              if (nextScore > score && (base <= 0 || nextScore >= base * (1 + p.gear.minGainPercent / 100))) {
+                best = next;
+                score = nextScore;
+              }
+            }
+          }
+          if (!best) break;
+          worn = best;
+        }
+      }
+      const ids = pieceIds(worn);
+      return { ids, changes: ids.filter((id) => !currentIds.includes(id)).length,
+        available: usefulPreset || !!ctx, partial: presets.some((id) => !ids.includes(id)) };
+    }
+    function towerGearMove(s, p, desired, profile, restore, unidentified = []) {
+      if (towerInside(s)) return { move: null, partial: false };
+      const bag = array(s.equipments), worn = profilePieces(s), wanted = desired.map(num);
+      const missing = wanted.filter((id) => !worn.some((e) => num(e.id) === id));
+      const bagFull = restore && bag.filter(e => !e.isEquipped).length >=
+        num(s.inventoryCapacity?.equip ?? DEFAULT_INVENTORY_CAPACITY);
+      let blocker = '';
+      for (const id of missing) {
+        if (unidentified.includes(id)) continue;
+        const inBag = bag.find((e) => num(e.id) === id),
+          eq = inBag || ((restore || p.gear.fromWarehouse) && array(s.warehouseEquips).find((e) => num(e.id) === id));
+        if (!eq) continue;
+        if (!canMoveProfilePiece(eq, s) || !inBag && eq.isLocked) {
+          blocker ||= '原装备「' + (template(eq).name || id) + '」被手动锁定，解锁后自动换回';
+          continue;
+        }
+        if (!profileWearable(eq, s, p)) continue;
+        const option = gearOptions(eq, worn, s).find(({ replaced }) => !replaced || !wanted.includes(num(replaced.id)));
+        if (!option) continue;
+        const move = profileWearAction(s, eq, inBag, profile, option.replaced);
+        if (!bagFull || inBag && !move.unequipFirst) return { move, partial: false };
+        blocker ||= '装备背包已满，腾出空位后自动换回';
+      }
+      const extras = worn.filter((e) => !wanted.includes(num(e.id)));
+      if (restore && !missing.length) {
+        const extra = extras.find((e) => canMoveProfilePiece(e, s));
+        if (extra && !bagFull) return { move: action('EQUIP_ITEM', { roleEquipId: num(extra.id) },
+          '换下「' + template(extra).name + '」', 'gear', { towerTakeOff: true }), partial: false };
+        if (extra) blocker ||= '装备背包已满，腾出空位后自动换回';
+      }
+      return { move: null, partial: !!(missing.length || unidentified.length || restore && extras.length),
+        ...(restore && blocker && { blocker }) };
+    }
+    function towerSettlementText(run, settlement) {
+      const start = num(settlement?.startFloor, run.startFloor), floor = num(settlement?.deathFloor) || run.floor || start,
+        cleared = num(settlement?.cleared, run.cleared || 0);
+      const sand = num(settlement?.normalSand) + num(settlement?.historySand) + num(settlement?.firstSand),
+        jade = num(settlement?.normalJade) + num(settlement?.firstJade) + num(settlement?.weeklyJade);
+      return `浮屠结束：第 ${start} 层进入，止于第 ${floor} 层，通关 ${cleared} 层；` +
+        (settlement ? `寒铁砂 ${sand}，百淬神玉 ${jade}` : '未收到结算奖励数据') +
+        (settlement?.refunded ? '；门票已退回' : '');
+    }
     function ringPotion(s, attr, missing, prefix) {
       if (!(missing > 0)) return null;
       const choices = array(s.bagItems).filter(b => bagUsable(s, b))
@@ -4038,7 +4202,7 @@
       return false;
     }
     function workshopKeepsItem(s, p, bag, id) {
-      if (p.gems.enabled && (gemUsable(s, bag) || gemCharmKind(s, bag) || drillBag(s, bag))) return true;
+      if (p.gems.enabled && (legacyWorkshopGem(s, bag) || gemCharmKind(s, bag) || drillBag(s, bag))) return true;
       if (p.smithy.enabled && ((p.smithy.enhance && [5050, 5051].includes(id)) ||
           (p.smithy.repair && id >= 5032 && id <= 5043) ||
           (p.smithy.forge && id >= 5044 && id <= 5049))) return true;
@@ -4691,12 +4855,8 @@
           gearChosenId = id;
           // A full ring or amulet pair gives up an item the profile does not list.
           const loadout = array(s.gearProfile.loadouts?.[s.gearProfile.worn]).map(num),
-            outgoing = wornOfSlot(s.equipments, template(eq).slotType).find((e) => !loadout.includes(num(e.id))),
-            off = bag ? takeOffFirst(s, eq, outgoing?.id) : {};
-          add(action(bag ? 'EQUIP_ITEM' : 'WAREHOUSE_WITHDRAW', { roleEquipId: id },
-            longLabel(s.gearProfile.worn) + '：' + (bag ? '穿戴' : '取出') + '「' + template(eq).name + '」' +
-              (off.unequipName ? '（换下「' + off.unequipName + '」）' : ''),
-            'gear', { inBattle: true, profileSwitch: s.gearProfile.worn, ...off }));
+            outgoing = wornOfSlot(s.equipments, template(eq).slotType).find((e) => !loadout.includes(num(e.id)));
+          add(profileWearAction(s, eq, bag, s.gearProfile.worn, outgoing));
         }
       // A manual profile switch (profileRun) picks by the profile's score even during a field check, which it ends.
       } else if (p.gear.enabled && (!s.gearCheck || s.profileRun) && !profileLocked(s)) {
@@ -4773,7 +4933,7 @@
             grouped = new Map();
           const collect = (items, location) => {
             for (const b of items)
-              if (gemUsable(s, b) && num(b.itemTmpl.gemLevel) < p.gems.maxLevel) {
+              if (gemSynthUsable(b, s) && standardGemType(b.itemTmpl.gemType) && num(b.itemTmpl.gemLevel) < p.gems.maxLevel) {
                 const group = grouped.get(materialId(b)) || { bag: [], warehouse: [] };
                 group[location].push(b);
                 grouped.set(materialId(b), group);
@@ -5280,7 +5440,6 @@
       const bound = (a, b) => Number(!!b.isBound) - Number(!!a.isBound);
       const bags = array(s.bagItems).filter((b) => materialUsable(s, b)).sort(bound);
       const charms = array(s.bagItems).filter((b) => charmUsable(s, b)).sort(bound);
-      const gems = array(s.bagItems).filter((b) => gemUsable(s, b)).sort(bound);
       const eqs = array(s.equipments), equipped = eqs.filter((e) => e.isEquipped)
         .sort((a, b) => num(template(a).slotType) - num(template(b).slotType));
       const id = materialId, level = (b) => num(b?.itemTmpl?.gemLevel);
@@ -5300,14 +5459,10 @@
         return material ? result([eq, material]) : result([], '没有可用的打孔材料或装备');
       }
       if (mode === 'GEM_INLAY') {
+        const gems = array(s.bagItems).filter((b) => gemUsable(b, s));
         const fitting = (e) => {
-          const holes = slots(e),
-            types = ATTACK_SLOTS.concat(12).includes(num(template(e).slotType))
-              ? GEM_TYPES.attack
-              : DEFENSE_SLOTS.includes(num(template(e).slotType))
-                ? GEM_TYPES.defense
-                : [];
-          const list = gems.filter((b) => types.includes(b.itemTmpl.gemType) && canInlayGemType(s, holes, b.itemTmpl));
+          const holes = slots(e), slot = template(e).slotType;
+          const list = gems.filter((b) => gemFitsSlot(b.itemTmpl.gemType, slot) && canInlayGemType(s, holes, b.itemTmpl));
           return list.sort(gemScoreOrder(s, p, bound, list));
         };
         const eq = current.selectedEquip && slots(current.selectedEquip).includes(0) ? current.selectedEquip : equipped.find((e) => slots(e).includes(0) && fitting(e).length);
@@ -5316,7 +5471,9 @@
       }
       if (mode === 'GEM_SYNTH') {
         const selected = array(current.selectedSynthGems), groups = new Map();
-        for (const b of gems.filter((b) => level(b) < 6)) groups.set(id(b), (groups.get(id(b)) || []).concat(b));
+        if (selected.some((b) => !gemSynthUsable(b, s) || id(b) !== id(selected[0]))) return result([]);
+        for (const b of array(s.bagItems).filter((b) => gemSynthUsable(b, s)).sort(bound))
+          groups.set(id(b), (groups.get(id(b)) || []).concat(b));
         const total = (group) => group.reduce((n, b) => n + num(b.count), 0);
         const group = selected.length ? groups.get(id(selected[0])) : [...groups.values()].filter((g) => total(g) >= 2)
           .sort((a, b) => Math.min(5, total(b)) - Math.min(5, total(a)) || level(a[0]) - level(b[0]) || id(a[0]) - id(b[0]))[0];
@@ -5340,7 +5497,7 @@
         return result([preferred]);
       }
       if (mode === 'GEM_POLISH') {
-        const gem = gems.filter((b) => ['智慧宝石', '魅力宝石'].includes(b.itemTmpl.gemType) && !String(b.itemTmpl.name).startsWith('纯净')).sort((a, b) => level(b) - level(a))[0];
+        const gem = array(s.bagItems).filter((b) => legacyWorkshopGem(s, b) && ['智慧宝石', '魅力宝石'].includes(b.itemTmpl.gemType) && !String(b.itemTmpl.name).startsWith('纯净')).sort((a, b) => level(b) - level(a) || bound(a, b))[0];
         return result(gem ? [gem, charms.find((b) => id(b) === 5060 || b.itemTmpl.functionType === 5)] : []);
       }
       if (mode === 'SMITHY_APPRAISAL') return result([eqs.filter((e) => [1, 12].includes(num(template(e).slotType)) && num(template(e).reqLevel) >= 50 && !e.isAppraisal).sort((a, b) => Number(!!b.isEquipped) - Number(!!a.isEquipped))[0]], '没有未鉴定的50级以上武器');
@@ -5363,7 +5520,6 @@
       const worn = (a, b) => Number(!!b.isEquipped) - Number(!!a.isEquipped);
       const level = (b) => num(b.itemTmpl?.gemLevel), id = materialId;
       const bags = array(s.bagItems).filter((b) => materialUsable(s, b)).sort(bound);
-      const gems = array(s.bagItems).filter((b) => gemUsable(s, b)).sort(bound);
       const eqs = array(s.equipments).toSorted((a, b) => worn(a, b) || num(template(a).slotType) - num(template(b).slotType));
       const eq = current.selectedEquip;
       if (mode === 'SMITHY_REPAIR') {
@@ -5381,20 +5537,17 @@
       }
       if (kind === 'material' && mode === 'GEM_DRILL') return bags.filter((b) => num(b.itemTmpl.functionType) === 2 && (!eq || materialSupports(b, '装备', num(template(eq).reqLevel))));
       if (kind === 'gem' && mode === 'GEM_INLAY') {
-        const holes = eq && slots(eq),
-          types = eq && (ATTACK_SLOTS.concat(12).includes(num(template(eq).slotType))
-            ? GEM_TYPES.attack
-            : DEFENSE_SLOTS.includes(num(template(eq).slotType))
-              ? GEM_TYPES.defense
-              : []);
-        const list = gems.filter((b) => !eq || (types.includes(b.itemTmpl.gemType) && canInlayGemType(s, holes, b.itemTmpl)));
+        const holes = eq && slots(eq), slot = eq && template(eq).slotType;
+        const list = array(s.bagItems).filter((b) => gemUsable(b, s) &&
+          (!eq || (gemFitsSlot(b.itemTmpl.gemType, slot) && canInlayGemType(s, holes, b.itemTmpl))));
         return list.sort(gemScoreOrder(s, p, bound, list));
       }
       if (kind === 'gem' && mode === 'GEM_SYNTH') {
+        const gems = array(s.bagItems).filter((b) => gemSynthUsable(b, s));
         const total = (b) => gems.filter((v) => id(v) === id(b)).reduce((n, v) => n + num(v.count), 0);
-        return gems.filter((b) => level(b) < 6).sort((a, b) => Number(total(b) >= 2) - Number(total(a) >= 2) || Math.min(5, total(b)) - Math.min(5, total(a)) || level(a) - level(b) || id(a) - id(b) || bound(a, b));
+        return gems.sort((a, b) => Number(total(b) >= 2) - Number(total(a) >= 2) || Math.min(5, total(b)) - Math.min(5, total(a)) || level(a) - level(b) || id(a) - id(b) || bound(a, b));
       }
-      if (kind === 'gem' && mode === 'GEM_POLISH') return gems.filter((b) => ['智慧宝石', '魅力宝石'].includes(b.itemTmpl.gemType) && !String(b.itemTmpl.name).startsWith('纯净')).sort((a, b) => level(b) - level(a) || bound(a, b));
+      if (kind === 'gem' && mode === 'GEM_POLISH') return array(s.bagItems).filter((b) => legacyWorkshopGem(s, b) && ['智慧宝石', '魅力宝石'].includes(b.itemTmpl.gemType) && !String(b.itemTmpl.name).startsWith('纯净')).sort((a, b) => level(b) - level(a) || bound(a, b));
       if (kind === 'charm') {
         const fn = { GEM_INLAY: 1, GEM_SYNTH: 3, GEM_REMOVE: 4, GEM_POLISH: 5 }[mode];
         const known = { GEM_INLAY: [5053, 5052], GEM_SYNTH: [5058, 5059], GEM_REMOVE: [5055, 5069], GEM_POLISH: [5060] }[mode] || [];
@@ -5525,7 +5678,7 @@
     return {
       gameDay,
       logFilter, logPrune, logSize, logText, logCutoff, logSummary, logCombine, logMissing, logTime,
-      fillPicks, slotChoices, charmUsable, charmCompatible,
+      fillPicks, slotChoices, charmUsable, charmCompatible, gemFitsSlot, gemUsable, gemSynthUsable,
       WAREHOUSE_CAPACITY,
       mapChoices,
       DEFAULTS,
@@ -5578,6 +5731,8 @@
       roleMap,
       townFor,
       RINGS_MAP_IDS, ASSAULT_PROFILES, ASSAULT_IDS, PROFILE_IDS, longLabel, mapProfile, keptFloors,
+      TOWER_MAP_ID, TOWER_TOWN_ID, towerInside, towerFeeKnown, towerStartReason, towerExclusiveReason, towerLoadout, towerGearMove,
+      towerSettlementText, profilePieces, pieceIds,
       assaultTargets, assaultWeight, assaultAvailable, profileView, gearProfileTarget,
       combatSignature, profileLabel, profileLocked, profileWearable, gearChange, RING_NAMES, ringStage, ringsStatus, ringsPlan, ringsPrepare,
       invasionPlan, invasionDaily, invasionStatus, petOwnerBuffs,

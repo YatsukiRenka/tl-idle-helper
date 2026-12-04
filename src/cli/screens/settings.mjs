@@ -9,7 +9,7 @@ import { Panel, Selectable, listMove, useFocusHint, useFocusZone, useListWindow,
 import { SettingsTradeEditor } from './settings-trade.mjs';
 
 const html = htm.bind(React.createElement);
-const GROUP_ZONE = 'autopilot-settings-groups';
+export const SETTINGS_GROUP_ZONE = 'autopilot-settings-groups';
 const FIELD_ZONE = 'autopilot-settings-fields';
 const EDITOR_ZONE = 'autopilot-settings-editor';
 
@@ -150,10 +150,11 @@ function SettingChoices({ field, columns, rows, loadingMessage, onSave, onClose 
   const capacity = Math.max(1, rows - 2 - Number(Boolean(loadingMessage)));
   const window = useListWindow(options.length, cursor, capacity);
   const focus = useRequestFocus();
-  useFocusZone(EDITOR_ZONE, { main: true, onKey: (_input, key) => {
+  useFocusZone(EDITOR_ZONE, { main: true, onKey: (input, key) => {
     if (key.escape) onClose();
-    else if (key.return && options[cursor]) void onSave(options[cursor][0]);
-    else {
+    else if (key.return || input === ' ') {
+      if (options[cursor]) void onSave(options[cursor][0]);
+    } else {
       const next = listMove(cursor, options.length, key, capacity);
       if (next === undefined) return false;
       setSelected(options[next][0]);
@@ -217,8 +218,9 @@ function SettingIds({ field, candidates, savedNames, columns, rows, loadingMessa
   useFocusZone(EDITOR_ZONE, { main: true, onKey: (input, key) => {
     if (key.escape) onClose();
     else if (input === 'w') save();
-    else if (key.return && picks[cursor]) toggle(picks[cursor].id);
-    else if (priorities && (key.leftArrow || key.rightArrow)) move(key.leftArrow ? -1 : 1);
+    else if (key.return || input === ' ') {
+      if (picks[cursor]) toggle(picks[cursor].id);
+    } else if (priorities && (key.leftArrow || key.rightArrow)) move(key.leftArrow ? -1 : 1);
     else {
       const next = listMove(cursor, picks.length, key, capacity);
       if (next === undefined) return false;
@@ -316,15 +318,16 @@ export function SettingsContent({ config, editorModel, columns, rows, selectedGr
     });
     else { ++editorSession.current; setEditorPath(entry.path); }
   };
-  useFocusZone(GROUP_ZONE, { main: true, order: 0, enabled: !editor, onKey: (_input, key) => {
-    if (key.return && group) { focus(FIELD_ZONE); return true; }
+  useFocusZone(SETTINGS_GROUP_ZONE, { main: true, order: 0, enabled: !editor, onKey: (_input, key) => {
+    if (key.return || key.rightArrow) { focus(FIELD_ZONE); return true; }
     const next = listMove(groupIndex, groups.length, key, capacity);
     if (next === undefined) return false;
     setSelectedGroup(next);
     return true;
   } });
-  useFocusZone(FIELD_ZONE, { order: 1, enabled: !editor, onKey: (_input, key) => {
-    if (key.return && field) { open(field); return true; }
+  useFocusZone(FIELD_ZONE, { order: 1, enabled: !editor, onKey: (input, key) => {
+    if (key.escape || key.leftArrow) { focus(SETTINGS_GROUP_ZONE); return true; }
+    if (key.return || input === ' ') { open(field); return true; }
     const next = listMove(fieldIndex, fields.length, key, capacity);
     if (next === undefined) return false;
     setField(next);
@@ -344,11 +347,11 @@ export function SettingsContent({ config, editorModel, columns, rows, selectedGr
 
   const firstWidth = settingsGroupWidth(columns);
   return html`<${Box} width=${columns} height=${rows}>
-    <${Panel} title=${`分组 ${groups.length ? groupIndex + 1 : 0}/${groups.length}`} zone=${GROUP_ZONE}
+    <${Panel} title=${`分组 ${groups.length ? groupIndex + 1 : 0}/${groups.length}`} zone=${SETTINGS_GROUP_ZONE}
       columns=${firstWidth} rows=${rows} joinTop joinRight joinBottom cursor=${!groups.length}>
       ${groups.slice(groupWindow.start, groupWindow.end).map((entry, offset) => {
         const index = groupWindow.start + offset;
-        return html`<${Selectable} key=${entry.key} zone=${GROUP_ZONE} width=${firstWidth - 2}
+        return html`<${Selectable} key=${entry.key} zone=${SETTINGS_GROUP_ZONE} width=${firstWidth - 2}
           selected=${index === groupIndex} hint=${entry.label} onClick=${() => setSelectedGroup(index)}
           onWheel=${(delta) => setSelectedGroup(scrolledIndex(groupIndex, groups.length, delta))}>
           ${`${index === groupIndex ? '›' : ' '} ${entry.label}`}

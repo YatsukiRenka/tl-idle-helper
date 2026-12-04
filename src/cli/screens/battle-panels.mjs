@@ -1,8 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Box, Text } from 'ink';
 import htm from 'htm';
+import { TLRuntime } from '../../core/runtime.mjs';
 import { useScreenInput } from '../ui.mjs';
-import { formatLargeNumber, truncateDisplay } from '../ui-format.mjs';
+import { formatLargeNumber, truncateDisplay, wrapDisplay } from '../ui-format.mjs';
 import { MouseTarget, Panel, Selectable, SubTabs, listMove, useActionBarDividers, useFocusZone, useListWindow,
   useRequestFocus, useRowMenu, useScreenActions, useScreenCursor, useStaticPanelScroll } from '../ui-layout.mjs';
 
@@ -176,8 +177,8 @@ function navigateBattleTab(index, model, onNavigate) {
   else onNavigate('battle', {});
 }
 
-export function BattleScreen({ model = {}, status = {}, onAction = () => {}, onNavigate = () => {},
-  onToast = () => {}, columns = 80, rows = 24 }) {
+export function BattleScreen({ model = {}, status = {}, onAction = () => {}, onPreview = async () => ({ ok: false }), onNavigate = () => {},
+  onToast = () => {}, roleId, columns = 80, rows = 24 }) {
   const skills = model.skills || [];
   const player = model.player || {};
   const party = (model.party || []).filter((member) => !member.own &&
@@ -185,6 +186,14 @@ export function BattleScreen({ model = {}, status = {}, onAction = () => {}, onN
   const monsters = model.monsters || [];
   const buffs = model.buffs || [];
   const active = Boolean(model.stage && model.stage !== 'idle');
+  const tower = TLRuntime.features.towerRun ? model.tower || status?.tower || {} : null;
+  const towerActive = Boolean(tower?.active), towerResume = tower?.canResume === true;
+  const towerStop = towerActive && !towerResume && tower.canAdopt !== true;
+  const towerLine = towerActive ? tower.text ||
+    `浮屠：第 ${tower.floor ?? '—'} 层 · 已通 ${tower.cleared ?? 0} 层 · 预约技能中` : '';
+  const towerLines = towerLine ? wrapDisplay(towerLine, columns - 2) : [];
+  const battleHeaderRows = 2 + towerLines.length;
+  const towerPreviewPending = useRef(false);
   const context = `${model.map?.name || '未选择地图'} · ${active ? '战斗中' : '空闲'}`;
   const compact = rows <= 12;
   const [skillIndex, setSkillIndex] = useScreenCursor('battle-skill', 0);
@@ -208,19 +217,61 @@ export function BattleScreen({ model = {}, status = {}, onAction = () => {}, onN
   };
   const navigate = (screen) => onNavigate(screen, screen === 'maps'
     ? { parent: 'battle' } : { parent: 'battle', mapId: qinhuangMapId(model.map?.id) });
+  const runTower = async () => {
+    if (towerStop) {
+      onAction({ name: 'stopTower', args: {} });
+      return;
+    }
+    if (towerPreviewPending.current) return;
+    towerPreviewPending.current = true;
+    try {
+      const preview = await onPreview('previewTower', {});
+      if (preview?.ok === false) {
+        onToast(preview.message || tower.reason || '浮屠状态不可用', 'warning');
+        return;
+      }
+      const data = preview?.data;
+      if (!data?.quote) {
+        onToast(preview?.message || '浮屠方案信息不完整', 'warning');
+        return;
+      }
+      if (towerResume !== (data.quote.resume === true)) {
+        onToast('浮屠状态已变化，请重新确认', 'warning');
+        return;
+      }
+      if (towerResume) {
+        onAction({ name: 'startTower', args: { quote: data.quote }, roleId });
+        return;
+      }
+      const details = Array.isArray(data.lines) ? data.lines.filter(Boolean).join('\n') : '';
+      onAction({ name: 'startTower', args: { quote: data.quote }, confirmTitle: '确认浮屠一轮',
+        confirm: details || '确认开始浮屠一轮？' });
+    } catch (error) {
+      onToast(error?.message || '浮屠预览失败', 'warning');
+    } finally {
+      towerPreviewPending.current = false;
+    }
+  };
+  const towerReason = tower && (towerResume ? (tower.canStart ? '' : tower.reason || '当前无法继续浮屠') : towerStop
+    ? (tower.canStop === false ? tower.reason || '当前无法停止浮屠' : '')
+    : status?.enabled === true ? '托管运行中，暂停后可用'
+      : (tower.canStart ? '' : tower.reason || '浮屠状态未加载'));
   const actions = [
     { key: 'b', label: active ? '停止战斗' : '开始战斗', reason: active ? stopReason : startReason,
       target: [model.map?.id ?? null, active],
       run: () => onAction({ name: active ? 'stopBattle' : 'startBattle', args: {} }) },
     { key: 'm', label: '地图', target: model.map?.id ?? null, run: () => navigate('maps') },
     { key: 'p', label: '秦皇队伍', target: model.map?.id ?? null, run: () => navigate('party') },
+    ...(tower ? [{ key: 't', label: towerResume ? '继续浮屠' : towerStop ? '停止浮屠' : '浮屠一轮', reason: towerReason,
+      target: [tower.active, tower.phase, tower.floor, tower.cleared, tower.canStart, tower.canStop, tower.canResume, tower.canAdopt],
+      run: runTower }] : []),
     { key: '1-9', label: '预约技能', reason: skills.length ? '' : '没有可用技能',
       target: selectedSkillNow()?.id ?? null,
       run: (input) => queueSkill(/^\d$/u.test(String(input)) ? skillAt(skills, input) : selectedSkillNow()) },
   ];
   useScreenActions(actions);
 
-  const availableRows = Math.max(1, rows - 2);
+  const availableRows = Math.max(1, rows - battleHeaderRows);
   const panelAreaRows = Math.max(7, availableRows);
   const compactTopRows = Math.ceil(panelAreaRows / 2);
   const baseSituationRows = Math.floor(panelAreaRows * 0.22);
@@ -433,9 +484,10 @@ export function BattleScreen({ model = {}, status = {}, onAction = () => {}, onN
   }
 
   return html`<${Box} flexDirection="column" width=${columns} flexGrow=${1} overflow="hidden">
-    <${Panel} title=${`战斗 · ${context}`} zone="battle-subtabs" columns=${columns} rows=${2} joinTop joinBottom>
+    <${Panel} title=${`战斗 · ${context}`} zone="battle-subtabs" columns=${columns} rows=${battleHeaderRows} joinTop joinBottom>
       <${SubTabs} labels=${BATTLE_TABS} active=${0} columns=${columns - 2} zone="battle-subtabs" order=${-100}
         onSelect=${(index) => navigateBattleTab(index, model, onNavigate)} />
+      ${towerLines.map((line, index) => html`<${Text} key=${index} color="green" wrap="truncate-end">${line}</${Text}>`)}
     </${Panel}>
     ${panels}
   </${Box}>`;

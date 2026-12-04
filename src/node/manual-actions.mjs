@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { TLPolicy } from '../core/policy.mjs';
+import { TLRuntime } from '../core/runtime.mjs';
 import { legacySkillCost, legacySkillCanUpgrade } from './skill-cost.mjs';
 import { levelUpThreshold } from './leveling.mjs';
 
@@ -7,7 +9,7 @@ export const MANUAL_COMMAND_TYPES = Object.freeze([
   'QINHUANG_COMMAND', 'EQUIP_ITEM', 'SET_EQUIPMENT_LOCK', 'LEVEL_UP', 'USE_ITEM',
   'SHOP_SELL', 'SHOP_SELL_BATCH', 'WAREHOUSE_DEPOSIT', 'WAREHOUSE_WITHDRAW',
   'GET_POTION_LIST', 'UPDATE_SETTINGS', 'UPGRADE_SKILL', 'SHOP_BUY', 'CHAT_SEND',
-  'GET_ONLINE_LIST', 'GET_LEADERBOARD', 'GET_PLAYER_INFO',
+  'GET_ONLINE_LIST', 'GET_LEADERBOARD', 'GET_PLAYER_INFO', 'GEM_INLAY', 'GEM_SYNTH',
 ]);
 
 const ALLOWED_COMMANDS = new Set(MANUAL_COMMAND_TYPES);
@@ -25,7 +27,7 @@ const GAME_ACTIONS = new Set([
   'startBattle', 'stopBattle', 'queueSkill', 'travel', 'goToMap', 'qinhuangCreate',
   'qinhuangJoin', 'qinhuangStart', 'qinhuangLeave', 'qinhuangSoloEnter', 'qinhuangSoloBattle',
   'equip', 'takeOff', 'setEquipmentLock', 'levelUp', 'useItem', 'sellItem', 'sellBatch',
-  'deposit', 'withdraw', 'saveSettings', 'upgradeHeart', 'setStance', 'setRageSkill',
+  'deposit', 'withdraw', 'inlayGem', 'synthesizeGems', 'saveSettings', 'upgradeHeart', 'setStance', 'setRageSkill',
   'upgradeLegacySkill', 'buyShopItem', 'sendChat',
 ]);
 
@@ -37,7 +39,8 @@ const ACTION_LABELS = Object.freeze({
   qinhuangSoloEnter: '进入秦皇地宫', qinhuangSoloBattle: '开始单人战斗',
   equip: '装备', takeOff: '卸下装备', setEquipmentLock: '切换装备锁定', levelUp: '升级',
   useItem: '使用道具', sellItem: '出售', sellBatch: '批量出售装备', deposit: '存入仓库',
-  withdraw: '取出仓库物品', potionList: '刷新药品列表', saveSettings: '保存设置',
+  withdraw: '取出仓库物品', inlayGem: '镶嵌宝石', synthesizeGems: '合成宝石',
+  potionList: '刷新药品列表', saveSettings: '保存设置',
   upgradeHeart: '升级心法', setStance: '设置姿态技能', setRageSkill: '设置怒气技能',
   upgradeLegacySkill: '升级技能', buyShopItem: '购买', sendChat: '发送聊天',
   onlineList: '刷新在线列表', leaderboard: '刷新排行榜', playerDetail: '查看玩家资料',
@@ -162,6 +165,11 @@ export function qinhuangEligibility(state, connection, action, mapId, partyId = 
 
 function requireConnection(connection) {
   return connected(connection) ? '' : '连接已断开，正在等待重连';
+}
+
+function workshopCheck(type, payload, state) {
+  const result = TLPolicy.materialCheck({ type, payload }, state.character, TLPolicy.config());
+  return result.ok ? '' : result.reason;
 }
 
 function actionPlan(name, args, state, connection, now, storage) {
@@ -348,6 +356,36 @@ function actionPlan(name, args, state, connection, now, storage) {
           for (const kind of potionKinds) state.pendingPotionUses[kind] = now + POTION_PENDING_MS;
         },
         ...(retainsRequestId && { onResponse: clearRequestIdOnSuccess, onLateResponse: clearRequestIdOnSuccess }) };
+    }
+    case 'inlayGem': {
+      if (battleStage !== 'idle') return { error: '战斗中无法镶嵌宝石' };
+      const gear = rowById(state.character.equipments, args.roleEquipId);
+      const holes = TLPolicy.slots(gear);
+      const gemSlotIndex = holes.indexOf(0);
+      if (!gear || gemSlotIndex < 0 || (args.gemSlotIndex != null && Number(args.gemSlotIndex) !== gemSlotIndex))
+        return { error: '装备或开放孔位数据无法确认' };
+      const payload = { roleEquipId: gear.id, gemBagItemId: Number(args.gemBagItemId),
+        charmBagItemId: Number(args.charmBagItemId), gemSlotIndex };
+      const invalid = workshopCheck('GEM_INLAY', payload, state);
+      if (invalid) return { error: invalid };
+      const offline = requireConnection(connection);
+      if (offline) return { error: offline };
+      return { type: 'GEM_INLAY', payload, responseType: 'GEM_INLAY_RESPONSE',
+        success: '宝石镶嵌成功', failure: '宝石镶嵌失败',
+        data: { roleEquipId: gear.id, gemBagItemId: payload.gemBagItemId, gemSlotIndex } };
+    }
+    case 'synthesizeGems': {
+      if (battleStage !== 'idle') return { error: '战斗中无法合成宝石' };
+      const gemBagItemIds = Array.isArray(args.gemBagItemIds) ? args.gemBagItemIds.map(Number) : [];
+      const payload = { gemBagItemIds,
+        ...(args.charmBagItemId == null ? {} : { charmBagItemId: Number(args.charmBagItemId) }) };
+      const invalid = workshopCheck('GEM_SYNTH', payload, state);
+      if (invalid) return { error: invalid };
+      const offline = requireConnection(connection);
+      if (offline) return { error: offline };
+      return { type: 'GEM_SYNTH', payload, responseType: 'GEM_SYNTH_RESPONSE',
+        success: '宝石合成成功', failure: '宝石合成失败',
+        data: { gemBagItemIds: payload.gemBagItemIds } };
     }
     case 'sellItem': {
       const gear = args.kind === 'gear';
@@ -844,6 +882,25 @@ export class ManualActions {
     this.controller.manualUntil = Math.max(Number(this.controller.manualUntil || 0), until);
   }
 
+  towerActionRefusal(name, args) {
+    if (!TLRuntime.features.towerRun) return '';
+    const role = this.state.character?.role;
+    if (['equip', 'takeOff', 'setEquipmentLock'].includes(name) &&
+        TLPolicy.towerInside({ role, trial: this.controller?.bridge?.cache?.trial?.trial }))
+      return '浮屠中不能更换装备';
+
+    const itemIds = (name === 'sellItem' || name === 'deposit') && args.kind === 'gear'
+      ? [args.id]
+      : name === 'sellBatch' ? TLPolicy.array(args.roleEquipIds) : [];
+    if (!itemIds.length) return '';
+    const current = { role, equipments: this.state.character?.equipments,
+      warehouseEquips: this.state.character?.warehouseEquips };
+    const protectedIds = this.controller?.towerProtectedEquipmentSet?.(current);
+    return protectedIds && itemIds.some(id => protectedIds.has(TLPolicy.num(id)))
+      ? '浮屠原装备尚未恢复，不能出售或存入仓库'
+      : '';
+  }
+
   async execute(name, args = {}) {
     const gameAction = GAME_ACTIONS.has(name);
     const label = actionLabel(name, args, this.state);
@@ -864,11 +921,16 @@ export class ManualActions {
           ownsQinhuangPending = true;
         }
         if (this.closed) throw new Error('手动操作已关闭');
-        if (!(await this.waitForAutopilotStep())) {
+        const towerRefusal = this.towerActionRefusal(name, args);
+        if (towerRefusal) {
+          result = { ok: false, message: towerRefusal, data: null };
+        } else if (!(await this.waitForAutopilotStep())) {
           result = { ok: false, message: '托管正在执行操作，请稍候', data: null };
         } else {
           const plan = actionPlan(name, args, this.state, this.connection, this.now(), this.storage);
-          if (plan.error) result = { ok: false, message: plan.error, data: null };
+          const refusal = this.towerActionRefusal(name, args);
+          if (refusal) result = { ok: false, message: refusal, data: null };
+          else if (plan.error) result = { ok: false, message: plan.error, data: null };
           else if (plan.sequence) result = await this.goToMap(plan.mapId);
           else if (plan.local) result = { ok: true, message: plan.sent, data: plan.data ?? null };
           else result = await this.runPlan(plan, name, args);
@@ -934,7 +996,6 @@ export class ManualActions {
       },
     };
   }
-
   removeIdleWaiter(waiter) {
     clearTimeout(waiter.timer);
     this.idleWaiters?.delete(waiter);
@@ -965,6 +1026,8 @@ export class ManualActions {
       if (!(await this.waitForAutopilotStep()))
         return { ok: false, message: '托管正在执行操作，请稍候', data: null };
       plan = actionPlan(name, args, this.state, this.connection, this.now(), this.storage);
+      const refusal = this.towerActionRefusal(name, args);
+      if (refusal) return { ok: false, message: refusal, data: null };
       if (plan.error) return { ok: false, message: plan.error, data: null };
       if (plan.responseType) return this.runPlan(plan, name, args);
       if (plan.type === 'COMBAT_START' && this.controller?.bridge?.sendBattleStart) {
@@ -990,6 +1053,8 @@ export class ManualActions {
       if (!(await this.waitForAutopilotStep()))
         return { ok: false, message: '托管正在执行操作，请稍候', data: null };
       plan = actionPlan(name, args, this.state, this.connection, this.now(), this.storage);
+      const refusal = this.towerActionRefusal(name, args);
+      if (refusal) return { ok: false, message: refusal, data: null };
       if (plan.error) return { ok: false, message: plan.error, data: null };
       if (!plan.responseType || plan.responseType !== reservation.entry.responseType) {
         reservation.release();

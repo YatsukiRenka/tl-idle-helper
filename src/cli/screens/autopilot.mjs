@@ -6,7 +6,7 @@ import { useScreenInput } from '../ui.mjs';
 import { MouseTarget, Panel, Selectable, SubTabs, listMove, useFocusZone, useListWindow,
   useActionBarDividers, useRequestFocus, useScreenActions, useScreenCursor, useStaticPanelScroll,
   useZoneFocus } from '../ui-layout.mjs';
-import { SettingsContent, configGroups, settingsGroupWidth } from './settings.mjs';
+import { SETTINGS_GROUP_ZONE, SettingsContent, configGroups, settingsGroupWidth } from './settings.mjs';
 
 const html = htm.bind(React.createElement);
 
@@ -366,6 +366,7 @@ export function AutopilotScreen({ model = {}, status, params = {}, columns = 80,
   const [section, setSection] = useScreenCursor('section', 'status');
   const [selectedSettingsGroup, setSelectedSettingsGroup] = useScreenCursor('settings-group', 0);
   const [editorPath, setEditorPath] = useState(null);
+  const requestFocus = useRequestFocus();
   const selectSection = (next) => {
     if (next !== section) setEditorPath(null);
     setSection(next);
@@ -392,7 +393,9 @@ export function AutopilotScreen({ model = {}, status, params = {}, columns = 80,
   useScreenActions(screenActions);
   useScreenInput((input, key) => {
     if (/^[1-5]$/.test(input)) {
-      selectSection(SECTIONS[Number(input) - 1][0]);
+      const next = SECTIONS[Number(input) - 1][0];
+      selectSection(next);
+      if (next === 'settings' && (next !== section || !editorPath)) requestFocus(SETTINGS_GROUP_ZONE);
       return true;
     }
     if (section === 'log' && input === 'l' && !key.ctrl && !key.meta) {

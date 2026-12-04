@@ -66,8 +66,9 @@ import { TLRuntime } from '../core/runtime.mjs';
         if (typeof Native !== 'function') throw new Error('浏览器没有 WebSocket');
         const send = Native.prototype.send;
         Native.prototype.send = function (...args) {
-          if (bridge.tryAdopt(this)) bridge.observeSend(args[0]);
-          else bridge.tryAdoptLane(this);
+          if (bridge.tryAdopt(this)) {
+            if (bridge.observeSend(args[0], this) === false) return false;
+          } else bridge.tryAdoptLane(this);
           return Reflect.apply(send, this, args);
         };
         window.WebSocket = new Proxy(Native, {
@@ -1672,6 +1673,19 @@ import { TLRuntime } from '../core/runtime.mjs';
         this.toast('装备已锁定，请先按住 Shift 左键点击装备解锁', 'warning');
         return true;
       }
+      towerProtectedEquipmentIds(character = this.bridge.character()) {
+        const protectedIds = this.controller.towerProtectedEquipmentIds?.({
+          role: character?.role,
+          equipments: character?.equipments,
+          warehouseEquips: character?.warehouseEquips,
+        });
+        return new Set(P.array(protectedIds).map(Number));
+      }
+      refuseTowerGear(equip) {
+        if (!TLRuntime.features.towerRun || !this.towerProtectedEquipmentIds().has(Number(equip?.id))) return false;
+        this.toast('浮屠原装备尚未恢复，不能出售或存入仓库', 'warning');
+        return true;
+      }
       bagEquipment() {
         return P.array(this.bridge.character()?.equipments).filter(e => e?.id != null && !e.isEquipped);
       }
@@ -1686,9 +1700,11 @@ import { TLRuntime } from '../core/runtime.mjs';
       }
       confirmSale(equip) {
         const character = this.bridge.character(), reasons = [];
+        if (this.refuseTowerGear(equip)) return false;
         this.controller.ensureGearState?.(P.num(character.role?.id));
         const state = { artifactSkills: Array.from(character.artifactSkillConfigs?.values() || []),
           gearProfile: this.controller.gearProfile };
+        if (TLRuntime.features.towerRun) state.towerProtectedEquipIds = [...this.towerProtectedEquipmentIds(character)];
         if (equip.gemSlots && equip.gemSlots !== '[]' && equip.gemSlots.length > 2) reasons.push('带宝石');
         if (equip.enhanceLevel > 0) reasons.push('强化 +' + equip.enhanceLevel);
         if (P.smeltProtected(equip, state) === '神器') reasons.push('神器');
@@ -1729,6 +1745,7 @@ import { TLRuntime } from '../core/runtime.mjs';
         const lookup = () => this.bridge.character()?.warehouseEquips?.find(e => e?.id === id);
         const equip = lookup();
         if (!equip?.equipTmpl) return false;
+        if (this.refuseTowerGear(equip)) return false;
         if (this.refuseLocked(equip)) return false;
         if (!(equip.equipTmpl.price > 0)) {
           this.toast('该装备无法出售', 'warning');
@@ -1739,6 +1756,7 @@ import { TLRuntime } from '../core/runtime.mjs';
         if (!this.saleActive()) return null;
         const current = lookup();
         if (!current) return false;
+        if (this.refuseTowerGear(current)) return false;
         if (this.refuseLocked(current)) return false;
         const oldIds = new Set(this.bagEquipment().map(e => e.id));
         const packet = await this.send(withdraw, { roleEquipId: id });
@@ -1753,6 +1771,7 @@ import { TLRuntime } from '../core/runtime.mjs';
         if (!this.saleActive()) return null;
         const item = this.bagEquipment().find(e => e.id === id);
         if (!item) return false;
+        if (this.refuseTowerGear(item)) return false;
         if (this.refuseLocked(item)) return false;
         const money = () => P.num(this.bridge.character()?.role?.money), before = money();
         const sale = await this.send('SHOP_SELL', { roleEquipId: id, count: 1 });
@@ -1766,6 +1785,11 @@ import { TLRuntime } from '../core/runtime.mjs';
       async send(type, payload) {
         let timer;
         this.pause(5000);
+        if (TLRuntime.features.towerRun && ['SHOP_SELL', 'WAREHOUSE_DEPOSIT'].includes(type) && payload?.roleEquipId != null &&
+            this.towerProtectedEquipmentIds().has(Number(payload.roleEquipId))) {
+          this.toast('浮屠原装备尚未恢复，不能出售或存入仓库', 'warning');
+          return false;
+        }
         try {
           const packet = await new Promise(resolve => {
             this.bridge.manualResponse = { type: type + '_RESPONSE', resolve };
@@ -1815,7 +1839,7 @@ import { TLRuntime } from '../core/runtime.mjs';
         if (!header || header.querySelector('[data-tl-fill]')) return;
         const button = this.doc.createElement('button');
         button.type = 'button';
-        button.className = 'tl-fill-btn';
+        button.className = 'service-button workshop-action tl-fill-btn';
         button.setAttribute('data-tl-fill', '');
         button.textContent = '一键放入';
         button.style.cssText = 'font-size:12px;padding:2px 8px;margin-left:8px;border-radius:4px;cursor:pointer';

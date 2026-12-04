@@ -140,7 +140,7 @@ function gemLine(slot, index, width) {
     const level = Number(gem.level ?? gem.gemLevel ?? gem.itemTmpl?.gemLevel);
     const gemName = gem.name || gem.itemTmpl?.name || '宝石';
     const details = statRecords(gem.attributes).map(({ label, value }) => `${label} ${signedValue(value)}`);
-    const levelSuffix = /\(\d+级\)$/u.test(gemName) ? '' : level > 0 ? `(${level}级)` : '';
+    const levelSuffix = /\(\d+级(?:·\d+级)?\)$/u.test(gemName) ? '' : level > 0 ? `(${level}级)` : '';
     const summary = `${prefix} 已镶嵌 ${gemName}${levelSuffix}${details.length ? ` ${details.join(' ')}` : ''}`;
     return wrapDisplay(summary, width);
   }

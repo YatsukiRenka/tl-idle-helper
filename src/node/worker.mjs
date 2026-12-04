@@ -8,7 +8,7 @@ import { atomicWriteSync, fileLogStore, fileStorage, createHost } from './host.m
 import { accountPaths, acquireAccountLock, readAccounts } from './accounts.mjs';
 import { GameState, createPage } from './state.mjs';
 import { ManualActions, ResponseRegistry } from './manual-actions.mjs';
-import { buildGameView, createViewTracker } from './views.mjs';
+import { buildGameView, createViewTracker, createWorkshopView } from './views.mjs';
 import { createAutopilotView } from './autopilot-view.mjs';
 import { createViewPublisher, VIEW_SCREENS } from './view-publisher.mjs';
 import { configImportChoices, configImportIsIdentical, configImportReport, configImportRecords, parseConfigImport, previewConfigImport,
@@ -17,10 +17,14 @@ import { isCliSettingEditable } from './config-settings.mjs';
 import { SETTING_CHOICES, SETTING_FIELDS } from '../core/settings.mjs';
 
 const { account, home, requireRegisteredAccount } = workerData;
+let gameConnection;
+const accountCredentials = () => [account?.password, gameConnection?.sessionToken];
+const logCredentials = () => ({ values: accountCredentials(), mask: '[已隐藏]' });
 function redact(value) {
-  const text = String(value ?? '');
-  const password = String(account?.password ?? '');
-  return password ? text.split(password).join('[已隐藏]') : text;
+  let text = String(value ?? '');
+  for (const credential of accountCredentials())
+    if (typeof credential === 'string' && credential) text = text.split(credential).join('[已隐藏]');
+  return text;
 }
 
 function publicData(value) {
@@ -35,7 +39,7 @@ function publicData(value) {
 }
 
 function sanitizeImportedLogs(entries) {
-  return TLRuntime.redactImportedLogs(entries, redact);
+  return TLRuntime.redactImportedLogs(entries, logCredentials());
 }
 
 function sanitizeImportedTransferData(data) {
@@ -95,7 +99,7 @@ class HeadlessController extends TLRuntime.Controller {
   log(text, level) {
     if (String(text).startsWith('计时器：')) return;
     if (this.suppressRetrySocketOpen && text === '连接已打开，等待游戏进入角色') return;
-    super.log(redact(text), level);
+    super.log(text, level);
     parentPort.postMessage({ type: 'log', entry: this.logs[0] });
   }
 
@@ -293,10 +297,12 @@ async function runLocked() {
   }
   const storage = fileStorage(paths.storage, { onWarning: warnHost });
   const logStore = fileLogStore(paths.logs, { onWarning: warnHost });
-  const initialConfigImportData = configImportLocalData(Array.from({ length: storage.length }, (_, index) => {
-    const key = storage.key(index);
-    return [key, storage.getItem(key)];
-  }));
+  const transferPrefix = `${TLRuntime.PREFIX}:`;
+  const initialConfigImportData = workerData.importOnly ? configImportLocalData(
+    Array.from({ length: storage.length }, (_, index) => storage.key(index))
+      .filter((key) => key?.startsWith(transferPrefix) && TLPolicy.transferKey(key.slice(transferPrefix.length)))
+      .map((key) => [key, storage.getItem(key)]),
+  ) : null;
   if (workerData.importOnly) {
     const targetRoleId = Number(storage.getItem('tl-cli:gameRoleId')) || null;
     let noOp;
@@ -316,7 +322,7 @@ async function runLocked() {
   }
   const connectionOptions = { url: workerData.importOnly ? undefined : testServerUrl(process.env.TL_SERVER_URL) };
   if (workerData.connectionTimings) connectionOptions.timings = workerData.connectionTimings;
-  const connection = new GameConnection(account, connectionOptions);
+  const connection = gameConnection = new GameConnection(account, connectionOptions);
   const state = new GameState();
   const page = createPage(state, connection);
   const exitCallbacks = [];
@@ -330,22 +336,24 @@ async function runLocked() {
   let reloginPromise = null;
   let resumeAfterRelogin = false, resumeAfterReconnect = false, lastOnlineEnabled = false;
 
-  const host = createHost({ storage, site: SITE_HOSTS[account.site], page,
+  const host = createHost({ storage, site: SITE_HOSTS[account.site], page, logCredentials,
     onExit: (callback) => exitCallbacks.push(callback), reload: requestReload });
   const savedGameRoleId = Number(storage.getItem('tl-cli:gameRoleId'));
   if (Number.isSafeInteger(savedGameRoleId) && savedGameRoleId > 0)
     host.session.setItem(`${TLRuntime.PREFIX}:role`, String(savedGameRoleId));
   TLRuntime.useHost(host);
   controller = new HeadlessController({ logStore });
-  state.autoSaleProtected = (item) => {
-    const character = state.character;
-    if (!character.role) return true;
+  state.autoSaleProtection = (character) => {
+    if (!character.role) return () => true;
     const roleId = TLPolicy.num(character.role.id);
     if (roleId && controller.gearRoleId !== roleId) controller.ensureGearState(roleId);
     const current = { ...character,
       artifactSkills: Array.from(character.artifactSkillConfigs?.values?.() || []),
       gearProfile: controller.gearProfile };
-    return Boolean(TLPolicy.autoLockReason(item, current, controller.prefs, controller.ledger));
+    const autoProtected = (item) => Boolean(TLPolicy.autoLockReason(item, current, controller.prefs, controller.ledger));
+    if (!TLRuntime.features.towerRun) return autoProtected;
+    const towerIds = controller.towerProtectedEquipmentSet(character);
+    return towerIds ? (item) => towerIds.has(TLPolicy.num(item?.id)) || autoProtected(item) : autoProtected;
   };
   const controllerTakeOff = controller.takeOff.bind(controller);
   controller.takeOff = async (...args) => {
@@ -406,12 +414,16 @@ async function runLocked() {
   controller.bridge.request = requestWithReservation;
   const manual = new ManualActions({ state, connection, controller, storage, responseRegistry,
     timeout: workerData.manualTimeoutMs });
+  if (TLRuntime.features.towerRun)
+    controller.bridge.manualBusy = () => manual.active || manual.lateReservations.size > 0;
   const manualTasks = new Set();
   const viewTracker = createViewTracker();
   const autopilotView = createAutopilotView(controller, logStore, {
     getConfigImport: (roleId) => readConfigImport(storage, roleId),
   });
+  const workshopView = createWorkshopView();
   const views = createViewPublisher((screen, params, now, immediate) => {
+    if (screen === 'workshop') return workshopView({ state, controller, now, params, immediate });
     const context = { state, controller, status: status(), now, params, viewTracker, immediate };
     return screen === 'autopilot' ? autopilotView(context) : buildGameView(screen, context);
   }, (message) => parentPort.postMessage({ ...message, model: publicData(message.model) }), {
@@ -532,7 +544,7 @@ async function runLocked() {
     const sale = waiter?.responseType === 'SHOP_SELL_RESPONSE';
     const lateUntil = Number(waiter?.lateUntil);
     if (error?.code !== 'RESPONSE_TIMEOUT' || !waiter || waiter.answered ||
-        (waiter.requestId != null && !sale)) return false;
+        (waiter.requestId != null && !sale && !(TLRuntime.features.towerRun && waiter.towerRequest))) return false;
     if (!Number.isFinite(lateUntil) || lateUntil <= Date.now()) return false;
     const entry = reservation.entry;
     entry.waiter = waiter;
@@ -888,6 +900,7 @@ async function runLocked() {
       reloginAt: revocation?.retryAt ?? null,
       battle: { stage, party: party.length, hpPct: percent(player?.currentHp, player?.base?.hp),
         mpPct: percent(player?.currentMp, player?.base?.mp) },
+      ...(TLRuntime.features.towerRun && { tower: controller.towerStatus() }),
       rates: hourlyRates(recent),
       version,
     };
@@ -1477,15 +1490,19 @@ async function runLocked() {
     parent[leaf] = value;
   }
 
+  function configTransactionKeys() {
+    const keys = Array.from({ length: storage.length }, (_, index) => storage.key(index));
+    if (TLRuntime.features.towerRun) return keys;
+    return keys.filter((key) => !key?.startsWith(transferPrefix) ||
+      !/^(?:towerRun|towerStop|towerRecovery)(?::|$)/.test(key.slice(transferPrefix.length)));
+  }
+
   function storageSnapshot() {
-    return new Map(Array.from({ length: storage.length }, (_, index) => {
-      const key = storage.key(index);
-      return [key, storage.getItem(key)];
-    }));
+    return new Map(configTransactionKeys().map((key) => [key, storage.getItem(key)]));
   }
 
   function restoreStorage(snapshot) {
-    const keys = new Set([...Array.from({ length: storage.length }, (_, index) => storage.key(index)), ...snapshot.keys()]);
+    const keys = new Set([...configTransactionKeys(), ...snapshot.keys()]);
     for (const key of keys) {
       if (snapshot.has(key)) storage.setItem(key, snapshot.get(key));
       else storage.removeItem(key);
@@ -1706,12 +1723,21 @@ async function runLocked() {
     const { id, name, args = {} } = request;
     const reply = (ok, result) => parentPort.postMessage({ type: 'reply', id, ok,
       ...(ok ? { value: publicData(result) } : { error: messageOf(result) }) });
+    const towerAction = request.type === 'action' && (name === 'previewTower' || name === 'startTower' || name === 'stopTower');
+    if (towerAction && !TLRuntime.features.towerRun) {
+      reply(true, { ok: false, message: TLRuntime.TOWER_DISABLED_MESSAGE });
+      return;
+    }
     if (quitting || reloadRequested) {
       reply(false, '工作线程即将退出');
       return;
     }
     if (request.type === 'action') {
-      const task = manual.execute(name, args ?? {})
+      const operation = towerAction
+        ? Promise.resolve().then(() => name === 'previewTower' ? controller.previewTower()
+          : name === 'startTower' ? controller.startTower(args?.quote) : controller.stopTower())
+        : manual.execute(name, args ?? {});
+      const task = operation
         .then((value) => reply(true, value), (error) => reply(false, error))
         .catch(fatal)
         .finally(() => manualTasks.delete(task));

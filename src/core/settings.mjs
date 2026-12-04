@@ -457,6 +457,7 @@ const settingFieldDetails = {
   'gear.fieldDropPercent': Object.freeze({ min: 1, max: 50, step: 0.1, unit: '%', dependsOn: 'gear.fieldCheck' }),
   'pets.keepMinAverage': Object.freeze({ step: 0.5, help: '宝宝满值 120', dependsOn: 'pets.hatch' }),
   'pets.breedMinAverage': Object.freeze({ min: 80, max: 120, step: 0.5, unit: '%', dependsOn: 'pets.breed' }),
+  'gems.synth': Object.freeze({ help: '冥石留作琢刻材料，不自动合成' }),
   'gems.maxLevel': Object.freeze({ max: 6, unit: '级' }),
   'gems.minSynthSuccess': Object.freeze({ max: 100, unit: '%', dependsOn: 'gems.synth' }),
   'gems.maxPerDay': Object.freeze({ unit: '次' }),

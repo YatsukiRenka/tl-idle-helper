@@ -7,6 +7,7 @@ import { SocialScreen } from './screens/social.mjs';
 import { BagScreen } from './bag-screen.mjs';
 import { SkillsScreen } from './skills-screen.mjs';
 import { ShopScreen } from './shop-screen.mjs';
+import { WorkshopScreen } from './screens/workshop.mjs';
 import { AutopilotScreen } from './screens/autopilot.mjs';
 import { UiOverlay, configImportDisclosure, helpPageSize, helpRows } from './ui-overlays.mjs';
 import { displayWidth, formatLargeNumber, formatMoney, truncateDisplay } from './ui-format.mjs';
@@ -45,6 +46,7 @@ const SCREEN_COMPONENTS = Object.freeze({
   bag: BagScreen,
   skills: SkillsScreen,
   shop: ShopScreen,
+  workshop: WorkshopScreen,
   social: SocialScreen,
   autopilot: AutopilotScreen,
 });
@@ -617,6 +619,11 @@ export function ClientApp({
     const targetRoleId = action.roleId ?? roleIdRef.current;
     const args = action.args || {};
     try {
+      const refusal = action.validateBeforeSend?.();
+      if (refusal) {
+        toast(refusal, 'warning');
+        return { ok: false, message: refusal };
+      }
       const result = action.kind === 'command'
         ? await onCommand(targetRoleId, action.name, args)
         : await onAction(targetRoleId, { name: action.name, args });
@@ -1201,7 +1208,7 @@ export function ClientApp({
     }
     const button = buttons.find((entry) => actionMatches(entry, input, key));
     if (button) {
-      runButton(button, toast, input);
+      if (input !== ' ' || !zoneHandler?.(input, key)) runButton(button, toast, input);
       return;
     }
     if (!zoneHandler?.(input, key) && !dispatchScreenInput(input, key) && input === '+') showAddAccount();

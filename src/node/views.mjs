@@ -521,6 +521,7 @@ function modelBattle(context) {
     partySize: frame?.partyMembers?.length || (role ? 1 : 0),
     battleSeconds: Math.max(0, battleSeconds),
     rates: status?.rates ?? null,
+    ...(TLRuntime.features.towerRun && status?.tower && { tower: status.tower }),
     player: {
       id: role?.id ?? null,
       name: role?.nickname || player?.name || '',
@@ -923,6 +924,133 @@ function modelShop(context) {
   return { categories: [...categories.entries()].map(([name, rows]) => ({ name, rows })) };
 }
 
+function workshopStack(item, fallback) {
+  const binding = item.isBound ?? item.bound;
+  return {
+    id: item.id,
+    itemId: item.itemId ?? item.itemTmpl?.id ?? null,
+    name: item.itemTmpl?.name || item.name || fallback,
+    count: number(item.count, 1),
+    bound: binding === true || number(binding, 0) > 0,
+  };
+}
+
+function workshopGem(item) {
+  return {
+    ...workshopStack(item, '未知宝石'),
+    gemLevel: item.itemTmpl?.gemLevel ?? null,
+    itemGemLevel: item.itemTmpl?.gemLevel ?? null,
+    gemType: item.itemTmpl?.gemType ?? null,
+    itemGemType: item.itemTmpl?.gemType ?? null,
+    gemAttributes: gemAttributes(item.itemTmpl),
+  };
+}
+
+function workshopRows(character, params) {
+  const bagItems = array(character.bagItems);
+  const synthesis = params?.tab === 'synthesis';
+  const mode = synthesis ? 'GEM_SYNTH' : 'GEM_INLAY';
+  const usableGem = synthesis ? TLPolicy.gemSynthUsable : TLPolicy.gemUsable;
+  const gems = bagItems.filter((item) => usableGem(item, character));
+  const charms = TLPolicy.slotChoices(mode, 'charm', { role: character.role, bagItems });
+  if (synthesis) return { synthesis, gems, charms };
+
+  const equipment = TLPolicy.slotChoices(mode, 'equip', { equipments: character.equipments });
+  const selected = params?.equipmentId === undefined ? equipment[0]
+    : equipment.find((item) => String(item.id) === String(params.equipmentId));
+  const embeddedIds = new Set(equipment.flatMap((item) => TLPolicy.slots(item)).filter((id) => id > 0));
+  const embedded = [...embeddedIds].map((id) => {
+    const known = getMapValue(character.gemInfos, id);
+    if (known) return [known];
+    const fromBag = bagItems.find((item) => Number(item.itemId) === id && number(item.count) > 0)?.itemTmpl;
+    return [null, fromBag];
+  });
+  return { synthesis, gems, charms, equipment, selected, embedded };
+}
+
+function modelWorkshop(context) {
+  const { character } = context.state;
+  const rows = context.workshop || workshopRows(character, context.params);
+  if (rows.synthesis) {
+    const gems = TLPolicy.slotChoices('GEM_SYNTH', 'gem', { role: character.role, bagItems: rows.gems });
+    return { synthesis: { gems: gems.map((gem) => ({
+      ...workshopGem(gem),
+      compatibleCharms: rows.charms.filter((charm) => TLPolicy.charmCompatible(character, charm, 'synth', gem))
+        .map((charm) => workshopStack(charm, '合成符')),
+    })) } };
+  }
+
+  const { selected } = rows;
+  const equipment = rows.equipment.map((item) => {
+    const template = item.equipTmpl || item.tmpl || item;
+    const gemSlotIndex = TLPolicy.slots(item).indexOf(0);
+    return {
+      id: item.id,
+      name: template.name || item.name || '未知装备',
+      ...itemQuality(item, item.itemTmpl, template),
+      equipped: item.isEquipped === true || number(item.isEquipped, 0) > 0,
+      enhance: number(item.enhanceLevel ?? item.enhance),
+      slotType: template.slotType ?? null,
+      gemSlotIndex,
+      gemSlots: gemSlots(item, character),
+    };
+  });
+  const selectedRow = selected && equipment.find((item) => item.id === selected.id);
+  if (selectedRow && rows.gems.length) {
+    const { state, prefs } = context.scoring || viewScoring(context);
+    const { gemSlotIndex } = selectedRow;
+    selectedRow.gems = TLPolicy.slotChoices('GEM_INLAY', 'gem', state, prefs, { selectedEquip: selected })
+      .map((gem) => ({
+        ...workshopGem(gem),
+        compatibleCharms: rows.charms.filter((charm) => TLPolicy.materialCheck({
+          type: 'GEM_INLAY',
+          payload: { roleEquipId: selected.id, gemBagItemId: gem.id,
+            charmBagItemId: charm.id, gemSlotIndex },
+        }, character, prefs).ok).map((charm) => {
+          const row = workshopStack(charm, '镶嵌符');
+          const itemId = Number(row.itemId);
+          return { ...row, successRate: itemId === 5053 ? 100 : itemId === 5052 ? 50 : 0 };
+        }),
+      }));
+  } else if (selectedRow) selectedRow.gems = [];
+  return { inlay: { equipment, selectedEquipmentId: selectedRow?.id ?? null } };
+}
+
+function viewScoring(context) {
+  const { character } = context.state;
+  const controller = context.controller;
+  const currentPrefs = controller?.prefs;
+  const prefs = currentPrefs?.gear?.weights && currentPrefs.market?.bagScoreType
+    ? currentPrefs : TLPolicy.config(currentPrefs);
+  const bridge = controller?.bridge;
+  const scored = bridge?.cache?.targets
+    ? TLRuntime.scoringState(character, bridge, prefs, true, context.now)
+    : { monsters: array(context.scoringMonsters) };
+  return { state: { ...character, ...scored }, prefs };
+}
+
+export function createWorkshopView(build = buildGameView) {
+  let previousInputs;
+  let previousModel;
+  return (context) => {
+    const character = context.state?.character;
+    if (!character) return null;
+    const workshop = workshopRows(character, context.params);
+    const { synthesis, equipment, selected, gems, charms, embedded } = workshop;
+    const gear = synthesis ? null : context.controller?.prefs?.gear;
+    // Rank the selected piece on a miss. Consulting the scoring bridge can update the planner's held inputs.
+    const inputs = JSON.stringify([
+      synthesis, character.role?.id, character.role?.level, equipment, selected?.id, gems, charms, embedded,
+      gear?.weights, gear?.scoring, gear?.autoDefense, gear?.defenseWeight,
+    ]);
+    if (inputs === previousInputs) return context.immediate ? previousModel : null;
+    const model = build('workshop', { ...context, workshop });
+    previousInputs = inputs;
+    previousModel = model;
+    return model;
+  };
+}
+
 function pick(source, fields) {
   if (!source || typeof source !== 'object') return {};
   return Object.fromEntries(fields.filter((field) => source[field] !== undefined).map((field) => [field, source[field]]));
@@ -1035,18 +1163,8 @@ function modelSocial(context) {
 export function buildGameView(screen, context) {
   if (!context?.state?.character) return null;
   const normalized = { ...context, now: Number.isFinite(context.now) ? context.now : Date.now() };
-  if (screen === 'role' || screen === 'bag' || screen === 'shop') {
-    const { character } = normalized.state;
-    const controller = normalized.controller;
-    const currentPrefs = controller?.prefs;
-    const prefs = currentPrefs?.gear?.weights && currentPrefs.market?.bagScoreType
-      ? currentPrefs : TLPolicy.config(currentPrefs);
-    const bridge = controller?.bridge;
-    const scored = bridge?.cache?.targets
-      ? TLRuntime.scoringState(character, bridge, prefs, true, normalized.now)
-      : { monsters: array(normalized.scoringMonsters) };
-    normalized.scoring = { state: { ...character, ...scored }, prefs };
-  }
+  if (!normalized.scoring && (screen === 'role' || screen === 'bag' || screen === 'shop'))
+    normalized.scoring = viewScoring(normalized);
   const builders = {
     battle: modelBattle,
     maps: modelMaps,
@@ -1055,6 +1173,7 @@ export function buildGameView(screen, context) {
     bag: modelBag,
     skills: modelSkills,
     shop: modelShop,
+    workshop: modelWorkshop,
     social: modelSocial,
   };
   return builders[screen]?.(normalized) ?? null;

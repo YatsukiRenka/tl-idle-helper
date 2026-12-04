@@ -455,7 +455,8 @@ const noPage = {
   reconnectVisible() { return false; },
 };
 
-export function createHost({ storage = TLRuntime.memoryStorage(), site = '', page = noPage, onExit = () => {}, reload = () => {} } = {}) {
+export function createHost({ storage = TLRuntime.memoryStorage(), site = '', page = noPage, logCredentials, onExit = () => {},
+  reload = () => {} } = {}) {
   return {
     storage,
     session: TLRuntime.memoryStorage(),
@@ -464,6 +465,7 @@ export function createHost({ storage = TLRuntime.memoryStorage(), site = '', pag
     locks: null,
     canSleep: false,
     site,
+    logCredentials,
     reload,
     onExit,
     watch() {},
