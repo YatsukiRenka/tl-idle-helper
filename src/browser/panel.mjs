@@ -53,6 +53,12 @@ import { TLUpdates } from './updates.mjs';
       tradeBuy: '只买一口价的道具和材料（不买装备、珍兽、以物易物）。按物品名完全一致匹配，单价 = 整单价 ÷ 数量。买的人只能买下整单。物品留空或选大类时，只买别人指定卖给你的商品。为防止高频扫货，采购最快 5 分钟查一次商会（查询间隔更长时按查询间隔）。',
       warehouse: "装备存仓只处理未穿戴的装备；可穿戴的更优装备会先穿戴。仓库装备格满 200 时暂停存装备。符合存仓条件的装备不会被自动出售。",
       warehouseItems: '只存仓库里已有同种（绑定状态也相同）的道具和材料，整组存入，战斗中进行；回血回蓝药和托管要用的物品不存',
+      warehouseMaterials: '包括材料页中类型为 3 或 4 的所有物品，例如宝石、棉布、秘银、碎片和箭。每次只存一组，战斗中也执行。材料组含有计划所需数量时会整组保留。其他多余的独立材料组仍可存入仓库。也可打开对应的“材料不足时从仓库取出”，让材料需要时再取回。',
+      gemsWarehouse: '合成所需宝石或合成符在背包不足时，从仓库取出缺少数量。取出后会留在背包，直到计划合成完成或取消。',
+      smithyWarehouse: '强化、修复或打造所需材料在背包不足时，从仓库取出缺少数量。取出后会留在背包，直到计划动作完成或取消。',
+      craftWarehouse: '裁缝或兑换所需材料在背包不足时，从仓库取出缺少数量。取出后会留在背包，直到计划动作完成或取消。',
+      petsWarehouse: '孵化珍兽蛋时，背包不足才从仓库取出所需数量。取出后会留在背包，直到计划孵化完成或取消。',
+      lock: '脚本会锁定符合条件的背包装备和穿戴装备。脚本只会解除自己加的锁；手动锁定的装备会保留。关闭自动锁定本身不会解锁装备。切换装备方案或存入仓库前，脚本会先解除自己加的锁，操作后再按条件锁定。若希望保持解锁，请先关闭自动锁定并保存，再点击“解除脚本加的锁”；否则符合条件的装备可能重新锁定。',
       potions: "回血量长期等于掉血量，阈值高低不改变吃药数量，只决定安全余量。智能顺序按实测的每秒掉血和耗蓝，选回复速度够用、每金币回复最多的药，并改买这种药；血量低于 35% 或阵亡后一段时间内改用最强的药。",
       potionOrder: "游戏自动回复每次只用一颗药且有冷却。智能选择会按“最大值×(100%−阈值)”算出触发时的缺口，优先用刚好补满缺口的最小药，补不满的低级药排在后面兜底。填写指定模板ID时按填写顺序。",
       budget: "按本机日期统计。人物升级按目标等级和保留经验执行。技能升级、冶炼各有每日额度。",
@@ -428,7 +434,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         const light = this.uiState().theme === 'light';
         const icon = (action, glyph, label) => `<button type="button" class="icon-button" data-action="${action}" aria-label="${label}" title="${label}">${glyph}</button>`;
         this.root.innerHTML = `<style>${CSS}</style><div class="hud"><span class="dot"></span><span class="hud-reason" role="button" tabindex="0"></span><button type="button" class="chip hud-update" data-action="showUpdates" hidden></button><span class="sep income-sep" hidden></span><span class="hud-income" hidden></span><span class="sep"></span>${icon('toggleRun','▶','开始托管')}${icon('stopBattle','■','停止战斗')}${icon('toggleDisguise','◐','开启伪装')}${icon('settingsWindow','⚙','打开设置')}</div>
-          <section class="shell" role="dialog" tabindex="-1" aria-label="TL挂机助手设置" hidden><header class="head"><div class="head-title"><strong>TL挂机助手</strong><button type="button" class="version" data-action="showUpdates" disabled>v2.0.2</button></div><button type="button" class="icon-button" data-action="theme" aria-label="切换浅色 / 深色主题" title="${light ? '切换深色主题' : '切换浅色主题'}">${light ? '☀' : '☾'}</button>${icon('close','✕','关闭设置')}</header>
+          <section class="shell" role="dialog" tabindex="-1" aria-label="TL挂机助手设置" hidden><header class="head"><div class="head-title"><strong>TL挂机助手</strong><button type="button" class="version" data-action="showUpdates" disabled>v2.1.0</button></div><button type="button" class="icon-button" data-action="theme" aria-label="切换浅色 / 深色主题" title="${light ? '切换深色主题' : '切换浅色主题'}">${light ? '☀' : '☾'}</button>${icon('close','✕','关闭设置')}</header>
           <div class="main"><aside class="side"><div class="search-box"><input class="search control-input" aria-label="搜索设置" placeholder="搜索设置…">${icon('clearSearch','✕','清除搜索')}</div>${this.navigationHTML()}</aside><div class="content"><header class="page-header"><strong class="page-title"></strong><span class="dirty"></span></header><div class="body"></div><footer class="footer"><button type="button" class="btn subtle" data-action="revert" hidden>撤销</button><button type="button" class="btn" data-action="save">保存策略</button></footer></div></div></section>`;
         this.hud = this.root.querySelector('.hud');
         if (this.cover) this.hud.classList.toggle('compact', true);
@@ -544,6 +550,13 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
           if (action === 'clearGearRejected') {
             this.controller.clearGearRejected();
             this.requestBody();
+          }
+          else if (action === 'clearAutoLocks') {
+            try {
+              this.controller.clearAutoLocks();
+            } catch (error) {
+              this.controller.log?.('解除脚本加的锁失败：' + error.message, 'warning');
+            }
           }
           else if (action === 'resetScoring') {
             this.controller.resetScoring();
@@ -1534,6 +1547,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         if (this.section === 'pets')
           html = g('珍兽',
             f('珍兽托管', 'pets.enabled', { help: '总开关' }) +
+            f('材料不足时从仓库取出', 'pets.fromWarehouse', { help: HELP.petsWarehouse, dependsOn: 'pets.hatch' }) +
             f('自动出战最强珍兽', 'pets.summon', { help: '没有出战珍兽时使用' }) +
             f('自动领取珍兽掉落', 'pets.claim') +
             f('自动孵蛋并筛选', 'pets.hatch') +
@@ -1593,18 +1607,15 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
           html =
             g('宝石策略',
             f('启用宝石托管', 'gems.enabled') +
-            f('自动打孔', 'gems.drill') +
-            f('每件装备目标孔数', 'gems.maxHoles', { max: 3, unit: '孔', dependsOn: 'gems.drill' }) +
-            f('自动镶嵌', 'gems.inlay') +
             f('自动合成', 'gems.synth', { help: '每次5颗\n\n开启“使用合成符”后，1级宝石有合成符时只用4颗加1张符（100%）' }) +
             f('使用合成符', 'gems.synthCharm', { dependsOn: 'gems.synth', help: '开启后自动合成会放入背包里匹配的合成符；关闭则只用宝石合成，不消耗合成符。不放符时2级及以上宝石成功率较低，低于“最低合成成功率”就不合成' }) +
+            f('材料不足时从仓库取出', 'gems.fromWarehouse', { help: HELP.gemsWarehouse, dependsOn: 'gems.synth' }) +
             f('宝石目标等级', 'gems.maxLevel', { max: 6, unit: '级' }) +
             f('最低合成成功率', 'gems.minSynthSuccess', { max: 100, unit: '%', dependsOn: 'gems.synth' }) +
-            f('智慧/魅力宝石雕琢', 'gems.polish') +
-            f('摘除旧宝石后替换', 'gems.replace', { dependsOn: 'gems.inlay' }) +
             f('每日宝石操作上限', 'gems.maxPerDay', { unit: '次', help: '0 不限' }), true) +
             g('铁匠与神器',
             f('启用铁匠托管', 'smithy.enabled') +
+            f('材料不足时从仓库取出', 'smithy.fromWarehouse', { help: HELP.smithyWarehouse }) +
             f('自动鉴定50级以上武器', 'smithy.appraisal') +
             f('自动强化穿戴装备', 'smithy.enhance') +
             f('目标强化等级', 'smithy.targetEnhance', { max: 9, unit: '级', dependsOn: 'smithy.enhance' }) +
@@ -1618,6 +1629,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             f('每日铁匠操作上限', 'smithy.maxPerDay', { unit: '次', help: '0 不限' })) +
             g('裁缝与御赐套装',
             f('启用装备打造', 'craft.enabled') +
+            f('材料不足时从仓库取出', 'craft.fromWarehouse', { help: HELP.craftWarehouse }) +
             f('棉布/秘银打造', 'craft.tailor') +
             f('万灵石兑换套装', 'craft.exchange') +
             f('目标装备ID', 'craft.targetIds', { help: '留空自动评分' }) +
@@ -1653,7 +1665,20 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             f('套装装备一律存仓', 'warehouse.sets', { help: '无视品质', dependsOn: 'warehouse.enabled' }) +
             f('自动存入双完美资质装备', 'warehouse.perfect', { dependsOn: 'warehouse.enabled' }) +
             f('自动存入仓库已有的道具和材料', 'warehouse.items', { help: HELP.warehouseItems }) +
+            f('自动将所有材料存入仓库', 'warehouse.materials', { help: HELP.warehouseMaterials }) +
             '', false, { help: HELP.warehouse }) +
+            g('自动锁定',
+            f('启用自动锁定', 'lock.enabled') +
+            f('身上穿戴的装备', 'lock.worn') +
+            f('各装备方案保存的装备', 'lock.profiles') +
+            f('套装部件', 'lock.sets') +
+            f('强化、镶嵌宝石或刻铭过的装备', 'lock.invested') +
+            f('打造的装备和神器', 'lock.crafted') +
+            f('达到此品质的装备', 'lock.minQuality', {
+              choices: [['off', '不按品质锁定'], ...qualityChoices], help: '锁定达到此品质及以上的装备',
+            }) +
+            '<div class="actions"><button class="btn subtle" type="button" data-action="clearAutoLocks">解除脚本加的锁</button></div>',
+            false, { help: HELP.lock }) +
             g('金币补药',
             f('金币购买等级适用药品', 'shop.enabled') +
             f('少于此数量时补充', 'shop.minimumStock', { unit: '个' }) +
@@ -2743,7 +2768,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
       paintUpdates(u) {
         const chip = this.versionChip, newer = !!u?.newer;
         if (chip) {
-          const text = newer ? '可更新 v' + u.latestVersion : 'v' + (u?.currentVersion || '2.0.2'),
+          const text = newer ? '可更新 v' + u.latestVersion : 'v' + (u?.currentVersion || '2.1.0'),
             title = newer ? '点击查看更新内容' : '';
           if (chip.textContent !== text) chip.textContent = text;
           if (chip.classList.contains('has-update') !== newer) chip.classList.toggle('has-update', newer);

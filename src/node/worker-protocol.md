@@ -29,6 +29,7 @@ Send `{ type: 'command', id, name, args }` with a unique `id` for each pending c
 | `relogin` | | Begins fresh login from `revoked` or `failed` using saved credentials. Check `status` for its outcome. |
 | `ackNotice` | | Whether the worker sent an acknowledgement request for the pending player notice |
 | `stopBattle` | | Whether the game accepted the stop attempt or was already idle |
+| `clearAutoLocks` | | Queues unlocks for remembered script-owned equipment locks, even while paused. Returns `{ queued, roleId }`; `queued` is the number of unique owned IDs newly queued, and `roleId` is the current role ID or `0` when unavailable. |
 | `preview` | | Core plan preview |
 | `status` | | Current status snapshot |
 | `statistics` | | Core statistics summary, or `null` before role load |

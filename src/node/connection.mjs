@@ -1,6 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
 
+function connectionNotReady(message) {
+  const error = new Error(message);
+  error.code = 'CONNECTION_NOT_READY';
+  return error;
+}
+
 export const SITE_HOSTS = Object.freeze({
   tl: 'tl.jayczee.top:1212',
   tl2: 'tl2.jayczee.top:11212',
@@ -129,8 +135,9 @@ class PrimaryFacade extends EventTarget {
   }
 
   send(text) {
-    if (this.socket.readyState !== this.connection.WebSocketImpl.OPEN) throw new Error('WebSocket is not open');
-    if (this.connection.state !== 'online') throw new Error('角色连接尚未恢复');
+    if (this.socket.readyState !== this.connection.WebSocketImpl.OPEN)
+      throw connectionNotReady('WebSocket is not open');
+    if (this.connection.state !== 'online') throw connectionNotReady('角色连接尚未恢复');
     this.connection.sendText(text, this.socket);
   }
 }
@@ -275,8 +282,8 @@ export class GameConnection extends EventTarget {
     if (typeof type !== 'string' || !type) throw new TypeError('type must be a non-empty string');
     const packet = this._prepareOutbound(type, payload);
     if (!this.primary || this.primary.readyState !== this.WebSocketImpl.OPEN)
-      throw new Error('WebSocket is not open');
-    if (this.connectionState !== 'online') throw new Error('角色连接尚未恢复');
+      throw connectionNotReady('WebSocket is not open');
+    if (this.connectionState !== 'online') throw connectionNotReady('角色连接尚未恢复');
     this.primary.send(JSON.stringify(packet));
   }
 
@@ -286,27 +293,27 @@ export class GameConnection extends EventTarget {
 
   sendText(text, socket = this.primary) {
     const raw = String(text);
-    if (this.connectionState !== 'online') throw new Error('角色连接尚未恢复');
+    if (this.connectionState !== 'online') throw connectionNotReady('角色连接尚未恢复');
     let packet;
     try {
       packet = JSON.parse(raw);
     } catch {
       if (!socket || socket !== this.primary || socket.readyState !== this.WebSocketImpl.OPEN)
-        throw new Error('WebSocket is not open');
+        throw connectionNotReady('WebSocket is not open');
       socket.send(raw);
       return;
     }
 
     if (!packet || typeof packet.type !== 'string') {
       if (!socket || socket !== this.primary || socket.readyState !== this.WebSocketImpl.OPEN)
-        throw new Error('WebSocket is not open');
+        throw connectionNotReady('WebSocket is not open');
       socket.send(raw);
       return;
     }
 
     const decorated = this._prepareOutbound(packet.type, packet.payload ?? {});
     if (!socket || socket !== this.primary || socket.readyState !== this.WebSocketImpl.OPEN)
-      throw new Error('WebSocket is not open');
+      throw connectionNotReady('WebSocket is not open');
     socket.send(JSON.stringify(decorated));
   }
 

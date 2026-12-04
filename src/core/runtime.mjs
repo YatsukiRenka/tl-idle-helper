@@ -52,6 +52,7 @@ import { TLPolicy } from './policy.mjs';
       'ENTER_GAME',
       'ENTER_MAP',
       'EQUIP_ITEM',
+      'SET_EQUIPMENT_LOCK',
       'LEVEL_UP',
       'UPGRADE_SKILL',
       'GET_POTION_LIST',
@@ -62,11 +63,7 @@ import { TLPolicy } from './policy.mjs';
       'SHOP_SELL_BATCH',
       'WAREHOUSE_DEPOSIT',
       'WAREHOUSE_WITHDRAW',
-      'GEM_DRILL',
-      'GEM_INLAY',
       'GEM_SYNTH',
-      'GEM_REMOVE',
-      'GEM_POLISH',
       'SMITHY_APPRAISAL',
       'SMITHY_ENHANCE',
       'SMITHY_SMELT_START',
@@ -298,7 +295,14 @@ import { TLPolicy } from './policy.mjs';
     }
     // The server answers in well under 0.1 s and takes requests back to back (measured 2026-11-20), so an action
     // follows the previous answer after a short gap, and a town errand follows the end of a fight shortly.
-    const ACTION_GAP_MS = 300, TOWN_IDLE_MS = 500, UPKEEP_FIRST_MS = 120000;
+    const ACTION_GAP_MS = 300, TOWN_IDLE_MS = 500, UPKEEP_FIRST_MS = 120000, RESERVATION_RETRY_MS = 15000;
+    const reservationFamily = {
+      sell: '出售', read: '查询', gear: '换装', lock: '装备锁定操作', warehouse: '仓库操作',
+      shop: '购买', trade: '商会操作', growth: '升级', travel: '移动', pet: '珍兽操作',
+      activity: '活动操作', arena: '比武操作', party: '组队操作', rings: '新三环操作',
+      invasion: '入侵操作', trial: '试炼操作', gem: '宝石操作', smithy: '铁匠铺操作', craft: '打造操作',
+    };
+    const responseBusy = (error) => error.code === 'RESERVATION_BUSY' || error.code === 'REQUEST_PENDING';
     const SESSION_GRACE_MS = 60000, GRACE_TIMEOUT_MS = 30000, TIMEOUT_BURST_MS = 2000,
       TIMEOUT_WINDOW_MS = 600000, TIMEOUT_RELOAD_BACKOFF_MS = 600000;
     const BATTLE_FRAME_FRESH_MS = 5000, BATTLE_START_RETRY_MS = 10000;
@@ -962,6 +966,7 @@ import { TLPolicy } from './policy.mjs';
         this.lastClose = 0;
         this.authFailed = false;
         this.manualUntil = 0;
+        this.manualEquipmentLocks = [];
         this.pendingBattleStarts = new Map();
         this.partyFrameWait = null;
         this.packetTypes = [];
@@ -1144,6 +1149,7 @@ import { TLPolicy } from './policy.mjs';
         this.ringsCombat = false;
         this.invalidateRings();
         this.cache.viewedPlayers = new Map();
+        this.manualEquipmentLocks = [];
       }
       resetPets(roleId) {
         this.petRole = roleId;
@@ -1274,6 +1280,16 @@ import { TLPolicy } from './policy.mjs';
         if (typeof data === 'string') {
           try {
             const packet = JSON.parse(data);
+            this.manualEquipmentLocks ||= [];
+            if (packet.type === 'SET_EQUIPMENT_LOCK' && !this.sending && this.socket === socket &&
+                !this.pendingWaiters().some(waiter => waiter.type === packet.type)) {
+              const roleId = P.num(this.character()?.role?.id), equipId = P.num(packet.payload?.roleEquipId);
+              this.manualEquipmentLocks = this.manualEquipmentLocks.filter(entry => Date.now() - entry.at < 30000);
+              if (roleId > 0 && equipId > 0 && typeof packet.payload?.locked === 'boolean') {
+                this.manualEquipmentLocks.push({ roleId, equipId, locked: packet.payload.locked, at: Date.now() });
+                if (this.manualEquipmentLocks.length > 10) this.manualEquipmentLocks.shift();
+              }
+            }
             if (packet.type === 'MARKET_COMMAND' && !this.sending && this.socket === socket)
               this.marketPages?.observe(packet.payload);
             // The player's own sale listings, for staying on 「我要出售」 after them.
@@ -1306,6 +1322,7 @@ import { TLPolicy } from './policy.mjs';
         if (this.socket !== socket) this.partyFrameWait = null;
         if (this.socket !== socket) this.marketPages?.cancelPending();
         this.socket = socket;
+        this.manualEquipmentLocks = [];
         this.adopted = adopted;
         this.sessionReady = false;
         this.authFailed = false;
@@ -1348,7 +1365,7 @@ import { TLPolicy } from './policy.mjs';
           this.clearBattleStarts();
           this.partyFrameWait = null;
           for (const waiter of this.pendingWaiters())
-            this.rejectWaiter(waiter, new Error('连接中断，已发动作等待新角色快照核对'));
+            this.rejectWaiter(waiter, this.requestError(waiter, 'DISCONNECTED', '连接中断，已发动作等待新角色快照核对'));
           this.onDisconnect();
         });
         socket.addEventListener('message', (ev) => {
@@ -1382,17 +1399,27 @@ import { TLPolicy } from './policy.mjs';
       receivePacket(packet, socket) {
         this.lastMessage = Date.now();
         const type = packet.type;
+        this.manualEquipmentLocks = (this.manualEquipmentLocks || [])
+          .filter(entry => Date.now() - entry.at < 30000);
+        const lockReplyOwned = [...this.pendingWaiters(), ...(this.lateWaiters || [])]
+          .some(waiter => waiter.responseType === 'SET_EQUIPMENT_LOCK_RESPONSE');
+        const manualEquipmentLock = type === 'SET_EQUIPMENT_LOCK_RESPONSE' && socket === this.socket && !lockReplyOwned
+          ? this.manualEquipmentLocks.shift() : null;
         // Everything below reads this role's own units, also in a 秦皇地宫 party (the page parses its own copy).
         if (type === 'COMBAT_STATE' && P.array(packet.data?.partyMembers).length)
           packet = { ...packet, data: P.ownCombat(packet.data, this.character()?.role?.id) };
-        if (type === 'QINHUANG_RESPONSE' && packet.success && packet.data?.action === 'BROWSE')
-          this.cache.qinhuang = { parties: copy(P.array(packet.data.parties)), at: Date.now() };
+        if (type === 'QINHUANG_RESPONSE' && (packet.success ?? packet.code === 200)) {
+          const command = packet.data?.action;
+          if (command === 'BROWSE')
+            this.cache.qinhuang = { parties: copy(P.array(packet.data.parties)), at: this.lastMessage };
+          if (command === 'JOIN' || command === 'CREATE') this.resetPartyFrameWait(this.character()?.role);
+        }
         if (type === 'COMBAT_STATE') {
           const role = this.character()?.role, roleId = P.num(role?.id),
             packetRoleId = packet.data?.roleId ?? packet.data?.player?.roleId,
             members = P.array(packet.data?.partyMembers),
-            ownFrame = (packetRoleId == null || P.num(packetRoleId) === roleId) &&
-              (!members.length || members.some((member) => P.num(member?.roleId) === roleId));
+            ownFrame = members.length ? members.some((member) => P.num(member?.roleId) === roleId) :
+              packetRoleId == null || P.num(packetRoleId) === roleId;
           this.syncTargetRole(roleId);
           const stage = packet.data?.stage, previous = this.lastCombatFrame;
           const mapId = P.num(packet.data?.mapId ?? role?.mapId);
@@ -1621,6 +1648,9 @@ import { TLPolicy } from './policy.mjs';
           try {
             this.syncState(packet);
             this.onMessage(type, packet);
+            if (manualEquipmentLock && (packet.success ?? packet.code === 200))
+              this.onManualEquipmentLockResponse?.(manualEquipmentLock.roleId,
+                manualEquipmentLock.equipId, manualEquipmentLock.locked);
           } catch (error) {
             if (waiter && this.hasWaiter(waiter) && matchesResponse(waiter, packet, soleSaleOwner()))
               this.rejectWaiter(
@@ -1645,7 +1675,7 @@ import { TLPolicy } from './policy.mjs';
                 this.requestError(
                   waiter,
                   'INTERFERENCE',
-                  '该动作同时被页面操作触发，暂停以核对结果',
+                  '该动作同时被页面操作触发，结果未确认',
                   type,
                 ),
               );
@@ -1870,6 +1900,7 @@ import { TLPolicy } from './policy.mjs';
           warehouseItems: copy(c.warehouseItems) || [],
           equipments: copy(c.equipments) || [],
           bagItems: copy(c.bagItems) || [],
+          inventoryCapacity: copy(c.inventoryCapacity),
           skills: copy(c.skills) || [],
           characterSkills: copy(c.characterSkills),
           maps: copy(c.maps) || [],
@@ -1905,6 +1936,7 @@ import { TLPolicy } from './policy.mjs';
               !matchesResponse(this.waiter, packet))) return;
         const direct = [
           'ENTER_GAME',
+          'SET_EQUIPMENT_LOCK',
           'LEVEL_UP',
           'UPGRADE_SKILL',
           'WAREHOUSE_DEPOSIT',
@@ -1939,7 +1971,8 @@ import { TLPolicy } from './policy.mjs';
           'CALC_MAP_DROP_RESPONSE',
         ];
         const snapshot =
-          direct.some((v) => t === v + '_RESPONSE') && d?.role
+          direct.some((v) => t === v + '_RESPONSE') && d?.role &&
+            (t !== 'SET_EQUIPMENT_LOCK_RESPONSE' || packet.success)
             ? d
             : nested.includes(t) && d?.roleInfo?.role
               ? d.roleInfo
@@ -1967,26 +2000,35 @@ import { TLPolicy } from './policy.mjs';
         )
           c.updateEquipments(d);
       }
-      request(action, timeout) {
-        if (!requestAllowed(action)) return Promise.reject(new Error('动作不在托管接口列表：' + action.type));
+      request(action, timeout, beforeSend) {
+        if (!requestAllowed(action))
+          return Promise.reject(Object.assign(new Error('动作不在托管接口列表：' + action.type), { code: 'REQUEST_NOT_ALLOWED' }));
         if (!this.connected || !this.sessionReady)
-          return Promise.reject(new Error('角色连接尚未恢复'));
+          return Promise.reject(Object.assign(new Error('角色连接尚未恢复'), { code: 'CONNECTION_NOT_READY' }));
         const query = parallelQuery(action);
         ensureRequestId(action);
-        if ((!query && this.waiter) || this.responsePending(action))
-          return Promise.reject(new Error('上一个动作尚未完成'));
+        const reservationAvailable = () => (query || !this.waiter) && !this.responsePending(action);
+        if (!reservationAvailable())
+          return Promise.reject(Object.assign(new Error('上一个动作尚未完成'), {
+            code: 'REQUEST_PENDING', responseType: responseType(action), reservationAvailable,
+          }));
+        beforeSend?.();
         if (action.type === 'COMBAT_START') {
-          if (host.page.battleMenuToggle) {
-            this.socket.send(JSON.stringify({ type: action.type, payload: {} }));
-            return Promise.resolve({ success: true });
+          try {
+            if (host.page.battleMenuToggle) {
+              this.socket.send(JSON.stringify({ type: action.type, payload: {} }));
+              return Promise.resolve({ success: true });
+            }
+            return Promise.resolve({
+              success: true,
+              deferred: !this.sendBattleStart(action.payload?.mapId, () => {
+                this.socket.send(JSON.stringify({ type: action.type, payload: action.payload || {} }));
+                return true;
+              }),
+            });
+          } catch (error) {
+            return Promise.reject(this.sendError(action, error));
           }
-          return Promise.resolve({
-            success: true,
-            deferred: !this.sendBattleStart(action.payload?.mapId, () => {
-              this.socket.send(JSON.stringify({ type: action.type, payload: action.payload || {} }));
-              return true;
-            }),
-          });
         }
         if (action.type === 'UPDATE_SETTINGS') {
           const c = this.character();
@@ -1994,22 +2036,24 @@ import { TLPolicy } from './policy.mjs';
           this.sending = true;
           try {
             this.socket.send(JSON.stringify({ type: action.type, payload: action.payload }));
-            if (c?.role && action.setting) {
-              const current = P.parse(c.role.settings, {});
-              const merged = current && typeof current === 'object' && !Array.isArray(current)
-                ? current : {};
-              merged.hp = action.setting.hp;
-              merged.mp = action.setting.mp;
-              c.role.settings = JSON.stringify(merged);
-            }
-            return Promise.resolve({
-              type: 'UPDATE_SETTINGS_SENT',
-              success: true,
-              optimistic: true,
-            });
+          } catch (error) {
+            return Promise.reject(this.sendError(action, error));
           } finally {
             this.sending = false;
           }
+          if (c?.role && action.setting) {
+            const current = P.parse(c.role.settings, {});
+            const merged = current && typeof current === 'object' && !Array.isArray(current)
+              ? current : {};
+            merged.hp = action.setting.hp;
+            merged.mp = action.setting.mp;
+            c.role.settings = JSON.stringify(merged);
+          }
+          return Promise.resolve({
+            type: 'UPDATE_SETTINGS_SENT',
+            success: true,
+            optimistic: true,
+          });
         }
         const trade = action.type === 'MARKET_COMMAND' && query ? this.tradeState(this.character()?.role) : null,
           tradeRevision = trade?.revision;
@@ -2059,18 +2103,17 @@ import { TLPolicy } from './policy.mjs';
           try {
             this.socket.send(JSON.stringify({ type: action.type, payload: action.payload }));
           } catch (error) {
-            this.rejectWaiter(
-              waiter,
-              this.requestError(
-                waiter,
-                'SEND_FAILED',
-                waiter.label + '：请求发送失败（' + safeMessage(error.message) + '）',
-              ),
-            );
+            this.rejectWaiter(waiter, this.sendError(action, error, waiter));
           } finally {
             this.sending = false;
           }
         });
+      }
+      sendError(action, error, waiter) {
+        if (['PERSISTENCE_BLOCKED', 'CONNECTION_NOT_READY', 'WORKER_STOPPING'].includes(error.code)) return error;
+        const message = (action.label || action.type) + '：请求发送失败（' + safeMessage(error.message) + '）';
+        return waiter ? this.requestError(waiter, 'SEND_FAILED', message) :
+          Object.assign(new Error(message), { code: 'SEND_FAILED' });
       }
     }
     function applyConfig(controller, next, preserveData = false) {
@@ -2131,6 +2174,7 @@ import { TLPolicy } from './policy.mjs';
       }
       loadRoleData(role, previous) {
         this.bridge?.syncTargetRole?.(role);
+        this.ensureAutoLockState?.(role);
         if (previous) {
           this.responseTimeouts = [];
           this.timeoutReloadNoticeAt = null;
@@ -2190,10 +2234,16 @@ import { TLPolicy } from './policy.mjs';
         this.action = null;
         this.arenaCloseUntil = 0;
         this.suppressed = new Map();
+        this.warehouseReservations = new Map();
+        this.loadWarehouseReservations(this.roleHint);
         this.lockedNoticeKeys = new Set();
         this.id = crypto.randomUUID?.() || Math.random().toString(36).slice(2);
         this.ledger = null;
         this.roleId = 0;
+        this.autoLockRoleId = 0;
+        this.autoLockedIds = [];
+        this.autoLockClearIds = [];
+        this.autoLockMoveIds = new Map();
         this.activity = null;
         this.deaths = [];
         this.penalty = 0;
@@ -2205,6 +2255,8 @@ import { TLPolicy } from './policy.mjs';
         this.bridge = new Bridge((text, level) => this.log(text, level), this.roleHint);
         this.bridge.scoringNow = now;
         this.bridge.onMessage = (type, packet) => this.received(type, packet);
+        this.bridge.onManualEquipmentLockResponse = (roleId, equipId, locked) =>
+          this.manualEquipmentLockResponse(roleId, equipId, locked);
         this.bridge.onTowerEnd = () => this.towerEnded();
         this.bridge.onLateResponse = (waiter, packet, elapsedMs) => this.lateResponse(waiter, packet, elapsedMs);
         this.bridge.recordStats = (packet, saleBalance) => {
@@ -2313,6 +2365,129 @@ import { TLPolicy } from './policy.mjs';
         this.gearResults = P.array(saved?.results).filter((r) => r && typeof r.text === 'string').slice(0, 10);
         this.gearRejected = P.gearRejected(readStorage(PREFIX + ':gearRejected:' + id, []), now);
         this.saveGearState();
+      }
+      ensureAutoLockState(id) {
+        id = P.num(id);
+        if (!Number.isSafeInteger(id) || id <= 0 || this.autoLockRoleId === id) return;
+        this.autoLockRoleId = id;
+        const saved = readStorage(PREFIX + ':autoLocked:' + id, []),
+          owned = Array.isArray(saved) ? saved : P.array(saved?.ids),
+          clear = Array.isArray(saved) ? [] : P.array(saved?.clearIds);
+        const positiveIds = values => [...new Set(P.array(values).map(value => P.num(value))
+          .filter(value => Number.isSafeInteger(value) && value > 0))];
+        this.autoLockedIds = positiveIds(owned);
+        this.autoLockClearIds = positiveIds(clear);
+        this.autoLockMoveIds = new Map();
+        this.saveAutoLockState();
+      }
+      saveAutoLockState() {
+        if (!this.autoLockRoleId) return;
+        const positiveIds = values => [...new Set(P.array(values).map(value => P.num(value))
+          .filter(value => Number.isSafeInteger(value) && value > 0))];
+        writeStorage(PREFIX + ':autoLocked:' + this.autoLockRoleId, {
+          ids: positiveIds(this.autoLockedIds),
+          clearIds: positiveIds(this.autoLockClearIds),
+        });
+      }
+      autoLockContext(s) {
+        const roleId = P.num(s?.role?.id);
+        if (roleId) this.ensureAutoLockState(roleId);
+        const moveIds = [...(this.autoLockMoveIds?.values?.() || [])].flat()
+          .map(value => P.num(value)).filter(value => Number.isSafeInteger(value) && value > 0);
+        return { ...s, ledger: this.ledger, autoLockedIds: P.array(this.autoLockedIds), autoLockClearIds: P.array(this.autoLockClearIds),
+          autoLockClearRequested: P.array(this.autoLockClearIds).length > 0,
+          autoLockMoveIds: [...new Set(moveIds)] };
+      }
+      reconcileAutoLockState(s) {
+        if (!Array.isArray(s?.equipments) || !Array.isArray(s?.warehouseEquips)) return;
+        const bag = new Map(s.equipments.map(eq => [P.num(eq?.id), eq])),
+          warehouse = new Set(s.warehouseEquips.map(eq => P.num(eq?.id)).filter(id => id > 0)),
+          owned = this.autoLockedIds.filter(id => {
+            const eq = bag.get(P.num(id));
+            return eq ? !!eq.isLocked || !!P.autoLockReason(eq, s, this.prefs, this.ledger) : warehouse.has(P.num(id));
+          }),
+          clear = this.autoLockClearIds.filter(id => {
+            const eq = bag.get(P.num(id));
+            return !!eq?.isLocked;
+          });
+        if (owned.length !== this.autoLockedIds.length || clear.length !== this.autoLockClearIds.length) {
+          this.autoLockedIds = owned;
+          this.autoLockClearIds = clear;
+          this.saveAutoLockState();
+        }
+      }
+      reconcileAutoLockMoves(plans) {
+        if (!this.autoLockMoveIds?.size) return;
+        const moveKeys = new Set(P.array(plans).filter(a => a?.type === 'EQUIP_ITEM' ||
+          a?.type === 'WAREHOUSE_DEPOSIT' && a.payload?.roleEquipId != null).map(a => a.key));
+        for (const key of this.autoLockMoveIds.keys())
+          if (!moveKeys.has(key)) this.autoLockMoveIds.delete(key);
+      }
+      autoLockPendingCount(s) {
+        const context = this.autoLockContext(s);
+        return P.autoLockPendingCount(context, this.prefs);
+      }
+      clearAutoLocks() {
+        const roleId = P.num(this.bridge?.character?.()?.role?.id) || P.num(this.roleId) || P.num(this.roleHint);
+        if (!roleId) return { queued: 0, roleId: 0 };
+        this.ensureAutoLockState(roleId);
+        const ids = new Set([...P.array(this.autoLockedIds), ...P.array(this.autoLockClearIds)]
+          .map(value => P.num(value)).filter(value => Number.isSafeInteger(value) && value > 0));
+        if (this.autoLockInflight?.roleId === roleId && this.autoLockInflight.locked)
+          ids.add(this.autoLockInflight.equipId);
+        const queued = ids.size;
+        if (!queued) return { queued: 0, roleId };
+        this.autoLockedIds = [];
+        this.autoLockClearIds = [...ids];
+        this.autoLockMoveIds.clear();
+        for (const id of ids)
+          this.suppressed?.delete('SET_EQUIPMENT_LOCK:' + JSON.stringify({ roleEquipId: id, locked: false }));
+        this.saveAutoLockState();
+        this.log('已加入自动锁定清理队列：' + queued + ' 件');
+        this.paint();
+        return { queued, roleId };
+      }
+      manualEquipmentLockResponse(roleId, equipId, locked) {
+        roleId = P.num(roleId); equipId = P.num(equipId);
+        const currentRole = P.num(this.autoLockRoleId) || P.num(this.roleId) || P.num(this.roleHint) ||
+          P.num(this.bridge?.character?.()?.role?.id);
+        if (!roleId || !equipId || roleId !== currentRole || typeof locked !== 'boolean') return false;
+        this.ensureAutoLockState(roleId);
+        this.autoLockedIds = this.autoLockedIds.filter(id => P.num(id) !== equipId);
+        this.autoLockClearIds = this.autoLockClearIds.filter(id => P.num(id) !== equipId);
+        for (const [key, ids] of this.autoLockMoveIds || []) {
+          const remaining = ids.filter(id => P.num(id) !== equipId);
+          if (remaining.length) this.autoLockMoveIds.set(key, remaining);
+          else this.autoLockMoveIds.delete(key);
+        }
+        this.saveAutoLockState();
+        this.paint();
+        return true;
+      }
+      autoLockResult(a, roleId, success, message) {
+        const id = P.num(a?.payload?.roleEquipId);
+        if (!id) return;
+        this.ensureAutoLockState(roleId);
+        const owned = new Set(this.autoLockedIds), clear = new Set(this.autoLockClearIds);
+        if (a.payload.locked) {
+          if (success && !clear.has(id)) owned.add(id);
+          else owned.delete(id);
+        } else if (success) {
+          if (a.autoLockStale) owned.delete(id);
+          if (a.autoLockClear) clear.delete(id);
+          if (a.autoLockMove) owned.delete(id);
+        }
+        this.autoLockedIds = [...owned];
+        this.autoLockClearIds = [...clear];
+        this.saveAutoLockState();
+        if (success) this.log(a.label + '：完成', 'success');
+        else {
+          this.log(a.label + '：' + (message || '操作未成功'), 'warning');
+          this.suppress(a, 300000);
+        }
+      }
+      finishAutoLockMove(key) {
+        if (key != null) this.autoLockMoveIds?.delete(key);
       }
       saveGearState() {
         if (!this.gearRoleId) return;
@@ -2772,13 +2947,17 @@ import { TLPolicy } from './policy.mjs';
         return { day: r.day, rounds: 0, retries: 0, roundOpen: false, cleared: 0, runs: 0, failures: 0,
           refusals: 0, lastRunId: null, lastResult: null, ...ledger?.rings };
       }
-      // 秦皇地宫 with 自动组队 (P.partyPlan): one party step instead of a lone battle. True when the step took this tick.
-      async partyTurn(s, runtime, now) {
+      waitingForPartyFrame(s, now) {
         if (this.prefs.battle?.party && this.bridge.partyFramePending?.(s.role?.id, s.role?.mapId, now)) {
           this.reason = '等待秦皇地宫战斗状态';
           this.paint();
           return true;
         }
+        return false;
+      }
+      // 秦皇地宫 with 自动组队 (P.partyPlan): one party step instead of a lone battle. True when the step took this tick.
+      async partyTurn(s, runtime, now) {
+        if (this.waitingForPartyFrame(s, now)) return true;
         const a = P.partyPlan(s, this.prefs, now, { stage: runtime.stage, members: P.array(runtime.party).length,
           blocked: (key) => (this.suppressed.get(key) || 0) > now });
         if (!a || (this.suppressed.get(a.key) || 0) > now) return false;
@@ -2942,6 +3121,7 @@ import { TLPolicy } from './policy.mjs';
         if (this.ledger) writeStorage(this.ledgerKey(), this.ledger);
       }
       setRole(id) {
+        this.ensureAutoLockState(id);
         this.ensureGearState(id);
         if (this.roleId !== id || this.ledger?.day !== gameDay()) {
           if (this.roleId !== id) {
@@ -2950,6 +3130,7 @@ import { TLPolicy } from './policy.mjs';
             this.lockedNoticeKeys = new Set();
           }
           this.roleId = id;
+          this.loadWarehouseReservations(id);
           // Recruiting teams and two-hour rounds can span game midnight.
           const yesterday = new Date(Date.now() - 24 * 60 * 60 * 1000);
           this.invasionPriorRefused = readStorage(this.ledgerKey(gameDay(yesterday)), null)?.invasion?.refused;
@@ -3013,7 +3194,6 @@ import { TLPolicy } from './policy.mjs';
       }
       async reconcileRole(now = Date.now()) {
         if (this.busy || now - (this.lastReconcileAt ?? -Infinity) < 30000) return;
-        this.lastReconcileAt = now;
         await this.execute({
           kind: 'request',
           type: 'ENTER_GAME',
@@ -3156,15 +3336,22 @@ import { TLPolicy } from './policy.mjs';
         if (!s) return [];
         this.setRole(P.num(s.role.id));
         this.cleanPetLedger(s.pets);
-        return this.planningPass(s, this.prefs)
+        const showLockCount = this.prefs.lock?.enabled;
+        const entries = this.planningPass(s, this.prefs)
+          .filter((a) => !(showLockCount && a.type === 'SET_EQUIPMENT_LOCK' && a.payload.locked))
+          .slice(0, showLockCount ? 11 : 12)
           .map((a) => ({
             type: a.type,
-            label: a.label,
+            label: a.warehouseMaterialBlocked || a.warehouseWithdrawBlocked
+              ? a.label + '：' + (a.warehouseMaterialBlocked || a.warehouseWithdrawBlocked) : a.label,
             coinCost: a.moneyCost,
             expCost: a.expCost,
             requiresTown: a.requiresTown,
-          }))
-          .slice(0, 12);
+          }));
+        if (showLockCount) entries.push({ type: 'SET_EQUIPMENT_LOCK',
+          label: '等待自动锁定的装备：' + this.autoLockPendingCount(s) + ' 件',
+          coinCost: 0, expCost: 0, requiresTown: false });
+        return entries;
       }
       hudStatus() {
         const role = this.bridge.character()?.role, now = Date.now();
@@ -3330,7 +3517,7 @@ import { TLPolicy } from './policy.mjs';
             active: s?.pets?.pets.find((entry) => entry.pet.id === s.pets.activePetId) || null,
             eggs: s ? P.petEggs(s).reduce((sum, item) => sum + P.num(item.count), 0) : null,
             list: s?.pets?.pets || null },
-          version: '2.0.2',
+          version: '2.1.0',
         };
       }
       // At most one 预约 a second, while the autopilot runs; the next state shows whether the queue took it.
@@ -3363,6 +3550,12 @@ import { TLPolicy } from './policy.mjs';
         if (type === 'ENTER_GAME_RESPONSE' && packet.success) {
           this.invasionVisit = null;
           this.invasionAwaitPush = false;
+          const settled = this.uncertainWaiter;
+          if (settled && this.bridge.onReconciled?.(settled)) {
+            this.bridge.lateWaiters?.delete(settled);
+            clearTimeout(settled.lateTimer);
+          }
+          this.uncertainWaiter = null;
           this.uncertain = false;
           if (this.lastFailure && !this.lastFailure.reconciledAt)
             this.lastFailure.reconciledAt = new Date().toISOString();
@@ -3425,6 +3618,7 @@ import { TLPolicy } from './policy.mjs';
       tradeContext(s) {
         return { ...s, tradeProgress: this.tradeData(P.num(s.role?.id)).progress,
           tradeSuppressed: this.suppressed, warehouseSuppressed: this.suppressed,
+          warehouseReservations: [...this.warehouseReservationMap(P.num(s.role?.id)).values()],
           activity: this.activity || this.arenaPending || s.activity,
           invasionVisit: this.invasionVisit || s.invasionVisit };
       }
@@ -3464,18 +3658,123 @@ import { TLPolicy } from './policy.mjs';
       }
       warehouseMoveResult(a, before, success, message) {
         if (success) {
+          if (a.withdrawalFor) this.rememberWarehouseNeed(a, P.num(before.role?.id));
           this.bridge.invalidateTradeInventory(before.trade);
-          this.log(a.label + '：完成', 'success');
+          this.log(a.label + '\uff1a\u5b8c\u6210', 'success');
           return;
         }
-        this.log(a.label + '：' + (message || '操作未成功'), 'warning');
-        this.suppress(a, 1800000);
+        if (a.withdrawalFor) this.forgetPendingWarehouseNeed(a, P.num(before.role?.id));
+        this.log(a.label + '\uff1a' + (message || '\u64cd\u4f5c\u672a\u6210\u529f'), 'warning');
+        this.suppress(a, a.warehouseMaterial || a.withdrawalFor ? 600000 : 1800000);
+      }
+      warehouseReservationKey(record) {
+        return JSON.stringify([P.num(record.itemId), !!record.isBound, record.actionType, record.actionKey]);
+      }
+      warehouseReservationMap(role) {
+        const id = P.num(role), activeRole = P.num(this.roleId || this.roleHint);
+        if (id === activeRole) return this.warehouseReservations ||= new Map();
+        return new Map(P.array(readTagged('warehouseNeeds', id, []))
+          .filter(record => record && P.num(record.role) === id && P.num(record.itemId) > 0 &&
+            record.actionType && record.actionKey)
+          .map(record => [this.warehouseReservationKey(record), record]));
+      }
+      loadWarehouseReservations(role) {
+        this.warehouseReservations = new Map(P.array(readTagged('warehouseNeeds', role, []))
+          .filter(record => record && P.num(record.itemId) > 0 && record.actionType && record.actionKey &&
+            (!P.num(role) || P.num(record.role) === P.num(role)))
+          .map(record => [this.warehouseReservationKey(record), record]));
+      }
+      saveWarehouseReservations(role = this.roleId || this.roleHint, reservations = this.warehouseReservations) {
+        if (role && reservations instanceof Map)
+          writeStorage(taggedKey('warehouseNeeds', role), [...reservations.values()]);
+      }
+      beginWarehouseNeed(a, role) {
+        const need = a.withdrawalFor;
+        if (!need?.actionType || !need.actionKey || !P.num(need.itemId) || !P.num(role)) return;
+        const reservations = this.warehouseReservationMap(role);
+        const record = { role: P.num(role), itemId: P.num(need.itemId), count: P.num(need.count),
+          pendingCount: P.num(need.count), isBound: !!need.isBound,
+          actionType: need.actionType, actionKey: need.actionKey, at: Date.now() };
+        const key = this.warehouseReservationKey(record), previous = reservations.get(key);
+        if (previous) {
+          record.count += P.num(previous.count);
+          record.pendingCount = P.num(need.count);
+        }
+        reservations.set(key, record);
+        this.saveWarehouseReservations(role, reservations);
+      }
+      rememberWarehouseNeed(a, role) {
+        const need = a.withdrawalFor;
+        if (!need?.actionType || !need.actionKey || !P.num(need.itemId) || !P.num(role)) return;
+        const reservations = this.warehouseReservationMap(role);
+        const record = { role: P.num(role), itemId: P.num(need.itemId), count: P.num(need.count),
+          isBound: !!need.isBound, actionType: need.actionType, actionKey: need.actionKey, at: Date.now() };
+        const key = this.warehouseReservationKey(record), previous = reservations.get(key);
+        if (previous?.pendingCount) record.count = P.num(previous.count);
+        else if (previous) record.count += P.num(previous.count);
+        reservations.set(key, record);
+        this.saveWarehouseReservations(role, reservations);
+      }
+      forgetPendingWarehouseNeed(a, role) {
+        const need = a.withdrawalFor;
+        if (!need?.actionType || !need.actionKey || !P.num(role)) return;
+        const reservations = this.warehouseReservationMap(role),
+          key = this.warehouseReservationKey({ ...need, role }), previous = reservations.get(key);
+        if (!previous?.pendingCount) return;
+        previous.count -= P.num(previous.pendingCount);
+        delete previous.pendingCount;
+        if (previous.count > 0) previous.at = Date.now();
+        else reservations.delete(key);
+        this.saveWarehouseReservations(role, reservations);
+      }
+      releaseWarehouseNeed(a, role) {
+        const reservations = this.warehouseReservationMap(role);
+        if (!reservations.size) return;
+        let changed = false;
+        for (const [key, record] of reservations)
+          if (P.num(record.role) === P.num(role) && record.actionType === a.type && record.actionKey === a.key) {
+            reservations.delete(key);
+            changed = true;
+          }
+        if (changed) this.saveWarehouseReservations(role, reservations);
+      }
+      reconcileWarehouseNeeds(plans, role, now = Date.now()) {
+        const reservations = this.warehouseReservationMap(role);
+        if (!reservations.size) return;
+        const active = new Set();
+        for (const a of P.array(plans)) {
+          if (a?.key && a?.type) active.add(JSON.stringify([a.type, a.key]));
+          const need = a?.withdrawalFor;
+          if (need?.actionType && need.actionKey)
+            active.add(JSON.stringify([need.actionType, need.actionKey]));
+        }
+        let changed = false;
+        for (const [key, record] of reservations)
+          if (P.num(record.role) !== P.num(role) ||
+              !active.has(JSON.stringify([record.actionType, record.actionKey])) &&
+              now - P.num(record.at) >= 60000) {
+            reservations.delete(key);
+            changed = true;
+          }
+        if (changed) this.saveWarehouseReservations(role, reservations);
       }
       planningPass(state, prefs, now = Date.now()) {
         const clock = this.planNow || monotonicNow, started = clock();
         try {
-          const context = prefs.trade?.enabled ? this.tradeContext(state) : { ...state, warehouseSuppressed: this.suppressed };
-          const s = this.gearState(context, now);
+          const base = this.autoLockContext(state),
+            context = prefs.trade?.enabled ? this.tradeContext(base) : {
+            ...base, warehouseSuppressed: this.suppressed,
+            warehouseReservations: [...this.warehouseReservationMap(P.num(state?.role?.id)).values()],
+          };
+          const gear = this.gearState(context, now);
+          this.reconcileAutoLockState(gear);
+          const s = { ...this.autoLockContext(gear),
+            warehouseReservations: [...this.warehouseReservationMap(P.num(state?.role?.id)).values()] };
+          const finish = (plans) => {
+            this.reconcileWarehouseNeeds(plans, P.num(state?.role?.id), now);
+            this.reconcileAutoLockMoves(plans);
+            return plans;
+          };
           const onLocked = (notice) => {
             if (!notice?.key || !notice.text) return;
             const key = P.num(state?.role?.id) + ':' + notice.key;
@@ -3484,11 +3783,12 @@ import { TLPolicy } from './policy.mjs';
             seen.add(key);
             this.log(notice.text, 'warning');
           };
-          if (!prefs.rings?.enabled && !prefs.invasion?.enabled) return P.plans(s, prefs, this.ledger, now, onLocked);
-          return P.plans({ ...s, invasionVisit: this.invasionVisit, invasionPriorRefused: this.invasionPriorRefused,
+          if (!prefs.rings?.enabled && !prefs.invasion?.enabled)
+            return finish(P.plans(s, prefs, this.ledger, now, onLocked));
+          return finish(P.plans({ ...s, invasionVisit: this.invasionVisit, invasionPriorRefused: this.invasionPriorRefused,
             activity: this.activity || this.arenaPending || s.activity,
             ...this.ringsTiming(s, now) }, prefs,
-          { ...this.ledger, rings: this.ringsDaily(s.rings) }, now, onLocked);
+          { ...this.ledger, rings: this.ringsDaily(s.rings) }, now, onLocked));
         } finally {
           const ended = clock(), ms = Math.max(0, ended - started), at = this.now?.() ?? Date.now();
           this.nextPlanAt = ended + 4 * ms;
@@ -3506,6 +3806,50 @@ import { TLPolicy } from './policy.mjs';
       }
       suppress(a, ms = 300000) {
         this.suppressed.set(a.key, Date.now() + ms);
+      }
+      reservationDeferred(a, now = Date.now()) {
+        const key = a.autoLockMoveKey || a.key || a.type;
+        return (this.reservationWaits?.get(key)?.until ?? -Infinity) > now;
+      }
+      deferReservation(a, error) {
+        const waits = this.reservationWaits ||= new Map();
+        const key = a.autoLockMoveKey || a.key || a.type, type = error.responseType || responseType(a);
+        const blocker = error.reservationBlocker;
+        const episodes = this.reservationEpisodes ||= new WeakSet();
+        const reported = (blocker && episodes.has(blocker)) || [...waits.values()].some(wait => wait.type === type);
+        const until = Date.now() + RESERVATION_RETRY_MS;
+        if (blocker) episodes.add(blocker);
+        if (!reported) {
+          const family = reservationFamily[a.family] || '操作';
+          this.log('上个' + family + '还在等服务器回应，稍后再试');
+        }
+        waits.set(key, { type, until, available: error.reservationAvailable });
+        this.suppressed.set(key, until);
+        if (error.reservationAvailable?.()) this.refreshReservationWaits();
+        else this.timer?.soon?.(RESERVATION_RETRY_MS);
+        return until;
+      }
+      refreshReservationWaits() {
+        const now = Date.now();
+        let released = false;
+        for (const [key, wait] of this.reservationWaits || []) {
+          const available = wait.available?.();
+          if ((available || now >= wait.until) && this.suppressed.get(key) === wait.until)
+            this.suppressed.delete(key);
+          else if (!available && now < wait.until && !this.suppressed.has(key))
+            this.suppressed.set(key, wait.until);
+          if (available) {
+            this.reservationWaits.delete(key);
+            released = true;
+          }
+        }
+        if (released) this.timer?.soon?.(ACTION_GAP_MS + 20);
+      }
+      requestAction(a, beforeSend) {
+        const timeout = this.responseTimeout();
+        if (this.bridge.reservesResponses) return this.bridge.request(a, timeout, beforeSend);
+        beforeSend?.();
+        return this.bridge.request(a, timeout);
       }
       // A full pet bar must not pause the autopilot: hatching and breeding claims wait (P.petRoomBlocked).
       petRoomRefused(a, message, before) {
@@ -3592,10 +3936,11 @@ import { TLPolicy } from './policy.mjs';
           return true;
         });
         if (!queries.length) return;
-        const batch = { multiple: queries.length > 1, completed: new Set(), unattributed: 0 };
+        const batch = { multiple: queries.length > 1, completed: new Set(), started: [], unattributed: 0 };
         // Quiet queries (frequent background reads) log only their failures.
         const loud = queries.filter((a) => !a.quiet);
-        if (batch.multiple && loud.length) this.log('查询：' + loud.map((a) => a.label).join('、'));
+        if (batch.multiple && loud.length && !this.bridge.reservesResponses)
+          this.log('查询：' + loud.map((a) => a.label).join('、'));
         await Promise.all(queries.map(async (a) => {
           const key = responseKey(a);
           (this.pendingQueries ||= new Map()).set(key, a);
@@ -3610,6 +3955,8 @@ import { TLPolicy } from './policy.mjs';
       }
       async execute(a, queryBatch = null) {
         if (this.reloading) return;
+        this.refreshReservationWaits();
+        if (this.reservationDeferred(a)) return;
         if (a.type === 'COMBAT_START') {
           const role = this.bridge.state()?.role;
           if (this.bridge.pendingBattleStart?.(role?.id, a.payload?.mapId ?? role?.mapId)) {
@@ -3636,7 +3983,7 @@ import { TLPolicy } from './policy.mjs';
         const petSignature = () => JSON.stringify(['pets', 'activePetId', 'pendingRewards']
           .map((key) => this.bridge.cache.pets?.state?.[key]));
         const petBefore = petSignature();
-        const snapshot = this.bridge.state(), before = snapshot && { ...snapshot, gearProfile: this.gearProfile };
+        const snapshot = this.bridge.state(), before = snapshot && { ...this.autoLockContext(snapshot), gearProfile: this.gearProfile };
         const petSession = this.bridge.cache.petHall;
         if (!before) return;
         const market = a.type === 'MARKET_COMMAND', trade = market && !a.readOnly;
@@ -3647,11 +3994,24 @@ import { TLPolicy } from './policy.mjs';
           a = P.tradeSells(before, this.prefs.trade).find(current => current.key === a.key);
           if (!a || (this.suppressed.get(a.key) ?? -Infinity) > Date.now()) return;
         }
-        if (a.warehouseMove) {
+        if (a.withdrawalFor || a.warehouseMaterial) {
           if (!this.enabled) return;
-          const current = P.warehouseItemPlans({ ...before, warehouseSuppressed: this.suppressed }, this.prefs, Date.now());
+          const current = this.planningPass(before, this.prefs, Date.now()).find(move => move.key === a.key);
+          if (!current) return;
+          a = current;
+        } else if (a.warehouseMove) {
+          if (!this.enabled) return;
+          const current = P.warehouseItemPlans({ ...before, warehouseSuppressed: this.suppressed,
+            warehouseReservations: [...this.warehouseReservationMap(P.num(before.role?.id)).values()] }, this.prefs, Date.now());
           a = current.find(move => move.key === a.key);
           if (!a) return;
+        }
+        if (a.warehouseWithdrawBlocked || a.warehouseMaterialBlocked) {
+          const blocked = a.warehouseWithdrawBlocked || a.warehouseMaterialBlocked;
+          this.suppress(a, 600000);
+          this.log(a.label + '\uff1a' + blocked + '\uff0c10\u5206\u949f\u540e\u91cd\u8bd5', 'warning');
+          this.paint();
+          return;
         }
         const buyFunds = a.tradeBuy ? P.tradeFunds(before, a.payload.currency) : null;
         if (a.breedSuccess) {
@@ -3677,55 +4037,103 @@ import { TLPolicy } from './policy.mjs';
               (a.requiresTown && P.num(before.role.mapId) !== P.num(before.rings?.townId))) return;
           if (ringsCommand && !a.readOnly) a.payload.revision = before.rings.revision;
           if (a.ringsPotion) a = current;
-          if (a.type === 'COMBAT_START') this.ringsStartAt = Date.now();
         }
-        const check = P.materialCheck(a, before, this.prefs);
+        const check = P.materialCheck(a, before, this.prefs, this.ledger);
         if (!check.ok || !P.allowed(a, before, this.prefs, this.ledger)) {
+          if (!a.withdrawalFor) this.releaseWarehouseNeed(a, P.num(before.role?.id));
           this.reason = a.label + '：' + (check.ok ? '当前资源或预算不足' : check.reason);
           this.log(this.reason, 'warning');
           this.suppress(a, a.ringsPotion ? 5000 : 60000);
+          this.finishAutoLockMove(a.key);
           if (!queryBatch) this.lastLocal = Date.now();
           this.paint();
           return;
+        }
+        if (!a.autoLock && (a.type === 'EQUIP_ITEM' || a.type === 'WAREHOUSE_DEPOSIT')) {
+          const targets = P.autoLockMoveTargets(a, before);
+          if (targets.length) {
+            const moveKey = a.key || JSON.stringify([a.type, a.payload]);
+            a.key ||= moveKey;
+            this.autoLockMoveIds ||= new Map();
+            this.autoLockMoveIds.set(moveKey, [...new Set([...(this.autoLockMoveIds.get(moveKey) || []), ...targets])]);
+            const id = targets[0], eq = P.array(before.equipments).find(item => P.num(item.id) === id),
+              name = eq?.equipTmpl?.name || eq?.name || String(id), key = 'autoLockMoveUnlock:' + moveKey + ':' + id,
+              unlock = { type: 'SET_EQUIPMENT_LOCK', payload: { roleEquipId: id, locked: false },
+                label: '解除脚本锁定「' + name + '」以便换装', family: 'lock', key, inBattle: true,
+                autoLock: true, autoLockMove: true, autoLockMoveKey: moveKey };
+            if ((this.suppressed.get(key) || 0) > Date.now()) {
+              this.reason = unlock.label;
+              this.paint();
+              return;
+            }
+            await this.execute(unlock);
+            return;
+          }
         }
         if (!queryBatch) {
           this.busy = true;
           this.action = a;
           this.reason = a.label;
         }
-        if (a.family === 'invasion') {
-          this.invasionVisit ||= { refusals: 0, travelAttempts: 0, at: Date.now() };
-          if (a.payload.action === 'join' || a.payload.action === 'create') {
-            this.invasionAwaitPush = false;
-            this.invasionVisit.joinPush = false;
+        const autoLockRequest = a.autoLock ? { roleId: P.num(before.role.id),
+          equipId: P.num(a.payload?.roleEquipId), locked: !!a.payload?.locked } : null;
+        let dispatched = false;
+        const beforeSend = () => {
+          dispatched = true;
+          this.reservationWaits?.delete(a.autoLockMoveKey || a.key || a.type);
+          if (autoLockRequest) this.autoLockInflight = autoLockRequest;
+          if (a.key === 'reconcile-role') this.lastReconcileAt = Date.now();
+          if (a.family === 'rings' && a.type === 'COMBAT_START') this.ringsStartAt = Date.now();
+          if (a.family === 'invasion') {
+            this.invasionVisit ||= { refusals: 0, travelAttempts: 0, at: Date.now() };
+            if (a.payload.action === 'join' || a.payload.action === 'create') {
+              this.invasionAwaitPush = false;
+              this.invasionVisit.joinPush = false;
+            }
+          } else if (!welfareBet && !trade && !a.autoLock && !a.withdrawalFor) this.charge(a);
+          // Stamped before sending: an unanswered request must not lead to a second pill.
+          if (a.doubleExp) {
+            this.ledger.tianlingUsedAt = Date.now();
+            this.saveLedger();
           }
-        } else if (!welfareBet && !trade) this.charge(a);
-        // Stamped before sending: an unanswered request must not lead to a second pill.
-        if (a.doubleExp) {
-          this.ledger.tianlingUsedAt = Date.now();
-          this.saveLedger();
-        }
-        if (!queryBatch?.multiple && !a.quiet) this.log(a.label);
-        this.paint();
-        try {
           if (a.ringsPotion) {
             const field = a.potionAttr === 'MP' ? 'mp' : 'hp';
             this.ringsPotionAt = Date.now();
             this.ringsPotionLast = { attr: a.potionAttr, field, value: this.bridge.ringsCombatState?.[field], pending: true };
           }
+          if (a.withdrawalFor) this.beginWarehouseNeed(a, P.num(before.role?.id));
+          else this.releaseWarehouseNeed(a, P.num(before.role?.id));
+          if (a.quiet || a.warehouseMaterial || a.withdrawalFor) return;
+          if (!queryBatch?.multiple) this.log(a.label);
+          else if (this.bridge.reservesResponses) {
+            queryBatch.started.push(a.label);
+            if (queryBatch.started.length === 1)
+              void Promise.resolve().then(() => this.log('查询：' + queryBatch.started.join('、')));
+          }
+        };
+        this.paint();
+        try {
           if (a.unequipFirst) {
-            if (!(await this.takeOff(a))) return;
+            if (!(await this.takeOff(a))) { this.finishAutoLockMove(a.key); return; }
             const current = this.bridge.state() || before,
-              check = P.materialCheck({ ...a, unequipFirst: null }, current, this.prefs);
+              check = P.materialCheck({ ...a, unequipFirst: null }, current, this.prefs, this.ledger);
             if (!check.ok) {
               this.reason = a.label + '：' + check.reason;
               this.log(this.reason, 'warning');
               this.suppress(a, 60000);
+              this.finishAutoLockMove(a.key);
               this.paint();
               return;
             }
           }
-          const result = await this.bridge.request(a, this.responseTimeout());
+          const result = await this.requestAction(a, beforeSend);
+          if (a.autoLock) {
+            this.autoLockResult(a, P.num(before.role?.id), result.success ?? result.code === 200,
+              result.data?.message || result.message);
+            return;
+          }
+          if (a.type === 'EQUIP_ITEM' || a.type === 'WAREHOUSE_DEPOSIT' && a.payload?.roleEquipId != null)
+            this.finishAutoLockMove(a.key);
           if (a.type === 'COMBAT_START') {
             this.reason = '等待进入战斗';
             this.paint();
@@ -3773,8 +4181,15 @@ import { TLPolicy } from './policy.mjs';
           }
           if (welfareBet) { this.welfareResult(a, before, result); return; }
           if (a.petHatch && (result.success ?? result.code === 200)) {
-            await this.bridge.request({ type: 'PET_COMMAND', payload: { action: 'list', petId: '' },
-              responseType: 'PET_RESPONSE', readOnly: true }, this.responseTimeout());
+            const read = P.action('PET_COMMAND', { action: 'list', petId: '' }, '珍兽：list', 'pet',
+              { responseType: 'PET_RESPONSE', readOnly: true });
+            try { await this.bridge.request(read, this.responseTimeout()); }
+            catch (error) {
+              if (!responseBusy(error)) throw error;
+              this.bridge.petListRequired = true;
+              this.deferReservation(read, error);
+              return;
+            }
             const oldIds = new Set((before.pets?.pets || []).map((entry) => entry.pet.id));
             const added = (this.bridge.state()?.pets?.pets || []).filter((entry) => !oldIds.has(entry.pet.id));
             // Only an unambiguous result is screened: exactly one new pet. Anything else stays untouched.
@@ -3834,8 +4249,13 @@ import { TLPolicy } from './policy.mjs';
             if (P.countItem(after, a.stockItemId) >= this.prefs.shop.targetStock)
               delete this.ledger.restock[a.stockItemId];
           }
-          if (a.type === 'SMITHY_FORGE_PREVIEW' && Array.isArray(result.data))
-            this.bridge.cache.forgePreviews[a.payload.sectionBagId] = copy(result.data);
+          if (a.type === 'SMITHY_FORGE_PREVIEW' && Array.isArray(result.data)) {
+            const preview = copy(result.data), sectionId = P.num(a.payload.sectionBagId),
+              section = P.array(before.bagItems).find((item) => P.num(item.id) === sectionId),
+              materialId = P.num(section?.itemId ?? section?.itemTmpl?.id);
+            this.bridge.cache.forgePreviews[sectionId] = preview;
+            if (materialId > 0) this.bridge.cache.forgePreviews['item:' + materialId] = copy(preview);
+          }
           if (success && a.activity) {
             this.ledger.activities[a.activity] = P.num(this.ledger.activities[a.activity]) + 1;
             this.activity = {
@@ -3886,6 +4306,27 @@ import { TLPolicy } from './policy.mjs';
             this.pause('金币已低于保留额度，请核对当前资源');
           this.saveLedger();
         } catch (e) {
+          if (responseBusy(e)) {
+            this.deferReservation(a, e);
+            return;
+          }
+          if (a.type === 'EQUIP_ITEM' || a.type === 'WAREHOUSE_DEPOSIT' && a.payload?.roleEquipId != null)
+            this.finishAutoLockMove(a.key);
+          if (e.code === 'WORKER_STOPPING' || e.code === 'PERSISTENCE_BLOCKED') return;
+          if (e.code === 'CONNECTION_NOT_READY') {
+            this.reason = '等待游戏重连';
+            return;
+          }
+          if (e.code === 'SEND_FAILED') {
+            this.log(safeMessage(e.message), 'warning');
+            this.suppress(a, 15000);
+            return;
+          }
+          if (a.readOnly && e.code === 'DISCONNECTED') return;
+          if (a.autoLock && e.code === 'SERVER_ERROR') {
+            this.autoLockResult(a, P.num(before.role?.id), false, safeMessage(e.serverMessage || e.message));
+            return;
+          }
           if (a.warehouseMove && e.code === 'SERVER_ERROR') {
             this.warehouseMoveResult(a, before, false, safeMessage(e.serverMessage || e.message));
             return;
@@ -3899,6 +4340,7 @@ import { TLPolicy } from './policy.mjs';
             return;
           }
           const timedOut = e.code === 'RESPONSE_TIMEOUT', now = Date.now();
+          const needsSnapshot = ['DISCONNECTED', 'STATE_SYNC_FAILED', 'INTERFERENCE'].includes(e.code);
           const timeoutPause = timedOut && (a.family !== 'rings' || a.readOnly) && this.recordResponseTimeout(e, now)
             ? '服务器 10 分钟内 3 次没有回应（最近一次：' + a.label + '）'
             : null;
@@ -3913,7 +4355,7 @@ import { TLPolicy } from './policy.mjs';
             }
             return;
           }
-          if (a.readOnly && e.code === 'SERVER_ERROR_UNATTRIBUTED') {
+          if (e.code === 'SERVER_ERROR_UNATTRIBUTED') {
             this.suppress(a, 60000);
             if (queryBatch) queryBatch.unattributed++;
             else this.log('服务器返回错误，1 个查询稍后重试', 'warning');
@@ -3924,6 +4366,12 @@ import { TLPolicy } from './policy.mjs';
             this.suppress(a, 300000);
             this.saveLedger();
             if (timeoutPause) this.pauseForTimeout(timeoutPause);
+            return;
+          }
+          if (a.readOnly && a.key !== 'reconcile-role' && (needsSnapshot ||
+              e.code === 'SERVER_ERROR' && this.bridge.reservesResponses)) {
+            this.log(safeMessage(e.message), 'warning');
+            this.suppress(a, 60000);
             return;
           }
           if (trialClaim && e.code === 'SERVER_ERROR') {
@@ -3963,6 +4411,7 @@ import { TLPolicy } from './policy.mjs';
             return;
           }
           this.uncertain = true;
+          if (!a.readOnly) this.uncertainWaiter = e.waiter || null;
           this.lastFailure = {
             occurredAt: new Date().toISOString(),
             actionType: a.type,
@@ -3991,11 +4440,13 @@ import { TLPolicy } from './policy.mjs';
             this.log(safeMessage(e.message) + '；重新读取角色后继续托管', 'warning');
           else if (timedOut && this.prefs.reconnect.enabled)
             this.log(a.label + '：响应超时，结果未确认；先重新读取角色核对结果，再继续托管', 'warning');
-          else if (!this.bridge.connected && this.prefs.reconnect.enabled)
-            this.log(safeMessage(e.message), 'warning');
+          else if (timedOut) this.pause(safeMessage(e.message) + '；请核对角色后重新开始');
+          else if (needsSnapshot || e.code === 'SERVER_ERROR' && this.bridge.reservesResponses)
+            this.log(safeMessage(e.message) + '；重新读取角色后继续托管', 'warning');
           else this.pause(safeMessage(e.message) + '；请核对角色后重新开始');
         } finally {
-          if (a.breedSuccess && this.bridge.cache.petHall === petSession) {
+          if (autoLockRequest && this.autoLockInflight === autoLockRequest) this.autoLockInflight = null;
+          if (dispatched && a.breedSuccess && this.bridge.cache.petHall === petSession) {
             delete this.bridge.cache.petHall[a.payload.petId];
             this.bridge.cache.pets = null;
             this.bridge.petListRequired = true;
@@ -4079,6 +4530,7 @@ import { TLPolicy } from './policy.mjs';
       }
       async tick() {
         if (this.reloading) return;
+        if (this.reservationWaits?.size) this.refreshReservationWaits();
         const character = this.bridge?.character?.(), statsRole = character?.role;
         const id = P.num(statsRole?.id);
         if (id && this.roleId && id !== this.roleId) this.setRole(id);
@@ -4096,6 +4548,20 @@ import { TLPolicy } from './policy.mjs';
           try { this.bridge.stores().get('online-lottery')?.query?.('open', 0); } catch {}
         }
         if (!this.enabled) {
+          if (this.autoLockClearIds?.length && !this.busy && this.bridge.connected && this.bridge.sessionReady &&
+              now - (this.lastLocal || 0) >= ACTION_GAP_MS) {
+            const pausedState = this.bridge.state();
+            if (pausedState) {
+              this.setRole(P.num(pausedState.role.id));
+              this.reconcileAutoLockState(pausedState);
+              const clear = this.planningPass(pausedState, this.prefs, now)
+                .find(action => action.autoLockClear && (this.suppressed.get(action.key) || 0) < now);
+              if (clear) {
+                await this.execute(clear);
+                return;
+              }
+            }
+          }
           if (this.gearCheck && !this.busy && this.bridge.connected && this.bridge.sessionReady) {
             const s = this.bridge.state();
             if (s) {
@@ -4164,7 +4630,8 @@ import { TLPolicy } from './policy.mjs';
           if (reads.length) this.executeQueries(reads).catch(e => this.pause(e.message));
         }
         if (!actionBlocked) {
-          const move = P.warehouseItemPlans({ ...s, warehouseSuppressed: this.suppressed }, this.prefs, now)
+          const move = P.warehouseItemPlans({ ...s, warehouseSuppressed: this.suppressed,
+            warehouseReservations: [...this.warehouseReservationMap(P.num(s.role?.id)).values()] }, this.prefs, now)
             .find(a => !this.bridge.responsePending?.(a));
           if (move) { await this.execute(move); return; }
         }
@@ -4250,7 +4717,7 @@ import { TLPolicy } from './policy.mjs';
             (this.activity && P.num(s.role.mapId) === this.activity.mapId);
         // 「队伍全员阵亡，战斗已停止。点击“战斗”离开队伍。」: 战斗 then only leaves the party (live on 2026-12-01).
         if (runtime.stage === 'idle' && P.array(runtime.party).length) {
-          if (actionBlocked) return;
+          if (actionBlocked || this.waitingForPartyFrame(s, now)) return;
           this.bridge.setBattle(true);
           if (this.bridge.battleStartReason) this.reason = this.bridge.battleStartReason;
           else {
