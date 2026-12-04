@@ -9,3 +9,10 @@ Node 22 runs the injected SEA entry point as CommonJS with built-in-only `requir
 `scripts/sea-cli.mjs` creates the preparation blob with the same Node binary it copies and injects `NODE_SEA_BLOB` with `postject`. It writes one platform-specific executable under `dist/` with the name `tl-win32-x64.exe`, `tl-linux-x64`, `tl-linux-arm64`, `tl-darwin-arm64`, or `tl-darwin-x64`. macOS builds remove the copied Node signature before injection and apply an ad hoc signature afterward. Windows signature removal is attempted when `signtool.exe` is available. Node documents this Windows step as optional.
 
 The repository's local `test/` directory is gitignored. If supplied `.js` tests are present and use CommonJS, a local `test/package.json` containing `{"type":"commonjs"}` restores their package scope under the root ESM package.
+
+## Releasing
+
+1. Set the version with `npm version <x.y.z> --no-git-tag-version` and write the notes to `docs/cli-release-notes/<x.y.z>.md`.
+2. On `main`, push the tag `cli-v<x.y.z>`. The workflow `.github/workflows/cli-release.yml` builds `tl.mjs` and the five executables, runs the smoke tests, and creates the GitHub release with `SHA256SUMS`. The release is never marked latest: the userscript's update check reads `releases/latest`, which must stay a userscript release (`v<x.y.z>`).
+3. The same workflow publishes `tl-idle-helper` to npm through trusted publishing (OIDC): the package trusts this repository's `cli-release.yml` on npmjs.com, so the job needs no token and no 2FA prompt, and npm attaches provenance. A new version can take a few minutes to show up in the registry.
+
