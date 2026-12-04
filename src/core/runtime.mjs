@@ -300,6 +300,7 @@ import { TLPolicy } from './policy.mjs';
     // The server answers in well under 0.1 s and takes requests back to back (measured 2026-11-20), so an action
     // follows the previous answer after a short gap, and a town errand follows the end of a fight shortly.
     const ACTION_GAP_MS = 300, TOWN_IDLE_MS = 500, UPKEEP_FIRST_MS = 120000;
+    const BATTLE_FRAME_FRESH_MS = 5000, BATTLE_START_RETRY_MS = 10000;
     function createTicker(fn, onFallback) {
       let worker = null, t = 0, ms = 0, mode = 'main';
       if (typeof Worker === 'function')
@@ -1275,7 +1276,16 @@ import { TLPolicy } from './policy.mjs';
           packet = { ...packet, data: P.ownCombat(packet.data, this.character()?.role?.id) };
         if (type === 'QINHUANG_RESPONSE' && packet.success && packet.data?.action === 'BROWSE')
           this.cache.qinhuang = { parties: copy(P.array(packet.data.parties)), at: Date.now() };
-        if (type === 'COMBAT_STATE') this.syncTargetRole(P.num(this.character()?.role?.id));
+        if (type === 'COMBAT_STATE') {
+          const roleId = P.num(this.character()?.role?.id);
+          this.syncTargetRole(roleId);
+          const stage = packet.data?.stage, previous = this.lastCombatFrame;
+          if (host.page.battleMenuToggle && packet.success !== false && typeof stage === 'string') {
+            if (stage === 'idle' || previous?.roleId !== roleId || this.lastMessage - previous.at >= BATTLE_FRAME_FRESH_MS)
+              this.warnedBattleMismatch = false;
+            this.lastCombatFrame = { roleId, stage, at: this.lastMessage };
+          }
+        }
         if (type === 'COMBAT_STATE' && (this.cache.rings?.rings?.run ||
             P.RINGS_MAP_IDS.includes(P.num(this.character()?.role?.mapId)))) {
           if (this.ringsCombat && packet.data?.stage !== 'running') this.invalidateRings();
@@ -1535,8 +1545,38 @@ import { TLPolicy } from './policy.mjs';
       character() { return host.page.character(this); }
       stores() { return host.page.stores(this); }
       components() { return host.page.components(this); }
-      battle() { return host.page.battle(this); }
-      setBattle(start) { return host.page.setBattle(this, start); }
+      battle() {
+        const battle = host.page.battle(this);
+        if (battle.stage !== 'idle' && this.warnedBattleMismatch) this.warnedBattleMismatch = false;
+        return battle;
+      }
+      setBattle(start) {
+        if (!start || !host.page.battleMenuToggle) return host.page.setBattle(this, start);
+        this.battleStartReason = null;
+        const battle = this.battle();
+        if (battle.stage !== 'idle') {
+          this.battleStartReason = '原页面已进入战斗';
+          return true;
+        }
+        const roleId = P.num(this.character?.()?.role?.id), now = Date.now(), frame = this.lastCombatFrame;
+        // A start through the menu would stop the battle if only the page reader missed the running stage.
+        if (frame && frame.roleId === roleId && frame.stage !== 'idle' && now - frame.at < BATTLE_FRAME_FRESH_MS) {
+          this.battleStartReason = '原页面战斗状态与服务器不一致，未重复点击「战斗」';
+          if (!this.warnedBattleMismatch) {
+            this.warnedBattleMismatch = true;
+            this.log(this.battleStartReason, 'warning');
+          }
+          return false;
+        }
+        this.warnedBattleMismatch = false;
+        if (this.lastBattleStart?.roleId === roleId && now - this.lastBattleStart.at < BATTLE_START_RETRY_MS) {
+          this.battleStartReason = '等待原页面进入战斗';
+          return false;
+        }
+        const clicked = host.page.setBattle(this, start, battle);
+        if (clicked) this.lastBattleStart = { roleId, at: now };
+        return clicked;
+      }
       nativeNpc(id) { return host.page.nativeNpc(this, id); }
       closeOwnedWindows() { return host.page.closeOwnedWindows(this); }
       closeArenaResult(doc) { return host.page.closeArenaResult(this, doc); }
@@ -3913,9 +3953,12 @@ import { TLPolicy } from './policy.mjs';
         // 「队伍全员阵亡，战斗已停止。点击“战斗”离开队伍。」: 战斗 then only leaves the party (live on 2026-12-01).
         if (runtime.stage === 'idle' && P.array(runtime.party).length) {
           if (actionBlocked) return;
-          this.log('秦皇地宫：队伍全员阵亡，离开队伍', 'warning');
           this.bridge.setBattle(true);
-          this.lastLocal = now;
+          if (this.bridge.battleStartReason) this.reason = this.bridge.battleStartReason;
+          else {
+            this.log('秦皇地宫：队伍全员阵亡，离开队伍', 'warning');
+            this.lastLocal = now;
+          }
           this.paint();
           return;
         }
@@ -4116,9 +4159,12 @@ import { TLPolicy } from './policy.mjs';
         if (runtime.stage === 'idle') {
           this.bridge.closeOwnedWindows();
           const started = this.bridge.setBattle(true);
-          this.reason = started ? '已通过原页面开始战斗' : '未找到原页面战斗入口，托管等待';
-          this.lastLocal = now;
-          this.log(this.reason, started ? 'info' : 'warning');
+          if (this.bridge.battleStartReason) this.reason = this.bridge.battleStartReason;
+          else {
+            this.reason = started ? '已通过原页面开始战斗' : '未找到原页面战斗入口，托管等待';
+            this.lastLocal = now;
+            this.log(this.reason, started ? 'info' : 'warning');
+          }
         } else this.reason = '战斗中：' + (map?.name || s.role.mapId) + (party ? '（队伍 ' + party + ' 人）' : '') +
           (!special && this.smartDecision ? ' · ' + this.smartDecision.reason : '');
         this.paint();

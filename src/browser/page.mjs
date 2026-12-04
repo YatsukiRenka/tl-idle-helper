@@ -60,6 +60,7 @@ import { TLRuntime } from '../core/runtime.mjs';
     }
     // The game page as the bridge reads it: the client's pinia stores and Vue components, and its own sockets.
     const page = {
+      battleMenuToggle: true,
       hookSockets(bridge) {
         const Native = window.WebSocket;
         if (typeof Native !== 'function') throw new Error('浏览器没有 WebSocket');
@@ -107,28 +108,28 @@ import { TLRuntime } from '../core/runtime.mjs';
         return out;
       },
       battle(bridge) {
-        const vm = bridge.components().find(
-          (vm) =>
-            vm.props?.player &&
-            Array.isArray(vm.props.monsterSlots) &&
-            typeof vm.props.stage === 'string',
-        );
+        const matches = bridge.components().filter((vm) => {
+          const props = vm.props;
+          return typeof props?.stage === 'string' &&
+            (Array.isArray(props.monsterSlots) || Array.isArray(props.monsters));
+        });
+        const vm = matches.find((candidate) => candidate.props.stage !== 'idle') || matches[0];
         // The page puts this role's own unit into `player`, also in a 秦皇地宫 party (members in partyMembers).
         return vm
-          ? { stage: vm.props.stage, player: vm.props.player, party: P.array(vm.props.partyMembers), vm }
+          ? { stage: vm.props.stage, player: vm.props.player ?? null,
+              party: P.array(vm.props.partyMembers ?? vm.props.party), vm }
           : { stage: 'idle', player: null, party: [], vm: null };
       },
-      setBattle(bridge, start) {
-        const battle = bridge.battle();
-        if (!start && battle.stage !== 'idle') {
+      setBattle(bridge, start, battle = bridge.battle()) {
+        if (battle.stage !== 'idle') {
+          if (start) return true;
           const stop = battle.vm?.vnode?.props?.onStop;
           if (typeof stop === 'function') {
             stop();
             return true;
           }
         }
-        if (start && battle.stage !== 'idle') return true;
-        if (!start) return true;
+        if (!start && battle.stage === 'idle') return true;
         // The client of 2026-11-28 evening moved 战斗 from the menu's `items` to its `topItems`.
         for (const vm of bridge.components()) {
           const items = [vm.props?.items, vm.props?.topItems].flatMap((list) => Array.isArray(list) ? list : []);
