@@ -3056,7 +3056,7 @@ import { TLPolicy } from './policy.mjs';
             active: s?.pets?.pets.find((entry) => entry.pet.id === s.pets.activePetId) || null,
             eggs: s ? P.petEggs(s).reduce((sum, item) => sum + P.num(item.count), 0) : null,
             list: s?.pets?.pets || null },
-          version: '1.6.11',
+          version: '2.0.0',
         };
       }
       // At most one 预约 a second, while the autopilot runs; the next state shows whether the queue took it.
