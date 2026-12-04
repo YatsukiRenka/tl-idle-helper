@@ -843,7 +843,8 @@ export class GameState {
   rewardSaleCandidates() {
     const settings = autoSaleSettings(this.character.role);
     if (!settings.enabled || !settings.autoSellOnDrop) return [];
-    return matchingEquipmentForAutoSale(this.character, settings);
+    return matchingEquipmentForAutoSale(this.character, settings)
+      .filter((item) => !this.autoSaleProtected?.(item));
   }
 
   autoSellAfterReward() {

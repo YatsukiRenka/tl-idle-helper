@@ -85,6 +85,12 @@ class HeadlessController extends TLRuntime.Controller {
 const persistenceBlockedMessage = '数据保存尚未恢复，操作未发送';
 class PersistenceError extends Error {}
 
+function codedHostError(code, message, cause) {
+  const error = new Error(message, cause ? { cause } : undefined);
+  error.code = code;
+  return error;
+}
+
 function formatRetryTime(at) {
   const date = new Date(at);
   return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
@@ -206,6 +212,16 @@ async function runLocked() {
     host.session.setItem(`${TLRuntime.PREFIX}:role`, String(savedGameRoleId));
   TLRuntime.useHost(host);
   controller = new HeadlessController({ logStore });
+  state.autoSaleProtected = (item) => {
+    const character = state.character;
+    if (!character.role) return true;
+    const roleId = TLPolicy.num(character.role.id);
+    if (roleId && controller.gearRoleId !== roleId) controller.ensureGearState(roleId);
+    const current = { ...character,
+      artifactSkills: Array.from(character.artifactSkillConfigs?.values?.() || []),
+      gearProfile: controller.gearProfile };
+    return Boolean(TLPolicy.autoLockReason(item, current, controller.prefs, controller.ledger));
+  };
   const controllerTakeOff = controller.takeOff.bind(controller);
   controller.takeOff = async (...args) => {
     const complete = await controllerTakeOff(...args);
@@ -218,29 +234,42 @@ async function runLocked() {
     return bridgeReceivePacket(packet, socket);
   };
   const lateBridgeReservations = new Map();
+  let pendingRewardSaleScan = null, deferredRewardSale = null;
+  const bridgeLateResponse = controller.bridge.onLateResponse?.bind(controller.bridge);
+  controller.bridge.onLateResponse = (waiter, packet, elapsedMs) => {
+    releaseLateBridgeWaiter(waiter);
+    bridgeLateResponse?.(waiter, packet, elapsedMs);
+  };
+  responseRegistry.onRelease = () => {
+    if (!quitting && !reloadRequested) controller.refreshReservationWaits?.();
+    if (deferredRewardSale?.error.reservationAvailable?.()) scheduleDeferredRewardSale(0);
+  };
+  controller.bridge.onReconciled = (waiter) => {
+    return releaseLateBridgeWaiter(waiter);
+  };
   const reducerSaleReservations = new Map();
-  let pendingRewardSaleScan = null;
   const requestIdResponseTypes = new Set([
     'ARENA_COMMAND', 'PET_COMMAND', 'RINGS_COMMAND', 'XIAOXIAO_COMMAND', 'ONLINE_LOTTERY_COMMAND',
     'WELFARE_LOTTERY_COMMAND', 'MARKET_COMMAND', 'MATERIAL_FAIR_COMMAND', 'SHOP_SELL', 'SHOP_SELL_BATCH',
   ]);
   const bridgeRequest = controller.bridge.request.bind(controller.bridge);
-  controller.bridge.request = async (action, timeout) => {
-    if (monitorPersistence()) throw new Error(persistenceBlockedMessage);
+  const requestWithReservation = async (action, timeout, beforeSend) => {
+    if (monitorPersistence()) throw codedHostError('PERSISTENCE_BLOCKED', persistenceBlockedMessage);
     if (action?.type === 'SHOP_SELL_BATCH' && connection.state !== 'online')
-      throw new Error('角色连接尚未恢复');
+      throw codedHostError('CONNECTION_NOT_READY', '角色连接尚未恢复');
     const keyed = requestIdResponseTypes.has(action.type) || action.petHatch;
     if (keyed && action.payload?.requestId == null)
       action.payload = { ...(action.payload || {}), requestId: randomUUID() };
     const responseType = action.responseType || `${action.type}_RESPONSE`;
     const requestId = keyed ? action.payload?.requestId : null;
     const reservation = await responseRegistry.acquire(responseType, requestId, 'autopilot',
-      () => quitting || reloadRequested, 3_000, { commandType: action.type, activeTimeoutMs: timeout });
+      () => quitting || reloadRequested, 0,
+      { commandType: action.type, activeTimeoutMs: timeout, waitForAvailability: false });
     let retainedLate = false;
     try {
-      if (quitting || reloadRequested) throw new Error('工作线程即将退出');
-      if (monitorPersistence()) throw new Error(persistenceBlockedMessage);
-      return await bridgeRequest(action, timeout);
+      if (quitting || reloadRequested) throw codedHostError('WORKER_STOPPING', '工作线程即将退出');
+      if (monitorPersistence()) throw codedHostError('PERSISTENCE_BLOCKED', persistenceBlockedMessage);
+      return await bridgeRequest(action, timeout, beforeSend);
     } catch (error) {
       retainedLate = retainUntaggedTimeout(reservation, error);
       throw error;
@@ -248,6 +277,8 @@ async function runLocked() {
       if (!retainedLate) reservation.release();
     }
   };
+  controller.bridge.reservesResponses = true;
+  controller.bridge.request = requestWithReservation;
   const manual = new ManualActions({ state, connection, controller, storage, responseRegistry,
     timeout: workerData.manualTimeoutMs });
   const manualTasks = new Set();
@@ -295,7 +326,7 @@ async function runLocked() {
 
   const send = connection.send.bind(connection);
   connection.send = (type, payload) => {
-    if (monitorPersistence()) throw new Error(persistenceBlockedMessage);
+    if (monitorPersistence()) throw codedHostError('PERSISTENCE_BLOCKED', persistenceBlockedMessage);
     return send(type, payload);
   };
   const sendManual = controller.bridge.sendManual.bind(controller.bridge);
@@ -375,7 +406,8 @@ async function runLocked() {
     const waiter = error?.waiter;
     const sale = waiter?.responseType === 'SHOP_SELL_RESPONSE';
     const lateUntil = Number(waiter?.lateUntil);
-    if (error?.code !== 'RESPONSE_TIMEOUT' || !waiter || (waiter.requestId != null && !sale)) return false;
+    if (error?.code !== 'RESPONSE_TIMEOUT' || !waiter || waiter.answered ||
+        (waiter.requestId != null && !sale)) return false;
     if (!Number.isFinite(lateUntil) || lateUntil <= Date.now()) return false;
     const entry = reservation.entry;
     entry.waiter = waiter;
@@ -394,6 +426,13 @@ async function runLocked() {
     lateBridgeReservations.delete(entry);
     held.reservation.release();
     return true;
+  }
+
+  function releaseLateBridgeWaiter(waiter) {
+    if (!waiter) return false;
+    const matches = [...lateBridgeReservations.keys()].filter((entry) => entry.waiter === waiter);
+    for (const entry of matches) releaseLateBridgeReservation(entry);
+    return matches.length > 0;
   }
 
   function releaseLateBridgeResponse(packet) {
@@ -461,6 +500,24 @@ async function runLocked() {
     for (const entry of [...reducerSaleReservations.keys()]) releaseReducerSaleReservation(entry);
   }
 
+  function scheduleDeferredRewardSale(delayMs) {
+    if (!deferredRewardSale) return;
+    clearTimeout(deferredRewardSale.timer);
+    deferredRewardSale.timer = setTimeout(() => {
+      const deferred = deferredRewardSale;
+      deferredRewardSale = null;
+      if (!deferred || deferred.scan.cancelled || quitting || reloadRequested) return;
+      void runReducerBatchSale(deferred.scan);
+    }, Math.max(0, Number(delayMs) || 0));
+    deferredRewardSale.timer?.unref?.();
+  }
+
+  function clearDeferredRewardSale() {
+    if (!deferredRewardSale) return;
+    clearTimeout(deferredRewardSale.timer);
+    deferredRewardSale = null;
+  }
+
   function sendReducerBatchSale(response) {
     const roleEquipIds = Array.isArray(response.payload?.roleEquipIds) ? response.payload.roleEquipIds : [];
     if (pendingRewardSaleScan?.cancelled) pendingRewardSaleScan = null;
@@ -479,8 +536,10 @@ async function runLocked() {
     const cancelled = () => scan.cancelled || quitting || reloadRequested || connection.state !== 'online';
     let reservation, sent = false;
     try {
-      reservation = await responseRegistry.acquire('SHOP_SELL_RESPONSE', scan.requestId, 'autopilot', cancelled, 0,
-        { commandType: 'SHOP_SELL_BATCH', activeTimeoutMs: connection.timings?.stageResponseTimeout });
+      reservation = await responseRegistry.acquire('SHOP_SELL_RESPONSE', scan.requestId, 'autopilot',
+        () => quitting || reloadRequested, 0,
+        { commandType: 'SHOP_SELL_BATCH', activeTimeoutMs: connection.timings?.stageResponseTimeout,
+          waitForAvailability: false });
       if (cancelled()) {
         controller.log('连接已断开，奖励出售已跳过', 'warning');
         return false;
@@ -508,6 +567,15 @@ async function runLocked() {
       sent = true;
       return true;
     } catch (error) {
+      if (error?.code === 'RESERVATION_BUSY') {
+        const action = { key: 'reward-sale', type: 'SHOP_SELL_BATCH', family: 'sell', label: '出售奖励装备' };
+        const retryAt = controller.deferReservation(action, error);
+        const available = error.reservationAvailable?.() === true;
+        if (available) controller.refreshReservationWaits?.();
+        deferredRewardSale = { scan, error, timer: null };
+        scheduleDeferredRewardSale(available ? 0 : Math.max(0, retryAt - Date.now()));
+        return false;
+      }
       try {
         if (cancelled()) controller.log('连接已断开，奖励出售已跳过', 'warning');
         else controller.log(`奖励出售失败：${messageOf(error)}`, 'warning');
@@ -515,7 +583,7 @@ async function runLocked() {
       return false;
     } finally {
       if (!sent) reservation?.release();
-      if (pendingRewardSaleScan === scan) pendingRewardSaleScan = null;
+      if (pendingRewardSaleScan === scan && deferredRewardSale?.scan !== scan) pendingRewardSaleScan = null;
     }
   }
 
@@ -772,6 +840,7 @@ async function runLocked() {
     const { state: next, message, level } = detail;
     if (next !== 'online') {
       if (pendingRewardSaleScan) pendingRewardSaleScan.cancelled = true;
+      clearDeferredRewardSale();
       releaseLateBridgeReservations();
       releaseReducerSaleReservations();
       responseRegistry.clearGenericCommands();
@@ -1075,6 +1144,7 @@ async function runLocked() {
     clearInterval(statusTimer);
     views.select(null);
     manual.close();
+    clearDeferredRewardSale();
     releaseLateBridgeReservations();
     releaseReducerSaleReservations();
     controller.reloading = true;
@@ -1146,6 +1216,7 @@ async function runLocked() {
         return requestRelogin();
       case 'ackNotice': return connection.acknowledgeNotice();
       case 'stopBattle': return controller.stopBattle();
+      case 'clearAutoLocks': return controller.clearAutoLocks();
       case 'preview': return controller.preview();
       case 'previewConfigImport': return previewConfigImport(args.file, {
         targetSite: account.site, targetRoleId: targetGameRoleId(), local: controller.storageSnapshot(),

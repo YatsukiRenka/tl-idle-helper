@@ -645,9 +645,9 @@ export class ResponseRegistry {
     this.listeners = new Set();
   }
 
-  conflicts(responseType, requestId, source) {
+  conflictingEntries(responseType, requestId, source) {
     const sale = responseType === 'SHOP_SELL_RESPONSE';
-    return [...this.entries].some((entry) => {
+    return [...this.entries].filter((entry) => {
       if (entry.genericOnly) return false;
       if (entry.lateUntil) {
         return entry.responseType === responseType &&
@@ -661,13 +661,40 @@ export class ResponseRegistry {
     });
   }
 
+  conflicts(responseType, requestId, source) {
+    return this.conflictingEntries(responseType, requestId, source).length > 0;
+  }
+
+  busyError(responseType, requestId, commandType) {
+    const blocker = this.conflictingEntries(responseType, requestId, 'autopilot')[0] ?? null;
+    const error = new Error('响应仍在等待中');
+    Object.assign(error, {
+      code: 'RESERVATION_BUSY',
+      responseType,
+      commandType,
+      reservationBlocker: blocker,
+      reservationAvailable: () => !this.conflicts(responseType, requestId, 'autopilot'),
+    });
+    return error;
+  }
+
   async acquire(responseType, requestId = null, source = 'manual', cancelled = () => false, waitTimeout = 0,
-    { commandType = null, genericError = true, activeTimeoutMs = null } = {}) {
+    { commandType = null, genericError = true, activeTimeoutMs = null, waitForAvailability = true } = {}) {
+    const autopilot = source === 'autopilot';
+    const immediate = autopilot && waitForAvailability === false;
     const deadline = waitTimeout > 0 ? Date.now() + waitTimeout : Infinity;
     while (this.conflicts(responseType, requestId, source)) {
-      if (cancelled()) throw new Error('手动操作已关闭');
+      if (cancelled()) {
+        const error = new Error(autopilot ? '工作线程即将退出' : '手动操作已关闭');
+        if (autopilot) error.code = 'WORKER_STOPPING';
+        throw error;
+      }
+      if (immediate) throw this.busyError(responseType, requestId, commandType);
       const remaining = deadline - Date.now();
-      if (remaining <= 0) throw new Error('托管正在执行操作，请稍候');
+      if (remaining <= 0) {
+        if (autopilot) throw this.busyError(responseType, requestId, commandType);
+        throw new Error('托管正在执行操作，请稍候');
+      }
       const woke = await new Promise((resolve) => {
         let timer;
         const finish = () => {
@@ -681,9 +708,16 @@ export class ResponseRegistry {
           resolve(false);
         }, remaining);
       });
-      if (!woke) throw new Error('托管正在执行操作，请稍候');
+      if (!woke) {
+        if (autopilot) throw this.busyError(responseType, requestId, commandType);
+        throw new Error('托管正在执行操作，请稍候');
+      }
     }
-    if (cancelled()) throw new Error('手动操作已关闭');
+    if (cancelled()) {
+      const error = new Error(autopilot ? '工作线程即将退出' : '手动操作已关闭');
+      if (autopilot) error.code = 'WORKER_STOPPING';
+      throw error;
+    }
     const entry = { responseType, requestId: requestId == null ? null : String(requestId), source, waiter: null,
       commandType, genericError };
     this.entries.add(entry);
@@ -697,6 +731,7 @@ export class ResponseRegistry {
         if (watchdog !== null) clearTimeout(watchdog);
         this.entries.delete(entry);
         this.wake();
+        try { this.onRelease?.(entry); } catch {}
       },
     };
     watchdog = setTimeout(() => reservation.release(), reservationWatchdogMs(activeTimeoutMs));
@@ -966,9 +1001,28 @@ export class ManualActions {
       reservation.entry.requestId = responseRequestId == null ? null : String(responseRequestId);
       reservation.entry.retainLate = Boolean(plan.retainLateResponse);
 
+      const manualLockResponse = plan.type === 'SET_EQUIPMENT_LOCK'
+        ? (packet) => {
+          if (packet?.success !== true) return;
+          const roleId = Number(this.controller?.roleId || this.state.character?.role?.id);
+          const equipmentId = Number(plan.payload?.roleEquipId);
+          if (!Number.isSafeInteger(roleId) || roleId <= 0 ||
+              !Number.isSafeInteger(equipmentId) || equipmentId <= 0) return;
+          this.controller?.manualEquipmentLockResponse?.(
+            roleId, equipmentId, Boolean(plan.payload?.locked));
+        }
+        : null;
+      const onLateResponse = plan.onLateResponse;
+      const waitPlan = manualLockResponse
+        ? { ...plan, onLateResponse: (packet) => {
+          onLateResponse?.(packet);
+          manualLockResponse(packet);
+        } }
+        : plan;
+
       let packet;
       try {
-        packet = await this.sendAndWait(plan, reservation);
+        packet = await this.sendAndWait(waitPlan, reservation);
       } catch (error) {
         this.clearPotionUses(plan.potionKinds);
         throw error;
@@ -976,6 +1030,7 @@ export class ManualActions {
       plan.onResponse?.(packet);
       const serverMessage = packetMessage(packet);
       const ok = packet.success === true;
+      manualLockResponse?.(packet);
       if (!ok) this.clearPotionUses(plan.potionKinds);
       const fallback = typeof plan.failure === 'function' ? plan.failure('') : plan.failure;
       const message = serverMessage && !/^(?:success|succeeded|ok)$/iu.test(serverMessage)

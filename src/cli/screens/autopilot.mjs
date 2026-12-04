@@ -24,6 +24,7 @@ const CONFIG_LABELS = {
   welfare: '福彩', pets: '珍兽', arena: '比武', rings: '新三环', invasion: '宵小入侵', hidden: '无相浮屠',
   potions: '药品', growth: '升级', gear: '装备方案', market: '商会显示', convenience: '便捷操作', sell: '自动售卖',
   warehouse: '仓库', shop: '商店', trade: '交易', gems: '宝石工坊', smithy: '铁匠铺', craft: '打造与兑换',
+  lock: '自动锁定',
   reconnect: '重连', updates: '更新',
 };
 
@@ -36,7 +37,7 @@ const DETAIL_LABELS = {
   keepDays: '保留天数', showCount: '显示条数', autoChoose: '自动选药', hpThreshold: '气血阈值', mpThreshold: '内力阈值',
   moneyReserve: '保留铜钱', expReserve: '保留经验', moneyPerDay: '每日铜钱预算', skillExpPerDay: '每日心法经验预算',
   smeltExpPerDay: '每日冶炼经验预算', profile: '方案', scoring: '评分方式', minGainPercent: '最低提升百分比',
-  allowBinding: '允许绑定装备', fromWarehouse: '可用仓库装备', targetStock: '目标库存', minimumStock: '最低库存',
+  allowBinding: '允许绑定装备', fromWarehouse: '材料不足时从仓库取出', targetStock: '目标库存', minimumStock: '最低库存',
   autoReload: '自动重载', reloadAfterSeconds: '重连等待秒数', maxReloadsPerHour: '每小时最大重载次数',
   zl: '珍珑棋局', zlRuns: '珍珑棋局次数', camp: '伪宋军领地', campRuns: '领地次数', bear: '熊林', bearRuns: '熊林次数',
   tianlingClaim: '领取天灵丹', lotteryDraw: '福彩投注', lotteryBatch: '每次投注注数', tianlingUse: '使用天灵丹', materialFair: '限时活动',
@@ -58,10 +59,11 @@ const DETAIL_LABELS = {
   sellWarehouse: '出售仓库装备', sellKeys: '出售快捷键', petLevelButton: '珍兽升级按钮', marketMax: '商会最大数量', marketStay: '留在商会',
   maxQuality: '最高保留品质', keepSets: '保留套装装备', keepFuture: '保留潜力装备', keepBestBackup: '保留最佳备用装备',
   keepCrafted: '保留打造装备', keepAppraised: '保留已鉴定装备', batchMin: '批量出售最少数量', keepTemplateIds: '保留模板编号',
-  materialIds: '材料编号', items: '道具', minQuality: '最低品质', sets: '保留套装', perfect: '保留完美属性',
+  materialIds: '材料编号', items: '道具', materials: '材料', minQuality: '最低品质', sets: '保留套装', perfect: '保留完美属性',
   maxBatch: '最大批量', scanSeconds: '扫描间隔（秒）', yuanbaoReserve: '保留元宝', buy: '购买规则',
-  sell: '出售规则', maxHoles: '最大孔数', inlay: '镶嵌', synth: '合成', synthCharm: '使用合成符',
-  maxLevel: '等级上限', minSynthSuccess: '最低合成成功率', polish: '雕琢', replace: '允许替换', appraisal: '鉴定', enhance: '强化',
+  sell: '出售规则', synth: '合成', synthCharm: '使用合成符',
+  maxLevel: '等级上限', minSynthSuccess: '最低合成成功率', appraisal: '鉴定', enhance: '强化',
+  worn: '身上穿戴的装备', profiles: '各装备方案保存的装备', invested: '强化、镶嵌宝石或刻铭过的装备', crafted: '打造的装备和神器',
   targetEnhance: '强化目标', minEnhanceSuccess: '最低强化成功率', smelt: '冶炼', allowSmeltEquipped: '允许冶炼已穿戴装备',
   investChunk: '单次投入经验', repair: '修复', forge: '打造', artifactIds: '神器编号', tailor: '裁缝打造', targetIds: '目标装备编号',
   checkDaily: '每日检查更新', remind: '显示更新提醒', autoApply: '自动应用更新',
@@ -71,7 +73,11 @@ const CONFIG_FIELD_LABELS = {
   'logs.level': '日志等级',
   'growth.level': '人物升级',
   'gear.fromWarehouse': '可用仓库装备',
-  'trade.fromWarehouse': '使用仓库物品',
+  'trade.fromWarehouse': '上架时从仓库取出',
+  'warehouse.materials': '自动将所有材料存入仓库',
+  'lock.enabled': '启用自动锁定',
+  'lock.sets': '套装部件',
+  'lock.minQuality': '达到此品质的装备',
 };
 
 function displayValue(value) {
@@ -124,7 +130,7 @@ function flattenConfig(value, prefix = '', groupKey = '') {
   const label = CONFIG_FIELD_LABELS[path] || DETAIL_LABELS[key] || key;
   return [{ label: prefix.includes('.') ? `${prefix.slice(0, prefix.lastIndexOf('.'))} · ${label}` : label,
     value: path === 'reconnect.enabled' || path === 'reconnect.reloadAfterSeconds'
-      ? '命令行版始终自动重连' : displayValue(value) }];
+      ? '命令行版始终自动重连' : path === 'lock.minQuality' && value === 'off' ? '不按品质锁定' : displayValue(value) }];
 }
 
 function StatusSnapshot({ model, status, columns, rows }) {
@@ -423,14 +429,14 @@ function StatisticsPanel({ statistics, columns, rows }) {
   </${Box}>`;
 }
 
-function SettingsContent({ config, columns, rows }) {
+function SettingsContent({ config, columns, rows, selectedGroup, setSelectedGroup, onCommand }) {
   const groups = configGroups(config);
-  const [selectedGroup, setSelectedGroup] = useScreenCursor('settings-group', 0);
   const group = groups[selectedGroup];
   const fields = group ? flattenConfig(group.value, '', group.key) : [];
   const groupCapacity = Math.max(1, rows - 3);
   const groupWindow = useListWindow(groups.length, selectedGroup, groupCapacity);
-  const fieldCapacity = Math.max(1, rows - 2);
+  const hasLockAction = group?.key === 'lock';
+  const fieldCapacity = Math.max(1, rows - (hasLockAction ? 3 : 2));
   const fieldScroll = useStaticPanelScroll('settings-fields', fields.length, fieldCapacity);
   useFocusZone('autopilot-settings-groups', { main: true, order: 0, onKey: (_input, key) => {
     const next = listMove(selectedGroup, groups.length, key, groupCapacity);
@@ -471,17 +477,23 @@ function SettingsContent({ config, columns, rows }) {
             <${Text} wrap="truncate-end">${value}</${Text}>
           </${MouseTarget}>`;
         }) : html`<${Text} dimColor>暂无配置</${Text}>`}
+        ${hasLockAction ? html`<${MouseTarget} width=${columns - firstWidth - 1} zone="autopilot-settings-fields"
+          hint="若希望保持解锁，请先关闭自动锁定。"
+          onClick=${() => { void onCommand('clearAutoLocks', {}); }}>
+          <${Text}>解除脚本加的锁</${Text}>
+        </${MouseTarget}>` : null}
       </${Box}>
       <${Text} dimColor>${`只读配置　${fields.length ? `${fieldScroll.start + 1}-${fieldScroll.end}/${fields.length}` : '0/0'}`}</${Text}>
     </${Panel}>
   </${Box}>`;
 }
 
-function SettingsPanel({ model, columns, rows, onRequestImport }) {
+function SettingsPanel({ model, columns, rows, onRequestImport, selectedGroup, setSelectedGroup, onCommand }) {
   const guideRows = model.configImport ? 3 : 4;
   const settingsRows = Math.max(1, rows - guideRows);
   return html`<${Box} flexDirection="column" width=${columns} height=${rows}>
-    <${SettingsContent} config=${model.config} columns=${columns} rows=${settingsRows} />
+    <${SettingsContent} config=${model.config} columns=${columns} rows=${settingsRows}
+      selectedGroup=${selectedGroup} setSelectedGroup=${setSelectedGroup} onCommand=${onCommand} />
     <${ConfigImportPanel} configImport=${model.configImport} columns=${columns} rows=${guideRows}
       onRequestImport=${onRequestImport} topDividers=${[Math.max(22, Math.floor(columns * 0.34)) - 1]} />
   </${Box}>`;
@@ -498,6 +510,7 @@ export function actions(model = {}, status = model.status) {
 export function AutopilotScreen({ model = {}, status, params = {}, columns = 80, rows = 24,
   onCommand = () => {}, onNavigate = () => {}, onToast = () => {}, onRequestImport = () => {} }) {
   const [section, setSection] = useScreenCursor('section', 'status');
+  const [selectedSettingsGroup, setSelectedSettingsGroup] = useScreenCursor('settings-group', 0);
   const liveStatus = status || model.status || {};
   const enabled = Boolean(liveStatus.enabled ?? model.enabled);
   const currentIndex = SECTIONS.findIndex(([id]) => id === section);
@@ -510,6 +523,8 @@ export function AutopilotScreen({ model = {}, status, params = {}, columns = 80,
   }));
   if (!model.configImport && ['status', 'settings'].includes(section))
     screenActions.push({ key: 'i', label: '导入配置', run: () => onRequestImport() });
+  if (section === 'settings' && configGroups(model.config)[selectedSettingsGroup]?.key === 'lock')
+    screenActions.push({ key: 'u', label: '解除脚本加的锁', run: () => { void onCommand('clearAutoLocks', {}); } });
   useScreenActions(screenActions);
   useScreenInput((input, key) => {
     if (/^[1-5]$/.test(input)) {
@@ -534,7 +549,8 @@ export function AutopilotScreen({ model = {}, status, params = {}, columns = 80,
   else if (section === 'plan') content = html`<${PlanPanel} plan=${model.plan} columns=${columns} rows=${contentRows} />`;
   else if (section === 'statistics') content = html`<${StatisticsPanel} statistics=${model.statistics} columns=${columns} rows=${contentRows} />`;
   else content = html`<${SettingsPanel} model=${model} columns=${columns} rows=${contentRows}
-    onRequestImport=${onRequestImport} />`;
+    onRequestImport=${onRequestImport} selectedGroup=${selectedSettingsGroup}
+    setSelectedGroup=${setSelectedSettingsGroup} onCommand=${onCommand} />`;
 
   return html`<${Box} flexDirection="column" width=${columns} height=${rows}>
     <${Panel} title=${`托管 · ${sectionLabel}`} zone="autopilot-sections" columns=${columns} rows=${2} joinTop joinBottom>

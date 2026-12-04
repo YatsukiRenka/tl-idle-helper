@@ -127,7 +127,7 @@
       },
       welfare: { enabled: false, currency: 'GOLD', multiplier: 1, betsPerDraw: 1,
         dailyCost: 1000000, pick: 'random', numbers: '' },
-      pets: { enabled: true, summon: true, claim: true, hatch: false, hatchMutant: false,
+      pets: { enabled: true, fromWarehouse: false, summon: true, claim: true, hatch: false, hatchMutant: false,
         hatchLock: true, appraise: false, release: false, releaseQuality: 'off',
         releaseKeepMutant: true, releaseKeepLocked: true, breedRelease: true,
         breedClaim: true, breedUnlock: true, breed: false, breedMinAverage: 118, breedPublish: true,
@@ -179,24 +179,21 @@
         materialIds: [],
         maxPerDay: 100,
       },
-      warehouse: { enabled: false, items: false, minQuality: 3, sets: true, perfect: false },
+      warehouse: { enabled: false, items: false, materials: false, minQuality: 3, sets: true, perfect: false },
       shop: { enabled: true, minimumStock: 8, targetStock: 30, maxBatch: 20 },
       trade: { enabled: false, fromWarehouse: false, scanSeconds: 60, yuanbaoReserve: 0, sell: [], buy: [] },
       gems: {
         enabled: true,
-        drill: true,
-        maxHoles: 1,
-        inlay: true,
+        fromWarehouse: false,
         synth: true,
         synthCharm: true,
         maxLevel: 3,
         minSynthSuccess: 80,
-        polish: true,
-        replace: false,
         maxPerDay: 20,
       },
       smithy: {
         enabled: true,
+        fromWarehouse: false,
         appraisal: true,
         enhance: true,
         targetEnhance: 3,
@@ -211,11 +208,21 @@
       },
       craft: {
         enabled: true,
+        fromWarehouse: false,
         tailor: true,
         exchange: true,
         targetIds: [],
         minGainPercent: 3,
         maxPerDay: 3,
+      },
+      lock: {
+        enabled: false,
+        worn: true,
+        profiles: true,
+        sets: true,
+        invested: true,
+        crafted: true,
+        minQuality: 'off',
       },
       reconnect: {
         enabled: true,
@@ -324,9 +331,8 @@
       visit('', before, after);
       return changes;
     }
-    // Storage keys a full export carries (key without the prefix). The settings of every role travel too: `config`
-    // (shared settings and the role scope) and `config:<role>`.
-    const transferKey = key => !/^(?:(?:running|lastPause|reloads|adaptiveTimeout)(?::|$)|lease:|(?:updates|panel|role)$|keep-awake)/.test(key);
+    // Storage keys a full export carries. Equipment lock ownership and pending withdrawals belong to the local account and site.
+    const transferKey = key => !/^(?:(?:running|lastPause|reloads|adaptiveTimeout|autoLocked|warehouseNeeds)(?::|$)|lease:|(?:updates|panel|role)$|keep-awake)/.test(key);
     const transferRoleKey = key => /^config:\d+$/.test(key);
     const transferRoleId = value => {
       if (typeof value !== 'number' && typeof value !== 'string') return 0;
@@ -601,8 +607,10 @@
       p.tickMs = Math.max(700, integer(p.tickMs, 1000));
       p.requestTimeoutMs = Math.max(6000, integer(p.requestTimeoutMs, 10000));
       p.warehouse.minQuality = Math.min(5, Math.max(1, integer(p.warehouse.minQuality, 3)));
-      p.gems.maxHoles = Math.min(3, integer(p.gems.maxHoles, 1));
       p.gems.maxLevel = Math.min(6, Math.max(1, integer(p.gems.maxLevel, 3)));
+      const lockMinQuality = Number(p.lock.minQuality);
+      p.lock.minQuality = p.lock.minQuality === 'off' || !Number.isFinite(lockMinQuality) || lockMinQuality < 1
+        ? 'off' : Math.min(5, Math.max(1, Math.floor(lockMinQuality)));
       p.smithy.investChunk = Math.max(1000000, integer(p.smithy.investChunk));
       p.smithy.targetEnhance = Math.min(9, integer(p.smithy.targetEnhance, 3));
       p.potions.hpThreshold = Math.max(10, Math.min(80, integer(p.potions.hpThreshold, 50)));
@@ -706,6 +714,76 @@
       if (e?.crafterName || num(e?.creatorId) > 0 || array(ledger?.keptEquipIds).includes(num(e?.id))) return '打造武器';
       return '';
     }
+    function autoLockReason(eq, s, prefs, ledger) {
+      const lock = prefs?.lock;
+      if (!lock?.enabled || !eq) return '';
+      const id = num(eq.id), templateId = num(eq.tmplId || template(eq).id);
+      if (lock.worn && eq.isEquipped) return '穿戴中';
+      if (lock.profiles && loadoutProtection(s).has(id)) return '装备方案保存';
+      if (lock.sets && setTemplateIds(s).has(templateId)) return '套装部件';
+      if (lock.invested && (num(eq.enhanceLevel) > 0 || slots(eq).some((gemId) => gemId > 0) || eq.inscribed))
+        return '强化、镶嵌宝石或刻铭';
+      // `artifactSkillSource` is the item's own template id on every piece of equipment, so it says nothing here.
+      const artifact = num(eq.habaExperience) > 0 ||
+        array(s?.artifactSkills).some((a) => num(a.weaponId) === templateId) ||
+        num(template(eq).slotType) === 1 && equipQuality(eq) >= 5;
+      if (lock.crafted && (eq.crafterName || num(eq.creatorId) > 0 || array(ledger?.keptEquipIds).includes(id) || artifact))
+        return '打造的装备和神器';
+      const minQuality = lock.minQuality;
+      if (minQuality !== 'off' && num(minQuality) > 0 && equipQuality(eq) >= num(minQuality))
+        return '品质达到 ' + num(minQuality);
+      return '';
+    }
+    function autoLockedByScript(eq, s) {
+      return !!eq && array(s?.autoLockedIds).some(id => num(id) === num(eq.id));
+    }
+    function equipMoveItems(a, s) {
+      const equipments = array(s?.equipments);
+      const candidate = equipments.find(e => num(e.id) === num(a.payload?.roleEquipId));
+      if (!candidate || candidate.isEquipped) return { candidate };
+      const slot = num(template(candidate).slotType);
+      const outgoing = a.unequipFirst != null ? equipments.find(e => num(e.id) === num(a.unequipFirst)) :
+        slotCapacity(slot) === 1 ? wornOfSlot(equipments, slot)[0] : null;
+      return { candidate, outgoing };
+    }
+    function autoLockMoveTargets(a, s) {
+      let targets = [];
+      if (a?.type === 'EQUIP_ITEM') {
+        const { candidate, outgoing } = equipMoveItems(a, s);
+        targets = [outgoing, candidate];
+      } else if (a?.type === 'WAREHOUSE_DEPOSIT' && a.payload?.roleEquipId != null) {
+        targets = array(s?.equipments).filter(e => num(e.id) === num(a.payload.roleEquipId));
+      }
+      return [...new Set(targets.filter(eq => eq?.isLocked && autoLockedByScript(eq, s)).map(eq => num(eq.id)))];
+    }
+    function autoLockPendingCount(s, prefs) {
+      const p = config(prefs), pendingMoves = new Set(array(s?.autoLockMoveIds).map((value) => num(value))),
+        clearIds = new Set(array(s?.autoLockClearIds).map((value) => num(value)));
+      if (!p.lock.enabled || s?.autoLockClearRequested) return 0;
+      return array(s?.equipments).filter((eq) => !eq.isLocked && !pendingMoves.has(num(eq.id)) &&
+        !clearIds.has(num(eq.id)) && !!autoLockReason(eq, s, p, s.ledger)).length;
+    }
+    function autoLockPlan(s, prefs, ledger) {
+      const p = config(prefs), remembered = new Set(array(s.autoLockedIds).map((value) => num(value))),
+        clearIds = new Set(array(s.autoLockClearIds).map((value) => num(value))),
+        pendingMoves = new Set(array(s.autoLockMoveIds).map((value) => num(value))), equipped = array(s.equipments);
+      const request = (eq, locked, reason, options = {}) => action('SET_EQUIPMENT_LOCK',
+        { roleEquipId: num(eq.id), locked }, locked ? `锁定「${template(eq).name || eq.id}」（${reason}）`
+          : `解除脚本锁定「${template(eq).name || eq.id}」${reason}`, 'lock',
+        { inBattle: true, autoLock: true, ...options });
+      if (s.autoLockClearRequested) {
+        const eq = equipped.find((item) => clearIds.has(num(item.id)) && item.isLocked);
+        return eq ? request(eq, false, '', { autoLockClear: true }) : null;
+      }
+      if (!p.lock.enabled) return null;
+      const stale = equipped.find((eq) => remembered.has(num(eq.id)) && eq.isLocked &&
+        !pendingMoves.has(num(eq.id)) && !autoLockReason(eq, s, p, ledger));
+      if (stale) return request(stale, false, '（不再符合锁定条件）', { autoLockStale: true });
+      const target = equipped.find((eq) => !eq.isLocked && !pendingMoves.has(num(eq.id)) &&
+        !clearIds.has(num(eq.id)) && !!autoLockReason(eq, s, p, ledger));
+      if (!target) return null;
+      return request(target, true, autoLockReason(target, s, p, ledger));
+    }
     function warehouseEligible(e, p, setIds, allowLocked = false) {
       return (
         (allowLocked || !e.isLocked) && !e.isEquipped && !e.hiddenWeapon && num(e.equipTmpl?.slotType) !== 12 && e.equipTmpl &&
@@ -772,7 +850,7 @@
         if (eq.isEquipped) continue;
         const t = eq.equipTmpl, id = num(eq.id), tid = num(eq.tmplId || t?.id);
         // The first matching protection explains why this bag item cannot be sold.
-        const reasonWithoutLock = protection.get(id) || reserve.get(id) || (provisional ? '实战评分还没有数据，暂不出售'
+        const reasonWithoutLock = autoLockReason(eq, s, p, ledger) || protection.get(id) || reserve.get(id) || (provisional ? '实战评分还没有数据，暂不出售'
           : protectedGear.has(id) ? '换装核对中或在换回名单'
           : eq.hiddenWeapon || num(t?.slotType) === 12 ? '暗器'
           : p.warehouse.enabled && warehouseEligible(eq, p, setIds, true) ? '符合存仓条件'
@@ -977,7 +1055,7 @@
           const after = combatValue(equipmentValues(rest.concat(eq), state, ctx), ctx);
           if (!best || after > best.after) best = { base: worn.bases.get(out), after };
         }
-        return positiveValue(best.base.value) && positiveValue(best.after) ?
+        return positiveValue(best?.base.value) && positiveValue(best.after) ?
           SCORE_UNIT * Math.log(best.after / best.base.value) : fallback() * SCORE_UNIT / ctx.scale;
       });
     }
@@ -990,13 +1068,13 @@
       return array(equipments).filter((e) => e.isEquipped && num(template(e).slotType) === num(slot));
     }
     // The worn gear a candidate can join: a free slot of its type, else the place of each worn item of that type.
-    function gearOptions(candidate, worn) {
+    function gearOptions(candidate, worn, state) {
       const slot = num(template(candidate).slotType), id = num(candidate?.id);
       const others = worn.filter((e) => !(id && num(e.id) === id));
       const same = others.filter((e) => num(template(e).slotType) === slot);
       const capacity = slotCapacity(slot);
       if (same.length < capacity) return [{ replaced: null, rest: others }];
-      const replaceable = same.filter((e) => !e.isLocked);
+      const replaceable = same.filter((e) => !e.isLocked || autoLockedByScript(e, state));
       if (!replaceable.length) return [];
       // A one-slot type replaces everything worn of its type, as before.
       if (capacity === 1) return [{ replaced: replaceable[0], rest: others.filter((v) => !replaceable.includes(v)) }];
@@ -1006,7 +1084,7 @@
     function takeOffFirst(s, candidate, outgoingId) {
       const slot = num(template(candidate).slotType);
       if (slotCapacity(slot) < 2 || wornOfSlot(s.equipments, slot).length < slotCapacity(slot)) return {};
-      const out = wornOfSlot(s.equipments, slot).find((e) => num(e.id) === num(outgoingId) && !e.isLocked);
+      const out = wornOfSlot(s.equipments, slot).find((e) => num(e.id) === num(outgoingId));
       return out ? { unequipFirst: num(out.id), unequipName: template(out).name || String(out.id) } : {};
     }
     const positiveValue = (value) => Number.isFinite(value) && value > 0;
@@ -1661,12 +1739,14 @@
     function projectedGainFrom(candidate, state, prefs) {
       const equipped = array(state.equipments).filter((e) => !!e.isEquipped);
       // A ring or amulet takes the place that leaves the best gear; replaceId names the item it takes off.
-      const options = gearOptions(candidate, equipped)
+      const options = gearOptions(candidate, equipped, state)
         .map(({ replaced, rest }) => ({ replaceId: replaced ? num(replaced.id) : null, next: rest.concat(candidate) }));
+      if (!options.length) return { current: 0, after: 0, gain: 0, percent: 0 };
+      const multiSlot = slotCapacity(template(candidate).slotType) > 1;
       if (prefs.gear.scoring === 'combat') {
         const ctx = combatContext(state, prefs);
         if (!ctx) return { current: 0, after: 0, gain: 0, percent: 0, pending: true };
-        const key = wornSignature(state) + ':' + scoringKey(equipmentInputs(candidate, state));
+        const key = wornSignature(state) + ':' + scoringKey([equipmentInputs(candidate, state), options.map(o => o.replaceId)]);
         return { ...scoreMemo(ctx, 'gain', key, () => {
           if (!ctx.gainBaseline) {
             const parts = combatParts(ctx.me, ctx);
@@ -1684,7 +1764,7 @@
           return { current, after, gain: after - current, percent: percent(current, after),
             outputPercent: percent(beforeParts.out + ctx.pet.out, afterParts.out + ctx.pet.out),
             survivalPercent: percent(survival(beforeParts), survival(afterParts)),
-            ...(options.length > 1 ? { replaceId: best.replaceId } : {}),
+            ...(multiSlot && best.replaceId != null ? { replaceId: best.replaceId } : {}),
           };
         }) };
       }
@@ -1700,7 +1780,7 @@
         after,
         gain: after - current,
         percent: current > 0 ? ((after - current) / current) * 100 : after > 0 ? 100 : 0,
-        ...(options.length > 1 ? { replaceId: best.replaceId } : {}),
+        ...(multiSlot && best.replaceId != null ? { replaceId: best.replaceId } : {}),
       };
     }
     const displayScorePrefs = new WeakMap();
@@ -1937,38 +2017,48 @@
           )[0]?.bag || null
       );
     }
-    function equipmentLockRefusal(a, s) {
-      const payload = a.payload || {}, bagEquipment = (id) => array(s.equipments).find((e) => String(e.id) === String(id)),
+    function equipmentLockRefusal(a, s, prefs, ledger) {
+      const p = config(prefs), payload = a.payload || {},
+        bagEquipment = (id) => array(s.equipments).find((e) => String(e.id) === String(id)),
         storedEquipment = (id) => array(s.warehouseEquips).find((e) => String(e.id) === String(id)),
         reasons = [];
-      const add = (eq, reason) => { if (eq?.isLocked) reasons.push(lockedEquipmentMessage(eq, reason)); };
-      if (a.unequipFirst != null) add(bagEquipment(a.unequipFirst), '不换下');
-      if (a.type === 'EQUIP_ITEM') add(bagEquipment(payload.roleEquipId), '不换装');
+      const add = (eq, reason, { allowAutoMove = false, protectAuto = false } = {}) => {
+        if (!eq) return;
+        const protectedByRule = protectAuto && autoLockReason(eq, s, p, ledger);
+        if (protectedByRule) reasons.push('装备符合自动锁定条件：' + protectedByRule);
+        else if (eq.isLocked && !(allowAutoMove && autoLockedByScript(eq, s)))
+          reasons.push(lockedEquipmentMessage(eq, reason));
+      };
+      if (a.type === 'EQUIP_ITEM') {
+        const { candidate, outgoing } = equipMoveItems(a, s);
+        add(outgoing, '不换下', { allowAutoMove: true });
+        add(candidate, '不换装', { allowAutoMove: true });
+      }
       if (a.type === 'WAREHOUSE_WITHDRAW') add(storedEquipment(payload.roleEquipId), '不取出穿戴');
-      if (a.type === 'WAREHOUSE_DEPOSIT') add(bagEquipment(payload.roleEquipId), '不存入仓库');
-      if (a.type === 'SHOP_SELL') add(bagEquipment(payload.roleEquipId), '不出售');
+      if (a.type === 'WAREHOUSE_DEPOSIT') add(bagEquipment(payload.roleEquipId), '不存入仓库', { allowAutoMove: true });
+      if (a.type === 'SHOP_SELL') add(bagEquipment(payload.roleEquipId), '不出售', { protectAuto: true });
       if (a.type === 'SHOP_SELL_BATCH')
-        for (const id of array(payload.roleEquipIds)) add(bagEquipment(id), '不出售');
-      if (a.type === 'SMITHY_SMELT_START') add(bagEquipment(payload.roleEquipId), '不用于冶炼');
+        for (const id of array(payload.roleEquipIds)) add(bagEquipment(id), '不出售', { protectAuto: true });
+      if (a.type === 'SMITHY_SMELT_START') add(bagEquipment(payload.roleEquipId), '不用于冶炼', { protectAuto: true });
       if (a.type === 'GEM_TRANSFER') {
-        add(bagEquipment(payload.sourceEquipId), '不转移宝石');
-        add(bagEquipment(payload.targetEquipId), '不接收宝石');
+        add(bagEquipment(payload.sourceEquipId), '不转移宝石', { protectAuto: true });
+        add(bagEquipment(payload.targetEquipId), '不接收宝石', { protectAuto: true });
       }
       if (['SMITHY_INSCRIBE', 'YANHOU_REROLL', 'YANHOU_BLOOD_JADE'].includes(a.type))
         add(bagEquipment(payload.roleEquipId), '不修改装备');
-      if (a.type === 'ARTIFACT_ADVANCE') add(bagEquipment(payload.equipId), '不进阶');
+      if (a.type === 'ARTIFACT_ADVANCE') add(bagEquipment(payload.equipId), '不进阶', { protectAuto: true });
       if (a.type === 'MARKET_COMMAND' && payload.action === 'create')
         for (const asset of array(payload.assets))
-          if (asset?.kind === 'EQUIP') add(bagEquipment(asset.id), '不上架');
+          if (asset?.kind === 'EQUIP') add(bagEquipment(asset.id), '不上架', { protectAuto: true });
       return reasons.length ? { ok: false, reason: reasons[0] } : null;
     }
-    function materialCheck(a, s, prefs = DEFAULTS) {
+    function materialCheck(a, s, prefs = DEFAULTS, ledger) {
       const fail = (reason) => ({ ok: false, reason }),
         ok = { ok: true, reason: '' },
         payload = a.payload || {},
         byId = (id) => array(s.bagItems).find((b) => num(b.id) === num(id));
       const equipment = (id) => array(s.equipments).find((e) => num(e.id) === num(id));
-      const lockRefusal = equipmentLockRefusal(a, s);
+      const lockRefusal = equipmentLockRefusal(a, s, prefs, ledger);
       if (lockRefusal) return lockRefusal;
       if (a.type.startsWith('GEM_')) {
         if (a.type === 'GEM_SYNTH') {
@@ -1993,28 +2083,6 @@
             )
           )
             return fail('合成宝石必须同模板、同等级，且未达到6级');
-          const family = String(t.name || '')
-            .replace(/\(\d+级\)$/, '')
-            .trim();
-          const targets = s.gemInfos instanceof Map ? [...s.gemInfos.values()] : array(s.gemInfos);
-          if (
-            !targets
-              .concat(
-                array(s.bagItems)
-                  .map((b) => b.itemTmpl)
-                  .filter(Boolean),
-              )
-              .some(
-                (v) =>
-                  num(v.gemLevel) === num(t.gemLevel) + 1 &&
-                  v.gemType === t.gemType &&
-                  num(v.subType) === num(t.subType) &&
-                  String(v.name || '')
-                    .replace(/\(\d+级\)$/, '')
-                    .trim() === family,
-              )
-          )
-            return fail('缺少下一等级宝石的模板数据');
           if (
             payload.charmBagItemId != null &&
             !charmCompatible(s, byId(payload.charmBagItemId), 'synth', first)
@@ -2097,26 +2165,6 @@
             !materialSupports(remove, '装备', level)
           )
             return fail('摘除符数量、用途或宝石/装备适用等级不匹配');
-          if (a.replacement) {
-            if (!prefs.gems.inlay) return fail('自动镶嵌已关闭，保留原宝石');
-            const gem = byId(a.replacement.bagId),
-              inlay = gemCharm(s, 'inlay', gem),
-              remainingHoles = holes.map((id, i) => (i === index ? 0 : id));
-            const remaining = remainingHoles.filter((id) => id > 0).map((id) => gemTemplate(s, id));
-            if (
-              !gemUsable(s, gem) ||
-              !types.includes(gem.itemTmpl.gemType) ||
-              gem.itemTmpl.gemType !== old.gemType ||
-              num(gem.itemTmpl.subType) !== num(old.subType) ||
-              num(gem.itemTmpl.value) <= num(old.value) ||
-              !inlay ||
-              !materialSupports(inlay, '装备', level) ||
-              !materialSupports(gem, '装备', level) ||
-              remaining.some((existing) => !existing) ||
-              !canInlayGemType(s, remainingHoles, gem.itemTmpl)
-            )
-              return fail('替换宝石、镶嵌符或后续镶嵌条件不足，保留原宝石');
-          }
           return ok;
         }
       }
@@ -2183,7 +2231,7 @@
         if (!materialUsable(s, section) || id < 5044 || id > 5049)
           return fail('没有可用的完整连戎神节');
         if (a.type === 'SMITHY_FORGE') {
-          const entry = array(s.forgePreviews?.[num(section.id)]).find(
+          const entry = array(s.forgePreviews?.[num(section.id)] ?? s.forgePreviews?.['item:' + id]).find(
               (e) => num(e.id) === num(payload.targetArtifactId),
             ),
             t =
@@ -3365,7 +3413,8 @@
     }
     function allowed(a, s, p, ledger) {
       if (a.readOnly) return true;
-      if (budgetBlock(a, s, p, ledger)) return false;
+      const expense = a.warehouseUseMoneyCost ? { ...a, moneyCost: a.warehouseUseMoneyCost } : a;
+      if (budgetBlock(expense, s, p, ledger)) return false;
       const cap = {
         sell: p.sell.maxPerDay,
         gem: p.gems.maxPerDay,
@@ -3442,8 +3491,50 @@
         readOnly: false,
         requiresTown: false,
         ...options,
-        key: type + ':' + JSON.stringify(payload),
+        key: options.key ?? type + ':' + JSON.stringify(payload),
       };
+    }
+    const DEFAULT_INVENTORY_CAPACITY = 72;
+    function withdrawalBagFull(s, item, itemId, count) {
+      const type = num(item?.itemTmpl?.type), tab = type === 2 ? 'prop' : 'mat';
+      const capacity = Number.isFinite(Number(s.inventoryCapacity?.[tab]))
+        ? Math.max(0, integer(s.inventoryCapacity[tab]))
+        : DEFAULT_INVENTORY_CAPACITY;
+      const tabItems = array(s.bagItems).filter(b => tab === 'prop'
+        ? num(b?.itemTmpl?.type) === 2 : [3, 4].includes(num(b?.itemTmpl?.type)));
+      const stackLimit = num(item?.itemTmpl?.maxStack, num(item?.maxStack));
+      const canStack = stackLimit > 0 && tabItems.some(b => materialId(b) === itemId &&
+        !!b.isBound === !!item.isBound && num(b.count) + count <= stackLimit);
+      return tabItems.length >= capacity && !canStack;
+    }
+    function withdrawBagShortfall(s, itemId, neededCount, options = {}) {
+      itemId = num(itemId);
+      const needed = Math.max(0, integer(neededCount));
+      if (!itemId || !needed) return null;
+      const bagCount = Number.isFinite(Number(options.bagCount))
+        ? Math.max(0, integer(options.bagCount))
+        : array(s.bagItems).filter(b => materialId(b) === itemId)
+          .reduce((total, b) => total + Math.max(0, integer(b.count)), 0);
+      const shortfall = needed - bagCount;
+      if (shortfall <= 0) return null;
+      const sources = array(s.warehouseItems).filter(b => b?.id != null && materialId(b) === itemId && num(b.count) > 0 &&
+        (!options.sourceFilter || options.sourceFilter(b)));
+      const stored = sources.reduce((total, b) => total + Math.max(0, integer(b.count)), 0);
+      if (stored < shortfall) return null;
+      const item = sources[0], count = Math.min(shortfall, integer(item.count));
+      const actionKey = options.key || options.actionKey || '';
+      const key = 'WAREHOUSE_WITHDRAW:need:' + JSON.stringify([actionKey, itemId]);
+      const now = Number.isFinite(Number(options.now)) ? Number(options.now) : Date.now();
+      if (s.warehouseSuppressed?.get(actionKey) > now || s.warehouseSuppressed?.get(key) > now) return null;
+      const blockedReason = withdrawalBagFull(s, item, itemId, count) ? '\u80cc\u5305\u5df2\u6ee1' : '';
+      const a = action('WAREHOUSE_WITHDRAW', { warehouseItemId: item.id, count },
+        options.label || '\u4ece\u4ed3\u5e93\u53d6\u51fa\u300c' + (item.itemTmpl?.name || String(itemId)) + '\u300d\u00d7' + count,
+        options.family || 'warehouse', { inBattle: true, warehouseMove: true });
+      a.key = key;
+      a.withdrawalFor = { itemId, count, isBound: !!item.isBound, actionType: options.actionType || '', actionKey };
+      if (options.useMoneyCost) a.warehouseUseMoneyCost = options.useMoneyCost;
+      if (blockedReason) a.warehouseWithdrawBlocked = blockedReason;
+      return a;
     }
     const TRADE_FEED = 'newest';
     const tradeListKey = rule => JSON.stringify([rule.item, rule.currency]);
@@ -3530,7 +3621,7 @@
       for (const item of inventory.values())
         if (over(item, tradeLotCount(rule, item, warehouse?.get(item.id)))) return tradePriceError;
       for (const item of warehouse?.values() || [])
-        if (over(item, tradeWithdrawLot(rule, item, bag.get(item.id)).q)) return tradePriceError;
+        if (over(item, tradeWithdrawLot(rule, item, bag.get(item.id)))) return tradePriceError;
       return '';
     }
     function tradeSellPlan(rule, item, stored) {
@@ -3560,20 +3651,23 @@
         .slice(0, room);
     }
     function tradeWithdrawLot(rule, item, bag) {
-      const largest = num(bag?.largest.count);
-      const count = Math.max(0, Math.min(num(item.largest.count), item.units - rule.keep));
-      const q = rule.maxMode ? Math.min(rule.count, count)
-        : largest < rule.count && largest + count >= rule.count ? rule.count : 0;
-      return { count, q: rule.maxMode && q < rule.minCount ? 0 : q };
+      const bagCount = num(bag?.largest.count);
+      const canWithdraw = Math.max(0, Math.min(num(item.largest.count), item.units - rule.keep));
+      const available = bagCount + canWithdraw;
+      const quantity = rule.maxMode ? Math.min(rule.count, available) : rule.count;
+      const minimum = rule.maxMode ? rule.minCount : rule.count;
+      return quantity > bagCount && quantity >= minimum && quantity <= available ? quantity : 0;
     }
-    function tradeWithdrawItem(rule, item, bag) {
+    function tradeWithdrawItem(rule, item, bag, s, now) {
       if (!tradeSellMatches(rule, item)) return null;
-      const { count, q } = tradeWithdrawLot(rule, item, bag);
-      if (!count || !q || tradeLotPrice(rule, q) > TRADE_MAX_PRICE) return null;
-      const a = action('WAREHOUSE_WITHDRAW', { warehouseItemId: item.largest.id, count },
-        '取出仓库「' + (item.name || item.id) + '」×' + count + '准备上架', 'warehouse', { inBattle: true, warehouseMove: true });
-      a.key = 'WAREHOUSE_WITHDRAW:trade:' + item.id;
-      return a;
+      const quantity = tradeWithdrawLot(rule, item, bag);
+      if (!quantity || tradeLotPrice(rule, quantity) > TRADE_MAX_PRICE) return null;
+      const actionKey = 'MARKET_COMMAND:create:' + JSON.stringify([rule.id, item.id]);
+      return withdrawBagShortfall(s, item.id, quantity, {
+        key: actionKey, actionType: 'MARKET_COMMAND', bagCount: num(bag?.largest.count),
+        sourceFilter: candidate => candidate === item.largest, now,
+        label: '从仓库取出「' + (item.name || item.id) + '」准备上架',
+      });
     }
     function tradeWarehousePlan(s, prefs, now) {
       if (!prefs?.enabled || !prefs.fromWarehouse || !array(s.warehouseItems).length) return null;
@@ -3582,7 +3676,7 @@
       const warehouse = tradeStacks(s.warehouseItems), bag = tradeStacks(s.bagItems);
       for (const rule of active) {
         for (const item of warehouse.values()) {
-          const a = tradeWithdrawItem(rule, item, bag.get(item.id));
+          const a = tradeWithdrawItem(rule, item, bag.get(item.id), s, now);
           if (a && !(s.warehouseSuppressed?.get(a.key) > now)) return a;
         }
       }
@@ -3783,6 +3877,17 @@
     const petEgg = item => num(item.count) > 0 && String(item.itemTmpl?.useEffect || '').includes('HATCH_PET');
     const petEggs = s => array(s.bagItems).filter(petEgg);
     const WAREHOUSE_ITEM_DEPOSIT_KEY = 'WAREHOUSE_DEPOSIT:items';
+    function hasWarehouseReservation(s, itemId) {
+      return array(s.warehouseReservations).some(reservation => num(reservation.itemId) === num(itemId));
+    }
+    function consumerFromWarehouse(p, family) {
+      if (family === 'gem' || family === 'gems') return !!p.gems?.fromWarehouse;
+      if (family === 'smithy') return !!p.smithy?.fromWarehouse;
+      if (family === 'craft') return !!p.craft?.fromWarehouse;
+      if (family === 'pet' || family === 'pets') return !!p.pets?.fromWarehouse;
+      if (family === 'trade') return !!p.trade?.fromWarehouse;
+      return false;
+    }
     function workshopKeepsItem(s, p, bag, id) {
       if (p.gems.enabled && (gemUsable(s, bag) || gemCharmKind(s, bag) || drillBag(s, bag))) return true;
       if (p.smithy.enabled && ((p.smithy.enhance && [5050, 5051].includes(id)) ||
@@ -3793,6 +3898,7 @@
     }
     function warehouseKeepsItem(s, p, sellRules, bag) {
       const id = materialId(bag);
+      if (hasWarehouseReservation(s, id)) return true;
       if (sellRules.some(rule => tradeSellMatches(rule, tradeBagItem(bag)))) return true;
       if (p.pets.enabled && p.pets.hatch && petEgg(bag)) return true;
       if (p.activities.enabled && ((p.activities.bear && id === 51002) ||
@@ -3804,13 +3910,71 @@
     function warehouseDepositPlan(s, p, now) {
       if (!p.warehouse?.items || s.warehouseSuppressed?.get(WAREHOUSE_ITEM_DEPOSIT_KEY) > now) return null;
       const rules = p.trade?.enabled ? p.trade.sell.filter(rule => rule.on) : [];
-      const [item] = sortDepositPlan(s.bagItems, s.warehouseItems, bag => warehouseKeepsItem(s, p, rules, bag));
+      const bagItems = p.warehouse.materials ? array(s.bagItems).filter(b => ![3, 4].includes(num(b?.itemTmpl?.type))) : s.bagItems;
+      const [item] = sortDepositPlan(bagItems, s.warehouseItems, bag => warehouseKeepsItem(s, p, rules, bag));
       if (!item) return null;
       const { bagItemId, count, name } = item;
       const a = action('WAREHOUSE_DEPOSIT', { bagItemId, count }, '存入仓库「' + name + '」×' + count,
         'warehouse', { inBattle: true, warehouseMove: true });
       a.key = WAREHOUSE_ITEM_DEPOSIT_KEY;
       return a;
+    }
+    function reservedMaterialStacks(s, p, plannedActions) {
+      const reservations = array(s.warehouseReservations), needs = new Map(), withdrawn = new Map();
+      const reserve = (counts, key, count) => {
+        const units = integer(count);
+        if (units > 0) counts.set(key, (counts.get(key) || 0) + units);
+      };
+      const pendingActions = new Set(reservations.map(reservation => reservation.actionKey));
+      const waitingFor = new Set(), waitingForTrade = new Set();
+      for (const a of plannedActions) {
+        if (a.withdrawalFor) (a.withdrawalFor.actionType === 'MARKET_COMMAND' ? waitingForTrade : waitingFor)
+          .add(num(a.withdrawalFor.itemId));
+        if (!consumerFromWarehouse(p, a.family) || pendingActions.has(a.key))
+          for (const { itemId, count } of array(a.consumedItems)) reserve(needs, num(itemId), count);
+      }
+      for (const stack of reservations) reserve(withdrawn, stackKind(stack), stack.count);
+      const shopItems = new Set(p.sell.enabled ? p.sell.materialIds.map(num) : []);
+      const tradeRules = p.trade.enabled && !p.trade.fromWarehouse ? tradeActiveSells(s, p.trade) : [];
+      const activityItems = new Set();
+      if (p.activities.enabled && p.activities.bear) activityItems.add(51002);
+      if (p.activities.enabled && p.activities.tianlingUse && p.battle.enabled) activityItems.add(51003);
+      if (p.rings.enabled) for (const id of RINGS_EXCHANGE_IDS[p.rings.exchange] || []) activityItems.add(id);
+      const keep = new Set();
+      for (const bag of array(s.bagItems)) {
+        const count = integer(bag?.count);
+        if (count <= 0) continue;
+        const id = materialId(bag), kind = stackKind(bag);
+        const needed = needs.get(id) || 0, taken = withdrawn.get(kind) || 0;
+        if (needed > 0) needs.set(id, needed - count);
+        if (taken > 0) withdrawn.set(kind, taken - count);
+        if (needed > 0 || taken > 0 || waitingFor.has(id) || activityItems.has(id) || shopItems.has(id) ||
+            !bag.isBound && (waitingForTrade.has(id) || tradeRules.some(rule => tradeSellMatches(rule, tradeBagItem(bag)))))
+          keep.add(bag.id);
+      }
+      return keep;
+    }
+    function warehouseMaterialsPlan(s, p, now, plannedActions) {
+      if (!p.warehouse?.materials) return null;
+      const reserved = reservedMaterialStacks(s, p, plannedActions), stored = array(s.warehouseItems);
+      const items = array(s.bagItems).filter(b => b?.id != null && [3, 4].includes(num(b.itemTmpl?.type)) &&
+        num(b.count) > 0 && !reserved.has(b.id));
+      for (const item of items) {
+        const key = 'WAREHOUSE_DEPOSIT:materials:' + item.id;
+        if (s.warehouseSuppressed?.get(key) > now) continue;
+        const count = integer(item.count), payload = { bagItemId: item.id, count };
+        const stackLimit = num(item.itemTmpl?.maxStack, num(item.maxStack));
+        const canStack = stackLimit > 0 && stored.some(b => materialId(b) === materialId(item) &&
+          !!b.isBound === !!item.isBound && num(b.count) + count <= stackLimit);
+        const blockedReason = stored.length >= WAREHOUSE_CAPACITY && !canStack ? '仓库已满' : '';
+        const a = action('WAREHOUSE_DEPOSIT', payload, '存入仓库材料「' + (item.itemTmpl?.name || String(item.itemId)) + '」×' + count,
+          'warehouse', { inBattle: true, warehouseMove: true });
+        a.key = key;
+        a.warehouseMaterial = true;
+        if (blockedReason) a.warehouseMaterialBlocked = blockedReason;
+        return a;
+      }
+      return null;
     }
     function warehouseItemPlans(s, p, now) {
       if (!num(s.role?.id)) return [];
@@ -3994,7 +4158,12 @@
       if (!s?.role || !num(s.role.id)) return [];
       const out = warehouseItemPlans(s, p, now), materials = !ASSAULT_IDS.includes(s?.gearProfile?.worn);
       const add = (a) => {
-        if (allowed(a, s, p, ledger) && materialCheck(a, s, p).ok) {
+        if (a.type === 'CRAFT_EQUIP') {
+          const itemId = num(a.payload.materialItemTmplId);
+          a.key = 'CRAFT_EQUIP:target=' + num(a.payload.targetEquipTmplId) + ':material=' + itemId;
+          a.consumedItems = [{ itemId, count: 1 }];
+        }
+        if (allowed(a, s, p, ledger) && materialCheck(a, s, p, ledger).ok) {
           out.push(a);
           return true;
         }
@@ -4006,7 +4175,12 @@
       const ring = ringsPlan(s, p, ringsDaily, now);
       if (p.rings?.enabled && num(role.level) >= 56 && s.rings?.run) {
         upkeepPlans(s, p, ledger, now, farmState, farmPrefs, add, onLocked);
-        return ring ? [ring, ...out] : out;
+        const plans = ring ? [ring, ...out] : out, lockAction = autoLockPlan(s, p, ledger);
+        if (lockAction) {
+          if (lockAction.autoLockClear) plans.unshift(lockAction);
+          else plans.push(lockAction);
+        }
+        return plans;
       }
       const protection = loadoutProtection(s), pending = array(s.gearProfile?.pending);
       const rejected = new Set(materials ? gearRejected(s.gearRejected, now).map((e) => e.id) : []),
@@ -4201,10 +4375,13 @@
             '珍兽：' + name, 'pet', { responseType: 'PET_RESPONSE', ...options });
         // Hatching diffs the pet list before and after, so it needs a list read moments ago.
         const roomBlocked = petRoomBlocked(state, ledger, now);
+        const canHatchEgg = (item) => p.pets.hatchMutant ||
+          !String(item.itemTmpl.name).includes('变异');
+        const bagEggs = petEggs(s), warehouseEggs = p.pets.fromWarehouse
+          ? array(s.warehouseItems).filter(petEgg) : [];
         const hatchWanted = !!state && p.pets.hatch && !pendingIds.length && !roomBlocked &&
           entries.length + num(state.reserved) < state.capacity &&
-          petEggs(s).some((item) => p.pets.hatchMutant ||
-            !String(item.itemTmpl.name).includes('变异'));
+          bagEggs.concat(warehouseEggs).some(canHatchEgg);
         if (!state || now - state.at >= p.pets.refreshMinutes * 60000 ||
             (hatchWanted && now - state.at >= 30000))
           add(request('list', {}, { readOnly: true, inBattle: true }));
@@ -4215,8 +4392,8 @@
           const active = entries.find((entry) => entry.pet.id === state.activePetId);
           const best = entries.filter((entry) => entry.pet.status === 'OWNED')
             .sort((a, b) => num(b.combatPower) - num(a.combatPower))[0];
-          const egg = petEggs(s).find((item) => p.pets.hatchMutant ||
-            !String(item.itemTmpl.name).includes('变异'));
+          const egg = bagEggs.find(canHatchEgg);
+          const warehouseEgg = egg ? null : warehouseEggs.find(canHatchEgg);
           const cost = num(active?.nextExp) - num(active?.pet.exp);
           if (pending) {
             const keep = pending.average >= p.pets.keepMinAverage;
@@ -4227,10 +4404,23 @@
           } else if (p.pets.claim && state.pendingRewards > 0) add(request('claimRewards'));
           else if (p.pets.summon && !state.activePetId && best)
             add(request('summon', { petId: best.pet.id, active: true }));
-          else if (p.pets.hatch && !pendingIds.length && egg && !roomBlocked &&
+          else if (p.pets.hatch && !pendingIds.length && (egg || warehouseEgg) && !roomBlocked &&
               entries.length + num(state.reserved) < state.capacity)
-            add(action('USE_ITEM', { bagItemId: egg.id, count: 1 },
-              '孵化「' + egg.itemTmpl.name + '」', 'pet', { petHatch: true }));
+            if (egg) {
+              const key = 'USE_ITEM:pet-hatch:' + materialId(egg);
+              const hatch = action('USE_ITEM', { bagItemId: egg.id, count: 1 },
+                '孵化「' + egg.itemTmpl.name + '」', 'pet', { petHatch: true });
+              hatch.key = key;
+              hatch.consumedItems = [{ itemId: materialId(egg), count: 1 }];
+              add(hatch);
+            } else {
+              const key = 'USE_ITEM:pet-hatch:' + materialId(warehouseEgg);
+              const withdrawal = withdrawBagShortfall(s, materialId(warehouseEgg), 1, {
+                bagCount: 0, now, sourceFilter: (item) => petEgg(item) && canHatchEgg(item),
+                family: 'pets', key, label: '取出孵化用「' + warehouseEgg.itemTmpl.name + '」', actionType: 'USE_ITEM',
+              });
+              if (withdrawal) add(withdrawal);
+            }
           else {
             const breeding = breedingPlans(s, p, now, ledger);
             const next = !breeding.length && (petClaimUnlockPlan(entries, p.pets, ledger, request) ||
@@ -4294,9 +4484,9 @@
             '暗器：' + name, 'trial', { responseType: 'TRIAL_RESPONSE', ...options });
           const hiddenCandidates = array(s.equipments).filter((e) => !e.isEquipped && num(template(e).slotType) === 12);
           if (townSafe && !equipped.some((e) => num(template(e).slotType) === 12))
-            hiddenCandidates.filter((e) => e.isLocked).forEach((e) => reportLockedEquipment(onLocked, e, '不穿戴'));
+            hiddenCandidates.filter((e) => e.isLocked && !autoLockedByScript(e, s)).forEach((e) => reportLockedEquipment(onLocked, e, '不穿戴'));
           const hiddenEquip = townSafe && !equipped.some((e) => num(template(e).slotType) === 12) &&
-            hiddenCandidates.find((e) => !e.isLocked);
+            hiddenCandidates.find((e) => !e.isLocked || autoLockedByScript(e, s));
           if (hiddenEquip && !profileLocked(s) && !pending.length)
             add(action('EQUIP_ITEM', { roleEquipId: num(hiddenEquip.id) },
               '穿戴暗器「' + template(hiddenEquip).name + '」', 'trial', { inBattle: true }));
@@ -4346,9 +4536,9 @@
       if (pending.length && !profileLocked(s)) {
         const id = num(pending[0]), bag = array(s.equipments).find((e) => num(e.id) === id),
           warehouse = p.gear.fromWarehouse && array(s.warehouseEquips).find((e) => num(e.id) === id), eq = bag || warehouse;
-        if (eq?.isLocked) {
+        if (eq?.isLocked && !autoLockedByScript(eq, s)) {
           reportLockedEquipment(onLocked, eq, bag ? '不换装' : '不取出穿戴');
-        } else if (profileWearable(eq, s, p) && !eq.isEquipped) {
+        } else if ((!eq?.isLocked || autoLockedByScript(eq, s)) && profileWearable(eq, s, p) && !eq.isEquipped) {
           gearChosenId = id;
           // A full ring or amulet pair gives up an item the profile does not list.
           const loadout = array(s.gearProfile.loadouts?.[s.gearProfile.worn]).map(num),
@@ -4366,12 +4556,12 @@
           (!(!e.isBound && num(e.equipTmpl.bindOnEquip) === 1) || p.gear.allowBinding);
         const candidatesFrom = (items) => {
           const eligible = array(items).filter(wearableCandidate);
-          for (const eq of eligible.filter((e) => e.isLocked)) {
+          for (const eq of eligible.filter((e) => e.isLocked && !autoLockedByScript(e, s))) {
             const gain = projectedGain(eq, s, p);
             if (gain.gain > 0 && gain.percent >= p.gear.minGainPercent)
               reportLockedEquipment(onLocked, eq, '不换装');
           }
-          return eligible.filter((e) => !e.isLocked)
+          return eligible.filter((e) => !e.isLocked || autoLockedByScript(e, s))
           .map((e) => ({ eq: e, gain: projectedGain(e, s, p) }))
           .filter((v) => v.gain.gain > 0 && v.gain.percent >= p.gear.minGainPercent)
           .sort((a, b) => b.gain.gain - a.gain.gain);
@@ -4410,9 +4600,10 @@
       if (p.warehouse.enabled && num(s.warehouseEquipCount) < WAREHOUSE_CAPACITY) {
         const candidates = array(s.equipments).filter((e) =>
           num(e.id) !== gearChosenId && !protectedGear.has(num(e.id)));
-        candidates.filter((e) => e.isLocked && warehouseEligible(e, p, warehouseSetIds, true))
+        candidates.filter((e) => e.isLocked && !autoLockedByScript(e, s) && warehouseEligible(e, p, warehouseSetIds, true))
           .forEach((e) => reportLockedEquipment(onLocked, e, '不存入仓库'));
-        const e = candidates.find((e) => warehouseEligible(e, p, warehouseSetIds));
+        const e = candidates.find((e) => warehouseEligible(e, p, warehouseSetIds) ||
+          autoLockedByScript(e, s) && warehouseEligible(e, p, warehouseSetIds, true));
         if (e)
           add(
             action(
@@ -4428,159 +4619,77 @@
       for (const trade of tradePlans(s, p, now)) add(trade);
       if (materials && p.gems.enabled) {
         if (p.gems.synth) {
-          const grouped = new Map();
-          for (const b of array(s.bagItems))
-            if (gemUsable(s, b) && num(b.itemTmpl.gemLevel) < p.gems.maxLevel) {
-              const group = grouped.get(materialId(b)) || [];
-              group.push(b);
-              grouped.set(materialId(b), group);
-            }
-          for (const bags of grouped.values()) {
-            const t = bags[0].itemTmpl,
+          const bagItems = array(s.bagItems),
+            warehouseItems = p.gems.fromWarehouse ? array(s.warehouseItems) : [],
+            grouped = new Map();
+          const collect = (items, location) => {
+            for (const b of items)
+              if (gemUsable(s, b) && num(b.itemTmpl.gemLevel) < p.gems.maxLevel) {
+                const group = grouped.get(materialId(b)) || { bag: [], warehouse: [] };
+                group[location].push(b);
+                grouped.set(materialId(b), group);
+              }
+          };
+          collect(bagItems, 'bag');
+          collect(warehouseItems, 'warehouse');
+          const warehouseCharmState = warehouseItems.length ? { ...s, bagItems: warehouseItems } : null;
+          for (const group of grouped.values()) {
+            const bagGems = group.bag,
+              storedGems = group.warehouse,
+              allGems = bagGems.concat(storedGems),
+              representative = bagGems[0] || storedGems[0],
+              t = representative.itemTmpl,
               level = num(t.gemLevel),
-              units = bags.reduce((n, b) => n + integer(b.count), 0);
-            const charm = p.gems.synthCharm ? gemCharm(s, 'synth', bags[0]) : null, need = synthUnits(level, !!charm);
+              bagUnits = bagGems.reduce((n, b) => n + integer(b.count), 0),
+              units = allGems.reduce((n, b) => n + integer(b.count), 0),
+              bagCharm = p.gems.synthCharm ? gemCharm(s, 'synth', representative) : null,
+              warehouseCharm = p.gems.synthCharm && !bagCharm && warehouseCharmState
+                ? gemCharm(warehouseCharmState, 'synth', representative)
+                : null,
+              charm = bagCharm || warehouseCharm,
+              need = synthUnits(level, !!charm);
             if (units < need) continue;
             const rate = synthRate(level, need, !!charm);
             if (rate < p.gems.minSynthSuccess) continue;
+            const key = `GEM_SYNTH:${materialId(representative)}:${need}:${charm ? materialId(charm) : 0}`;
+            if (p.gems.fromWarehouse && bagUnits < need) {
+              const withdrawal = withdrawBagShortfall(s, materialId(representative), need, {
+                family: 'gem', key, label: '取出合成用「' + t.name + '」', actionType: 'GEM_SYNTH', now,
+              });
+              if (withdrawal && add(withdrawal)) break;
+              continue;
+            }
+            if (p.gems.fromWarehouse && charm && !bagCharm) {
+              const withdrawal = withdrawBagShortfall(s, materialId(charm), 1, {
+                family: 'gem', key, label: '取出宝石合成符', actionType: 'GEM_SYNTH', now,
+              });
+              if (withdrawal && add(withdrawal)) break;
+              continue;
+            }
             const ids = [];
-            for (const b of bags) {
+            for (const b of bagGems) {
               const use = Math.min(integer(b.count), need - ids.length);
               for (let n = 0; n < use; n++) ids.push(num(b.id));
             }
             if (ids.length !== need) continue;
-            const payload = { gemBagItemIds: ids };
-            if (charm) payload.charmBagItemId = num(charm.id);
-            if (
-              add(
-                action(
-                  'GEM_SYNTH',
-                  payload,
-                  '合成「' + t.name + '」→' + (level + 1) + '级（' + rate + '%）',
-                  'gem',
-                  { requiresTown: true, npc: NPC.gem, gemUnits: need },
-                ),
-              )
-            )
-              break;
-          }
-        }
-        if (p.gems.polish) {
-          const gems = array(s.bagItems)
-            .filter(
-              (b) =>
-                gemUsable(s, b) &&
-                num(b.itemTmpl.gemLevel) <= p.gems.maxLevel &&
-                ['智慧宝石', '魅力宝石'].includes(b.itemTmpl.gemType) &&
-                !String(b.itemTmpl.name).startsWith('纯净'),
-            )
-            .sort((a, b) => num(b.itemTmpl.gemLevel) - num(a.itemTmpl.gemLevel));
-          for (const gem of gems) {
-            const charm = gemCharm(s, 'polish', gem);
-            if (
-              charm &&
-              add(
-                action(
-                  'GEM_POLISH',
-                  { gemBagItemId: num(gem.id), charmBagItemId: num(charm.id) },
-                  '雕琢「' + gem.itemTmpl.name + '」',
-                  'gem',
-                  { requiresTown: true, npc: NPC.gem },
-                ),
-              )
-            )
-              break;
-          }
-        }
-        for (const eq of equipped) {
-          const all = slots(eq),
-            firstThree = all.slice(0, 3),
-            types = ATTACK_SLOTS.includes(num(eq.equipTmpl?.slotType))
-              ? GEM_TYPES.attack
-              : DEFENSE_SLOTS.includes(num(eq.equipTmpl?.slotType))
-                ? GEM_TYPES.defense
-                : [];
-          if (
-            p.gems.drill &&
-            !isFashion(eq) &&
-            firstThree.includes(-1) &&
-            firstThree.filter((v) => v >= 0).length < p.gems.maxHoles
-          ) {
-            const material = drillMaterial(s, eq);
-            if (material)
-              add(
-                action(
-                  'GEM_DRILL',
-                  { roleEquipId: num(eq.id), materialBagItemId: num(material.id) },
-                  '给「' + template(eq).name + '」打孔',
-                  'gem',
-                  { requiresTown: true, npc: NPC.gem },
-                ),
-              );
-          }
-          const candidates = array(s.bagItems)
-            .filter(
-              (b) =>
-                gemUsable(s, b) &&
-                num(b.itemTmpl.gemLevel) <= p.gems.maxLevel &&
-                types.includes(b.itemTmpl.gemType) &&
-                canInlayGemType(s, all, b.itemTmpl),
+            const payload = { gemBagItemIds: ids },
+              consumedItems = [{ itemId: materialId(representative), count: need }];
+            if (bagCharm) {
+              payload.charmBagItemId = num(bagCharm.id);
+              consumedItems.push({ itemId: materialId(bagCharm), count: 1 });
+            }
+            const synthesis = action(
+              'GEM_SYNTH',
+              payload,
+              '合成「' + t.name + '」→' + (level + 1) + '级（' + rate + '%）',
+              'gem',
+              { requiresTown: true, npc: NPC.gem, consumedItems, key },
             );
-          candidates.sort(gemScoreOrder(s, p, undefined, candidates));
-          if (p.gems.inlay && all.includes(0))
-            for (const gem of candidates) {
-              const inlay = gemCharm(s, 'inlay', gem);
-              if (
-                inlay &&
-                add(
-                  action(
-                    'GEM_INLAY',
-                    {
-                      roleEquipId: num(eq.id),
-                      gemBagItemId: num(gem.id),
-                      charmBagItemId: num(inlay.id),
-                    },
-                    '为「' + template(eq).name + '」镶嵌「' + gem.itemTmpl.name + '」',
-                    'gem',
-                    { requiresTown: true, npc: NPC.gem },
-                  ),
-                )
-              )
-                break;
-            }
-          if (p.gems.replace && p.gems.inlay)
-            for (let index = 0; index < all.length; index++) {
-              const old = gemTemplate(s, all[index]);
-              if (!old) continue;
-              const oldBag = { id: 1, itemId: old.id, count: 1, itemTmpl: old },
-                remove = gemCharm(s, 'remove', oldBag),
-                better = candidates.find(
-                  (b) =>
-                    b.itemTmpl.gemType === old.gemType &&
-                    num(b.itemTmpl.subType) === num(old.subType) &&
-                    num(b.itemTmpl.value) > num(old.value) &&
-                    gemCharm(s, 'inlay', b),
-                );
-              if (remove && better)
-                add(
-                  action(
-                    'GEM_REMOVE',
-                    {
-                      roleEquipId: num(eq.id),
-                      gemSlotIndex: index,
-                      charmBagItemId: num(remove.id),
-                    },
-                    '摘除旧宝石，准备替换为「' + better.itemTmpl.name + '」',
-                    'gem',
-                    {
-                      requiresTown: true,
-                      npc: NPC.gem,
-                      replacement: { equipId: num(eq.id), bagId: num(better.id) },
-                    },
-                  ),
-                );
-            }
+            synthesis.key = key;
+            if (add(synthesis)) break;
+          }
         }
+
       }
       if (p.smithy.enabled) {
         if (materials && p.smithy.appraisal) {
@@ -4610,20 +4719,31 @@
               continue;
             const level = num(template(eq).reqLevel),
               essence = level >= 40 ? 5051 : 5050,
+              key = 'SMITHY_ENHANCE:' + num(eq.id) + ':level=' + next,
               stacks = array(s.bagItems).filter(
                 (b) => materialId(b) === essence && materialUsable(s, b) && materialSupports(b, '装备', level),
               ),
               material = stacks.find((b) => b.isBound) || stacks[0];
-            if (material)
-              add(
-                action(
+            if (!material) {
+              if (p.smithy.fromWarehouse) {
+                const withdrawal = withdrawBagShortfall(s, essence, 1, {
+                  bagCount: 0, now, sourceFilter: (item) => materialUsable(s, item) && materialSupports(item, '装备', level),
+                  family: 'smithy', key, label: '取出强化精华「' + essence + '」', actionType: 'SMITHY_ENHANCE',
+                });
+                if (withdrawal) add(withdrawal);
+              }
+              continue;
+            }
+            const enhance = action(
                   'SMITHY_ENHANCE',
                   { roleEquipId: num(eq.id), materialBagId: material.id },
                   '强化「' + template(eq).name + '」至 +' + next,
                   'smithy',
                   { requiresTown: true, npc: NPC.smithy },
-                ),
-              );
+                );
+            enhance.key = key;
+            enhance.consumedItems = [{ itemId: essence, count: 1 }];
+            add(enhance);
           }
         if (materials && p.smithy.smelt) {
           if (num(role.smeltingItemId) > 0 && num(role.smeltingTargetExp) > 0) {
@@ -4658,7 +4778,8 @@
             const eq = array(s.equipments)
               .filter((e) => !e.hiddenWeapon && num(template(e).slotType) !== 12 &&
                 (!p.warehouse.enabled || !warehouseEligible(e, p, warehouseSetIds)) &&
-                !protection.has(num(e.id)) && (p.smithy.allowSmeltEquipped || !e.isEquipped))
+                !protection.has(num(e.id)) && !autoLockReason(e, s, p, ledger) &&
+                (p.smithy.allowSmeltEquipped || !e.isEquipped))
               .find(
                 (e) =>
                   num(template(e).slotType) === 1 &&
@@ -4680,37 +4801,90 @@
           }
         }
         if (p.smithy.repair)
-          for (const section of array(s.bagItems)) {
-            const id = materialId(section);
-            if (!bagUsable(s, section) || id < 5032 || id > 5037) continue;
+          for (let id = 5032; id <= 5037; id++) {
+            const section = materialBag(s, id), sectionKey = 'SMITHY_REPAIR_ARTIFACT:' + id + ':' + (id + 6);
+            const warehouseHas = (itemId) => p.smithy.fromWarehouse &&
+              array(s.warehouseItems).some((item) => materialId(item) === itemId && materialUsable(s, item));
+            if ((!section && !warehouseHas(id)) || (!materialBag(s, id + 6) && !warehouseHas(id + 6))) continue;
+            if (!section) {
+              if (p.smithy.fromWarehouse) {
+                const withdrawal = withdrawBagShortfall(s, id, 1, {
+                  bagCount: 0, now, sourceFilter: (item) => materialUsable(s, item),
+                  family: 'smithy', key: sectionKey, label: '取出修复用「' + id + '」',
+                  actionType: 'SMITHY_REPAIR_ARTIFACT',
+                });
+                if (withdrawal) {
+                  add(withdrawal);
+                  break;
+                }
+              }
+              continue;
+            }
             const talisman = materialBag(s, id + 6);
-            if (talisman)
-              add(
-                action(
-                  'SMITHY_REPAIR_ARTIFACT',
-                  { sectionBagId: num(section.id), talismanBagId: num(talisman.id) },
-                  '修复「' + section.itemTmpl?.name + '」',
-                  'smithy',
-                  { requiresTown: true, npc: NPC.smithy },
-                ),
-              );
+            if (!talisman) {
+              if (p.smithy.fromWarehouse) {
+                const withdrawal = withdrawBagShortfall(s, id + 6, 1, {
+                  bagCount: 0, now, sourceFilter: (item) => materialUsable(s, item),
+                  family: 'smithy', key: sectionKey, label: '取出修复用「' + (id + 6) + '」',
+                  actionType: 'SMITHY_REPAIR_ARTIFACT',
+                });
+                if (withdrawal) {
+                  add(withdrawal);
+                  break;
+                }
+              }
+              continue;
+            }
+            const repair = action(
+              'SMITHY_REPAIR_ARTIFACT',
+              { sectionBagId: num(section.id), talismanBagId: num(talisman.id) },
+              '修复「' + section.itemTmpl?.name + '」',
+              'smithy',
+              { requiresTown: true, npc: NPC.smithy },
+            );
+            repair.key = sectionKey;
+            repair.consumedItems = [{ itemId: id, count: 1 }, { itemId: id + 6, count: 1 }];
+            add(repair);
           }
         if (materials && p.smithy.forge)
-          for (const section of array(s.bagItems)) {
-            if (num(section.count) <= 0 || num(section.itemId) < 5044 || num(section.itemId) > 5049)
+          for (const id of [...new Set([
+            ...array(s.bagItems).map(materialId),
+            ...(p.smithy.fromWarehouse ? array(s.warehouseItems).map(materialId) : []),
+          ].filter((itemId) => itemId >= 5044 && itemId <= 5049))]) {
+            const section = materialBag(s, id), key = 'SMITHY_FORGE:section=' + id;
+            if (!section) {
+              if (p.smithy.fromWarehouse) {
+                const cachedPreview = s.forgePreviews?.['item:' + id];
+                if (cachedPreview) {
+                  const hasTarget = array(cachedPreview).some((entry) => {
+                    const target = entry.tmpl || entry.equipTmpl || lookup(s.allEquipTemplates, entry.id);
+                    return (!p.smithy.artifactIds.length || p.smithy.artifactIds.map(num).includes(num(entry.id))) &&
+                      target && num(target.id) === num(entry.id) && num(target.reqLevel) > 0 &&
+                      num(target.slotType) >= 1 && num(target.slotType) <= 11;
+                  });
+                  if (!hasTarget) continue;
+                }
+                const withdrawal = withdrawBagShortfall(s, id, 1, {
+                  bagCount: 0, now, sourceFilter: (item) => materialUsable(s, item),
+                  family: 'smithy', key, label: '取出打造神器用「' + id + '」', actionType: 'SMITHY_FORGE',
+                });
+                if (withdrawal) add(withdrawal);
+              }
               continue;
-            const preview = s.forgePreviews?.[num(section.id)];
-            if (!preview)
-              add(
-                action(
+            }
+            const preview = s.forgePreviews?.[num(section.id)] ?? s.forgePreviews?.['item:' + id];
+            if (!preview) {
+              const read = action(
                   'SMITHY_FORGE_PREVIEW',
                   { sectionBagId: num(section.id) },
                   '查询可打造神器',
                   'read',
                   { readOnly: true, requiresTown: true, npc: NPC.smithy },
-                ),
-              );
-            else {
+                );
+              read.key = key;
+              read.consumedItems = [{ itemId: id, count: 1 }];
+              add(read);
+            } else {
               const advice = p.smithy.artifactIds.length ? [] : artifactAdvice(s, p);
               const gains = new Map((advice || []).map(row => [row.id, row.percent]));
               const gain = entry => gains.get(num(entry.id)) ?? -Infinity;
@@ -4732,16 +4906,18 @@
                     scoreStats(stats(a.entry.extraStats || a.t.baseStats), gearWeights(s, p)),
                 );
               const choice = choices[0];
-              if (choice && num(choice.entry.id) > 0)
-                add(
-                  action(
+              if (choice && num(choice.entry.id) > 0) {
+                const forge = action(
                     'SMITHY_FORGE',
                     { sectionBagId: num(section.id), targetArtifactId: num(choice.entry.id) },
                     '打造神器「' + (choice.t.name || choice.entry.name || choice.entry.id) + '」',
                     'smithy',
                     { requiresTown: true, npc: NPC.smithy },
-                  ),
-                );
+                  );
+                forge.key = key;
+                forge.consumedItems = [{ itemId: id, count: 1 }];
+                add(forge);
+              }
             }
           }
       }
@@ -4751,7 +4927,7 @@
           for (let index = 4; index >= 0; index--) {
             const stone = 5273 + index,
               needed = 5 + index;
-            if (num(role.level) < 10 || countItem(s, stone) < needed) continue;
+            if (num(role.level) < 10) continue;
             const set = array(s.equipSets).find((set) => set.name === names[index]);
             if (!set) continue;
             const candidates = array(parse(set.equipTmplIds, []))
@@ -4765,6 +4941,18 @@
               .map((t) => ({ t, gain: projectedGain({ equipTmpl: t, tmplId: num(t.id) }, s, p) }))
               .filter((v) => v.gain.gain > 0 && v.gain.percent >= p.craft.minGainPercent)
               .sort((a, b) => b.gain.gain - a.gain.gain);
+            const availableStones = materialCount(s, stone);
+            if (candidates[0] && availableStones < needed) {
+              if (p.craft.fromWarehouse) {
+                const key = 'YUCI_EXCHANGE:' + num(candidates[0].t.id) + ':material=' + stone;
+                const withdrawal = withdrawBagShortfall(s, stone, needed, {
+                  bagCount: availableStones, now, sourceFilter: (item) => materialUsable(s, item),
+                  family: 'craft', key, label: '取出兑换材料 ' + stone, actionType: 'YUCI_EXCHANGE',
+                });
+                if (withdrawal) add(withdrawal);
+              }
+              continue;
+            }
             if (candidates[0])
               add(
                 action(
@@ -4775,6 +4963,14 @@
                   { requiresTown: true, npc: NPC.exchange },
                 ),
               );
+            if (candidates[0] && availableStones >= needed) {
+              const exchange = out.findLast((a) => a.type === 'YUCI_EXCHANGE' &&
+                num(a.payload.equipTmplId) === num(candidates[0].t.id));
+              if (exchange) {
+                exchange.key = 'YUCI_EXCHANGE:' + num(candidates[0].t.id) + ':material=' + stone;
+                exchange.consumedItems = [{ itemId: stone, count: needed }];
+              }
+            }
           }
         }
         if (p.craft.tailor) {
@@ -4795,6 +4991,23 @@
                     materialSupports(b, '装备', num(t.reqLevel)),
                 )
                 .sort((a, b) => materialId(b) - materialId(a));
+            if (!materials.length && p.craft.fromWarehouse) {
+              const warehouseMaterial = array(s.warehouseItems).find((b) => materialUsable(s, b) &&
+                ids.includes(materialId(b)) && materialSupports(b, '装备', num(t.reqLevel)));
+              if (warehouseMaterial) {
+                const itemId = materialId(warehouseMaterial), key = 'CRAFT_EQUIP:target=' + num(t.id) + ':material=' + itemId;
+                const withdrawal = withdrawBagShortfall(s, itemId, 1, {
+                  bagCount: 0, now, sourceFilter: (item) => materialUsable(s, item) &&
+                    ids.includes(materialId(item)) && materialSupports(item, '装备', num(t.reqLevel)),
+                  family: 'craft', key, label: '取出裁缝材料「' + warehouseMaterial.itemTmpl.name + '」',
+                  actionType: 'CRAFT_EQUIP', useMoneyCost: 50000,
+                });
+                if (withdrawal) {
+                  add(withdrawal);
+                  break tailorTargets;
+                }
+              }
+            }
             for (const material of materials)
               if (
                 add(
@@ -4819,6 +5032,13 @@
         else if (a.type === 'UPGRADE_SKILL')
           a.key += ':level=' + num(a.payload.expectedLevel ??
             array(s.skills).find((sk) => num(sk.id) === num(a.payload.roleSkillId))?.currentLevel);
+      }
+      const materialDeposit = warehouseMaterialsPlan(s, p, now, out);
+      if (materialDeposit) out.push(materialDeposit);
+      const lockAction = autoLockPlan(s, p, ledger);
+      if (lockAction) {
+        if (lockAction.autoLockClear) out.unshift(lockAction);
+        else out.push(lockAction);
       }
       return out;
     }
@@ -4859,6 +5079,7 @@
           e.quality,
           e.starLevel,
           !!e.isEquipped,
+          !!e.isLocked,
           e.enhanceLevel,
           e.gemSlots,
           e.extraStats,
@@ -5111,7 +5332,7 @@
       statsNumber, coins, statsCoins,
       doubleExpUntil,
       potionEffect,
-      sortDepositPlan, warehouseItemPlans, bagCellItem, bagTabItems, warehouseTabItems, warehouseKeys, keysMatch, shortcutConflicts, loadoutProtection,
+      sortDepositPlan, warehouseItemPlans, withdrawBagShortfall, bagCellItem, bagTabItems, warehouseTabItems, warehouseKeys, keysMatch, shortcutConflicts, loadoutProtection,
       potionChoices,
       potionSettings,
       potionPick,
@@ -5129,6 +5350,7 @@
       levelProgress,
       skillProgress,
       allowed,
+      autoLockReason, autoLockMoveTargets, autoLockPendingCount, autoLockPlan,
       plans,
       arenaRush, arenaLostTo,
       welfareNumbers, randomNumbers, welfareStatus,
