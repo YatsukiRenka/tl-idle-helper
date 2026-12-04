@@ -6,6 +6,8 @@
 
 两处发布的是同一份脚本，之后的更新跟随安装来源。配置保存在浏览器本地，重装或更新脚本不会丢失。
 
+不想开浏览器？[命令行版](https://github.com/YatsukiRenka/tl-idle-helper/wiki/命令行版)在终端里运行同一套托管逻辑，可以多账号同时挂机，也能放在 VPS 上。
+
 ## 三步上手
 
 1. 安装浏览器扩展 [Tampermonkey](https://www.tampermonkey.net/)。Chrome 和 Edge 还需要在扩展管理页打开“开发者模式”，否则 Tampermonkey 不能运行脚本。
@@ -46,6 +48,7 @@
 | 背包仓库存取与筛选、评分显示、商会排序、工坊放料 | [便利性](https://github.com/YatsukiRenka/tl-idle-helper/wiki/便利性) |
 | 状态、统计、日志、更新提醒、按角色存配置、断线恢复、配置导入导出、伪装 | [概览与系统](https://github.com/YatsukiRenka/tl-idle-helper/wiki/概览与系统) |
 | 收集战斗数据、帮助校准评分的独立脚本 | [战斗数据记录器](https://github.com/YatsukiRenka/tl-idle-helper/wiki/战斗数据记录器) |
+| 不开浏览器、在终端里挂机和手动玩（多账号、VPS） | [命令行版](https://github.com/YatsukiRenka/tl-idle-helper/wiki/命令行版) |
 
 每个版本的更新内容见 [Releases](https://github.com/YatsukiRenka/tl-idle-helper/releases)。
 
