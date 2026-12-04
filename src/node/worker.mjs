@@ -81,6 +81,9 @@ class HeadlessController extends TLRuntime.Controller {
   maybeReload() {}
 }
 
+const persistenceBlockedMessage = '数据保存尚未恢复，操作未发送';
+class PersistenceError extends Error {}
+
 function formatRetryTime(at) {
   const date = new Date(at);
   return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
@@ -149,6 +152,7 @@ async function runLocked() {
   let pendingRevocationWrite = null, pendingRoleSync = false;
   const loggedNoticeIds = new Set();
   let reducerFailures = 0, persistenceError = '', revocationError = '', logRecoveryAt = 0, logRecovery = null;
+  let persistencePause = null;
   let restoringRevocation = false;
   let reloginPromise = null;
   let resumeAfterRelogin = false, resumeAfterReconnect = false, lastOnlineEnabled = false;
@@ -179,6 +183,9 @@ async function runLocked() {
   ]);
   const bridgeRequest = controller.bridge.request.bind(controller.bridge);
   controller.bridge.request = async (action, timeout) => {
+    if (monitorPersistence()) throw new Error(persistenceBlockedMessage);
+    if (action?.type === 'SHOP_SELL_BATCH' && connection.state !== 'online')
+      throw new Error('角色连接尚未恢复');
     const keyed = requestIdResponseTypes.has(action.type) || action.petHatch;
     if (keyed && action.payload?.requestId == null)
       action.payload = { ...(action.payload || {}), requestId: randomUUID() };
@@ -189,6 +196,7 @@ async function runLocked() {
     let retainedLate = false;
     try {
       if (quitting || reloadRequested) throw new Error('工作线程即将退出');
+      if (monitorPersistence()) throw new Error(persistenceBlockedMessage);
       return await bridgeRequest(action, timeout);
     } catch (error) {
       retainedLate = retainUntaggedTimeout(reservation, error);
@@ -220,38 +228,36 @@ async function runLocked() {
     controller.provisionalResume = false;
   }
 
-  function currentPersistenceError() {
-    return storage.error || logStore.error || null;
-  }
-
   controller.pause = ((pause) => function (reason, byUser = false) {
     const text = String(reason || '');
+    if (!byUser && text.startsWith(persistenceBlockedMessage)) return;
     if (!byUser && connection.state !== 'online' && text.includes('角色连接尚未恢复')) {
       this.reason = '等待游戏重连';
       this.paint();
       return;
     }
+    persistencePause = null;
     lastOnlineEnabled = false;
     return pause.call(this, reason, byUser);
   })(controller.pause);
+  const resumeAfterLateResponse = controller.resumeAfterLateResponse.bind(controller);
+  controller.resumeAfterLateResponse = () => {
+    if (!monitorPersistence()) resumeAfterLateResponse();
+  };
   controller.bridge.onDisconnect = () => {
     if (['revoked', 'failed'].includes(connection.state)) return;
     controller.reason = '等待游戏重连';
     controller.paint();
   };
 
-  const persistentBridgeRequest = controller.bridge.request.bind(controller.bridge);
-  controller.bridge.request = (action, timeout) => {
-    monitorPersistence();
-    if (persistenceError) return Promise.reject(new Error(`数据保存失败，托管已暂停：${persistenceError}`));
-    if (action?.type === 'SHOP_SELL_BATCH' && connection.state !== 'online')
-      return Promise.reject(new Error('角色连接尚未恢复'));
-    return persistentBridgeRequest(action, timeout);
+  const send = connection.send.bind(connection);
+  connection.send = (type, payload) => {
+    if (monitorPersistence()) throw new Error(persistenceBlockedMessage);
+    return send(type, payload);
   };
   const sendManual = controller.bridge.sendManual.bind(controller.bridge);
   controller.bridge.sendManual = (type, payload) => {
-    monitorPersistence();
-    if (persistenceError || connection.state !== 'online') return false;
+    if (monitorPersistence() || connection.state !== 'online') return false;
     if (type === 'COMBAT_QUEUE_SKILL' && Date.now() < Number(controller.manualUntil || 0)) return false;
     const sent = sendManual(type, payload);
     if (sent && type === 'COMBAT_QUEUE_SKILL')
@@ -260,12 +266,9 @@ async function runLocked() {
   };
   const controllerTick = controller.tick.bind(controller);
   controller.tick = async (...args) => {
-    monitorPersistence();
+    const error = monitorPersistence();
     if (manual.activeGameAction) manual.holdAutopilot();
-    if (persistenceError) {
-      if (controller.enabled) controller.pause(`数据保存失败，托管已暂停：${persistenceError}`);
-      return;
-    }
+    if (error) return;
     return controllerTick(...args);
   };
 
@@ -273,8 +276,8 @@ async function runLocked() {
     try { storage.flush(); } catch {}
     if (logStore.error) await recoverLogStore();
     if (logRecovery) await logRecovery;
-    const error = currentPersistenceError();
-    if (error) throw new Error(`数据保存失败，托管已暂停：${error}`);
+    const error = monitorPersistence();
+    if (error) throw new PersistenceError(`数据保存失败，托管已暂停：${error}`);
   }
 
   async function recoverLogStore() {
@@ -287,18 +290,30 @@ async function runLocked() {
   }
 
   function monitorPersistence() {
-    const error = currentPersistenceError();
-    if (error) {
-      if (persistenceError !== error) {
-        persistenceError = error;
-        if (controller.enabled) controller.pause(`数据保存失败，托管已暂停：${error}`);
-        else controller.log(`数据保存失败：${error}`, 'warning');
-      }
-      recoverLogStore();
-    } else if (persistenceError) {
-      persistenceError = '';
-      controller.log('数据保存已恢复，托管保持暂停', 'success');
+    const error = storage.error || logStore.error;
+    if (!error) return null;
+
+    const firstFailure = !persistenceError;
+    persistenceError = error;
+    if (firstFailure && controller.enabled) {
+      controller.pause(`数据保存失败，托管已暂停：${error}`);
+      persistencePause = controller.lastPause;
+    } else if (firstFailure) {
+      controller.log(`数据保存失败：${error}`, 'warning');
     }
+    recoverLogStore();
+    return error;
+  }
+
+  function resumeAfterPersistence() {
+    if (monitorPersistence() || !persistenceError) return;
+    // A later user command or a different pause supersedes the storage pause.
+    const resume = persistencePause && controller.lastPause === persistencePause && !quitting && !reloadRequested;
+    if (resume && controller.busy) return;
+    persistenceError = '';
+    persistencePause = null;
+    if (resume) controller.start().catch((error) => controller.pause(messageOf(error)));
+    controller.log(resume && controller.enabled ? '数据保存已恢复，托管继续' : '数据保存已恢复', 'success');
   }
 
   function requestRoleSync() {
@@ -409,8 +424,7 @@ async function runLocked() {
     }
     let sent = false;
     try {
-      monitorPersistence();
-      if (cancelled() || persistenceError) return false;
+      if (cancelled() || monitorPersistence()) return false;
       const originalIds = Array.isArray(response.payload?.roleEquipIds) ? response.payload.roleEquipIds : [];
       const currentCandidates = new Set(state.rewardSaleCandidates().map((item) => String(item.id)));
       const roleEquipIds = originalIds.filter((id) => currentCandidates.has(String(id)));
@@ -451,11 +465,16 @@ async function runLocked() {
     }
   }
 
-  function startController() {
-    return verifyPersistence().then(() => controller.start()).catch((error) => {
+  async function startController() {
+    const previousPause = controller.lastPause;
+    await verifyPersistence();
+    if (quitting || reloadRequested || controller.lastPause !== previousPause) return;
+    try {
+      await controller.start();
+    } catch (error) {
       controller.pause(messageOf(error));
       throw error;
-    });
+    }
   }
 
   function clearRevocation() {
@@ -637,7 +656,7 @@ async function runLocked() {
   }
 
   function publishStatus() {
-    monitorPersistence();
+    resumeAfterPersistence();
     const value = publicData(status()), serialized = JSON.stringify(value);
     publishLogHistory(TLPolicy.num(value.role?.id));
     if (serialized === lastStatus) return;
@@ -760,8 +779,12 @@ async function runLocked() {
         }
       }
       if (pendingRoleSync) requestRoleSync();
-      if (!quitting && (autostart || resumeAfterRelogin || resumeAfterReconnect) && !controller.enabled)
-        startController().catch((error) => controller.log(`自动开始托管失败：${messageOf(error)}`, 'warning'));
+      if (!quitting && !persistencePause && !controller.enabled &&
+          (autostart || resumeAfterRelogin || resumeAfterReconnect)) {
+        startController().catch((error) => {
+          if (!(error instanceof PersistenceError)) controller.log(`自动开始托管失败：${messageOf(error)}`, 'warning');
+        });
+      }
       autostart = false;
       resumeAfterRelogin = false;
       resumeAfterReconnect = false;
@@ -1031,6 +1054,7 @@ async function runLocked() {
   async function command(name, args) {
     switch (name) {
       case 'start':
+        persistencePause = null;
         await startController();
         return controller.enabled;
       case 'pause':

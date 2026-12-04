@@ -3,6 +3,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { TLPolicy } from '../core/policy.mjs';
 import { TLRuntime } from '../core/runtime.mjs';
+import { renameWithRetry, renameWithRetrySync } from './rename-retry.mjs';
 
 const visibleLog = (entry, role) => !role || !entry.role || entry.role === role;
 const validLogEntry = (entry) => entry && typeof entry === 'object' && !Array.isArray(entry) && Number.isFinite(entry.at);
@@ -42,7 +43,7 @@ export function atomicWriteSync(filePath, contents) {
     fs.fsyncSync(descriptor);
     fs.closeSync(descriptor);
     descriptor = undefined;
-    fs.renameSync(temporaryPath, filePath);
+    renameWithRetrySync(fs.renameSync, temporaryPath, filePath);
   } catch (error) {
     if (descriptor !== undefined) fs.closeSync(descriptor);
     try { fs.unlinkSync(temporaryPath); } catch (cleanupError) {
@@ -147,7 +148,7 @@ async function atomicWrite(filePath, contents) {
     await handle.sync();
     await handle.close();
     handle = null;
-    await fs.promises.rename(temporaryPath, filePath);
+    await renameWithRetry(fs.promises.rename, temporaryPath, filePath);
   } catch (error) {
     await handle?.close();
     try { await fs.promises.unlink(temporaryPath); } catch (cleanupError) {

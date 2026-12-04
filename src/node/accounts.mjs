@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { mkdir, open, readFile, realpath, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { acquireLocalLock } from './lock.mjs';
+import { renameWithRetry } from './rename-retry.mjs';
 
 const SITES = new Set(['tl', 'tl2', 'tl3']);
 const ACCOUNT_ID = /^[A-Za-z0-9_-]{1,48}$/;
@@ -79,7 +80,7 @@ export async function writeAccounts(home, accounts) {
     } finally {
       await handle.close();
     }
-    await rename(temp, target);
+    await renameWithRetry(rename, temp, target);
     await syncDirectory(home);
   } finally {
     await rm(temp, { force: true });
