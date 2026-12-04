@@ -39,9 +39,9 @@ jobs:
             arch: x64
             asset: tl-darwin-x64
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: npm
@@ -62,7 +62,7 @@ jobs:
         run: npm run smoke:cli -- --sea
 
       - name: Upload single executable
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: cli-${{ matrix.asset }}
           path: dist/${{ matrix.asset }}
@@ -70,27 +70,37 @@ jobs:
 
       - name: Upload Node bundle
         if: matrix.bundle == true
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: cli-tl.mjs
           path: dist/tl.mjs
           if-no-files-found: error
 
+  # A manual run (workflow_dispatch) is a dry run: it collects the assets and writes the checksums, but publishes nothing.
   release:
     needs: build
-    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cli-v') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: release-assets
           merge-multiple: true
 
-      - name: Create release and checksums
+      - name: Write checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum tl* > SHA256SUMS
+          test "$(ls tl* | wc -l)" -eq 6
+          cat SHA256SUMS
+
+      - name: Create release
+        if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cli-v') }}
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
@@ -99,7 +109,6 @@ jobs:
           tag="${GITHUB_REF_NAME}"
           version="${tag#cli-v}"
           notes="docs/cli-release-notes/${version}.md"
-          (cd release-assets && sha256sum tl* > SHA256SUMS)
 
           if [[ -f "$notes" ]]; then
             gh release create "$tag" release-assets/* \
@@ -123,9 +132,9 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '22'
           registry-url: https://registry.npmjs.org
