@@ -3637,7 +3637,7 @@ import { TLPolicy } from './policy.mjs';
         this.tower = ['prepare', 'enter', 'floors', 'stopped', 'restore'].includes(record?.phase) &&
           Object.hasOwn(record, 'previousProfile') ? { roleId, key, raw, record } : null;
       }
-      saveTower(round, changes, flush = true) {
+      saveTower(round, changes) {
         if (storageBlocked) throw new Error('无法保存浮屠状态');
         const record = { ...round.record, ...changes };
         if (host.storage.getItem(round.key) !== round.raw) throw new Error('浮屠状态已变化');
@@ -3645,7 +3645,7 @@ import { TLPolicy } from './policy.mjs';
         host.storage.setItem(round.key, raw);
         round.raw = raw;
         round.record = record;
-        if (flush) host.storage.flush?.();
+        host.storage.flush?.();
       }
       clearTower(round) {
         if (this.tower !== round || host.storage.getItem(round.key) !== round.raw) return;
@@ -3796,7 +3796,7 @@ import { TLPolicy } from './policy.mjs';
           else {
             this.setRole(roleId);
             if (!current() || !this.acquireLease()) return towerRefusal('此角色已在另一标签页操作浮屠');
-            const next = { roleId, key, raw, record: { previousProfile: null, runId: null, queued: 0 } };
+            const next = { roleId, key, raw, record: { previousProfile: null, runId: null } };
             if (trial.run) this.towerEnterFloors(next, trial, true);
             else this.saveTower(next, { phase: 'prepare', entryPending: false, ended: false });
             this.tower = next;
@@ -3828,7 +3828,7 @@ import { TLPolicy } from './policy.mjs';
       towerEnterFloors(round, trial, adopt = false) {
         const run = trial.run, runId = towerRunId(run);
         if (runId == null) { this.towerWarn(round, '未能确认浮屠轮次，已停止'); return; }
-        this.saveTower(round, { phase: 'floors', runId, entryPending: false, ended: false, ...(adopt && { queued: 0 }),
+        this.saveTower(round, { phase: 'floors', runId, entryPending: false, ended: false,
           floor: 0, startFloor: run.startFloor ?? towerFloorNumber(trial) });
         round.liveSocket = this.bridge.socket;
         this.towerProgress(round, trial);
@@ -3841,9 +3841,9 @@ import { TLPolicy } from './policy.mjs';
         if (s?.runId != null && String(round.record.runId) === String(s.runId)) {
           const sand = P.num(s.normalSand) + P.num(s.historySand) + P.num(s.firstSand);
           const jade = P.num(s.normalJade) + P.num(s.firstJade) + P.num(s.weeklyJade);
-          this.log(`浮屠结束：第 ${s.startFloor} 层进入，止于第 ${s.deathFloor} 层，通关 ${s.cleared} 层；寒铁砂 ${sand}，百淬神玉 ${jade}；预约技能 ${round.record.queued} 次` +
+          this.log(`浮屠结束：第 ${s.startFloor} 层进入，止于第 ${s.deathFloor} 层，通关 ${s.cleared} 层；寒铁砂 ${sand}，百淬神玉 ${jade}` +
             (s.refunded ? '；门票已退回' : ''), 'success');
-        } else this.log(`浮屠结束：未收到本轮结算；预约技能 ${round.record.queued} 次`, 'warning');
+        } else this.log('浮屠结束：未收到本轮结算', 'warning');
         this.saveTower(round, { phase, ended: true, entryPending: false });
       }
       towerWarn(round, text, phase = 'stopped') {
@@ -4034,37 +4034,6 @@ import { TLPolicy } from './policy.mjs';
           if (!stopped && current()) this.towerWarn(round, error.serverMessage || safeMessage(error.message));
         } finally { round.working = false; this.paint(); }
       }
-      // At most one 预约 a second, while the autopilot runs; the next state shows whether the queue took it.
-      queueSkill(data, now = Date.now()) {
-        if (this.tower) {
-          const round = this.tower, character = this.bridge.character?.(), role = character?.role;
-          if (P.num(role?.id) === round.roleId && P.num(data?.mapId ?? data?.combatProgress?.mapId ?? role?.mapId) === TOWER_MAP) {
-            const frameRole = data?.roleId ?? data?.player?.roleId ?? role.id;
-            if (round.record.phase === 'floors' && round.liveSocket === this.bridge.socket &&
-                sameTowerRun(round.record, this.towerTrial(round)?.run) && this.towerReady() &&
-                P.num(frameRole) === round.roleId && now - (this.queuedSkillAt ?? -Infinity) >= 1000) {
-              const id = P.queueChoice(data, character.characterSkills);
-              if (id && host.storage.getItem(round.key) === round.raw && this.acquireLease() &&
-                  this.bridge.sendManual('COMBAT_QUEUE_SKILL', { skillId: id }, true)) {
-                this.queuedSkillAt = now;
-                this.saveTower(round, { queued: round.record.queued + 1 }, false);
-              }
-            }
-            return;
-          }
-          if (round.record.phase !== 'stopped') return;
-        }
-        if (this.reloading || !this.enabled || now - (this.queuedSkillAt || 0) < 1000) return;
-        const character = this.bridge.character?.();
-        if (this.prefs.roleConfig === 'per-role') {
-          const role = P.num(character?.role?.id);
-          if (!Number.isSafeInteger(role) || role <= 0) return;
-          if (this.configRole !== role || this.provisionalResume) observeRole(this, role);
-        }
-        if (!this.enabled || !this.prefs.battle.queueSkills) return;
-        const id = P.queueChoice(data, character?.characterSkills);
-        if (id && this.bridge.sendManual('COMBAT_QUEUE_SKILL', { skillId: id })) this.queuedSkillAt = now;
-      }
       received(type, packet, socket = this.bridge.socket) {
         const round = this.tower;
         if (round && socket === this.bridge.socket) {
@@ -4100,7 +4069,6 @@ import { TLPolicy } from './policy.mjs';
             }
           }
         }
-        if (type === 'COMBAT_STATE' && (!round || socket === this.bridge.socket)) this.queueSkill?.(packet?.data);
         if (type === 'XIAOXIAO_STATE') {
           const roleId = P.num(this.bridge.character()?.role?.id);
           if (roleId && (!packet.data?.roleInfo?.role || roleId === packet.data.roleInfo.role.id)) {

@@ -130,7 +130,6 @@ const settingLabels = {
   'battle.smartMaps': '候选地图数',
   'battle.smartMinutes': '每图试打',
   'battle.smartHours': '复查间隔',
-  'battle.queueSkills': '自动预约招式',
   'battle.recoverDeath': '阵亡后返城重新选择',
   'battle.deathDowngrade': '阵亡后降低选图等级',
   'battle.maxDeathsPerHour': '每小时阵亡上限',

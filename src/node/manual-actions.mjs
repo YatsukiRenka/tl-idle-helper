@@ -687,7 +687,6 @@ export class ResponseRegistry {
   conflictingEntries(responseType, requestId, source) {
     const sale = responseType === 'SHOP_SELL_RESPONSE';
     return [...this.entries].filter((entry) => {
-      if (entry.genericOnly) return false;
       if (entry.lateUntil) {
         return entry.responseType === responseType &&
           (sale || requestId == null || entry.requestId == null || String(entry.requestId) === String(requestId));
@@ -778,33 +777,11 @@ export class ResponseRegistry {
     return reservation;
   }
 
-  trackGenericCommand(commandType, timeout = DEFAULT_TIMEOUT) {
-    const entry = { responseType: null, requestId: null, source: 'command', commandType,
-      genericError: true, genericOnly: true, waiter: null };
-    const release = () => {
-      clearTimeout(timer);
-      if (!this.entries.delete(entry)) return false;
-      this.wake();
-      return true;
-    };
-    entry.release = release;
-    this.entries.add(entry);
-    const timer = setTimeout(release, Math.max(1, Number(timeout) || DEFAULT_TIMEOUT));
-    timer.unref?.();
-    return release;
-  }
-
   shouldSuppressBridgeError(packet) {
     const decision = this.genericErrorDecision;
     this.genericErrorDecision = '';
     return packet?.type === 'ERROR' && requestIdOf(packet) == null &&
       ['manual', 'ambiguous'].includes(decision);
-  }
-
-  clearGenericCommands(commandType = null) {
-    for (const entry of [...this.entries]) {
-      if (entry.genericOnly && (commandType == null || entry.commandType === commandType)) entry.release();
-    }
   }
 
   soleOwner(responseType, entry) {
@@ -1158,7 +1135,7 @@ export class ManualActions {
       const entries = [...this.responseRegistry.entries]
         .filter((entry) => entry.genericError !== false &&
           (entry.source === 'manual' ? Boolean(entry.waiter) :
-            entry.source === 'autopilot' || entry.genericOnly));
+            entry.source === 'autopilot'));
       const matches = requestId == null ? entries : entries.filter((entry) => {
         const ownerRequestId = entry.requestId ?? entry.waiter?.requestId;
         return ownerRequestId != null && String(ownerRequestId) === requestId;
@@ -1169,11 +1146,6 @@ export class ManualActions {
       }
       if (matches.length === 1) {
         const entry = matches[0];
-        if (entry.genericOnly) {
-          if (requestId == null) this.responseRegistry.genericErrorDecision = 'manual';
-          entry.release();
-          return true;
-        }
         if (entry.source !== 'manual') {
           this.responseRegistry.genericErrorDecision = 'autopilot';
           return false;

@@ -116,7 +116,7 @@
         smeltExpPerDay: 1000000,
       },
       battle: { enabled: true, mapId: 0, levelOffset: 5, smart: false, smartGoal: 'exp', smartMaps: 4,
-        smartMinutes: 10, smartHours: 6, recoverDeath: true, deathDowngrade: true, maxDeathsPerHour: 3, queueSkills: true,
+        smartMinutes: 10, smartHours: 6, recoverDeath: true, deathDowngrade: true, maxDeathsPerHour: 3,
         party: true },
       activities: {
         enabled: true,
@@ -1497,45 +1497,6 @@
       if (!points.length || !Object.hasOwn(HEART_ATTACKS, d.attackAttribute)) return null;
       return { attrs: HEART_ATTACKS[d.attackAttribute], base: num(points[0]), grow: num(array(d.attackGrowth)[0]),
         direct: d.attackAttribute === 'direct' };
-    }
-    // 预约招式 (client of 2026-11-28): the server's own choice casts the 心法 skills rarely on farm maps (歌: 9 of a
-    // possible 80 西子捧心 in 22 minutes). Queuing (COMBAT_QUEUE_SKILL, the skill bar's left click) a ready damage skill
-    // worth more than the basic attack (coefficient 1) whenever the queue is empty raised own damage per second by 38%,
-    // 19% and 33% for 歌, 华 and Ai (2 × 2 minutes each, live 2026-11-28). The chosen rage skill goes first when it has
-    // the rage and is off cooldown; queuing past it cut its casts by half. An area skill counts its further targets.
-    // Since the evening update the combat state's skills carry no damage data (and cost 内力): a skill's worth is its
-    // expected damage from the book's attack bonus on the current target and then the other living monsters up to its
-    // target cap, each at most the monster's remaining 气血, and it must beat the basic attack's. Where the basic attack
-    // kills, queuing single-target skills anyway cut 歌's kills per minute from 35.5 to 26 (2 minutes each, live
-    // 2026-11-28 evening); with the cap nothing was queued and kills held (37). The cap ignores the unknown role factor.
-    function queueChoice(d, book) {
-      const p = d?.player;
-      if (d?.stage !== 'running' || !p || p.isDead || p.queuedSkillId != null || !Array.isArray(book?.skills)) return null;
-      const defs = new Map(book.skills.map((e) => [num(e?.definition?.id), e.definition]));
-      const now = num(d.serverTime), skills = array(p.skills).filter((s) => defs.has(num(s?.id)));
-      const ready = (s) => !s.stanceBlocked && num(s.nextAvailableAt) <= now && num(p.currentMp) >= num(s.mpCost);
-      const rageSkill = skills.find((s) => num(defs.get(num(s.id)).rage) > 0);
-      if (rageSkill && num(p.rage ?? p.characterState?.rage) >= num(defs.get(num(rageSkill.id)).rage) && ready(rageSkill)) return null;
-      const alive = array(d.monsterSlots).filter((m) => m && !m.isDead && m.base);
-      const targets = [...alive.filter((m) => m.id === p.targetId), ...alive.filter((m) => m.id !== p.targetId)];
-      const mult = Object.fromEntries(elements.map((e, i) => [e, 1 + num(array(book.rates)[i]) / 100]));
-      const worth = (s) => {
-        const def = defs.get(num(s.id)), attack = heartAttack(def);
-        if (!attack || !p.base) return 0;
-        const bonus = effectValue(attack, Math.max(1, num(s.level))), a = { ...p.base };
-        for (const k of attack.attrs) a[k] = num(a[k]) + bonus;
-        return targets.slice(0, Math.max(1, num(def.maxTargets))).reduce((sum, m) => sum + Math.min(num(m.currentHp),
-          combatDamage(a, m.base, num(p.level), num(m.level), mult, {}, attack.direct ? bonus : 0)), 0);
-      };
-      const basic = skills.find((s) => defs.get(num(s.id)).kind === '普攻');
-      let best = null, bestValue = basic ? worth(basic) : 0;
-      for (const s of skills) {
-        const def = defs.get(num(s.id));
-        if (def.kind === '普攻' || num(def.rage) > 0 || !ready(s)) continue;
-        const value = worth(s);
-        if (value > bestValue) { best = s; bestValue = value; }
-      }
-      return best ? num(best.id) : null;
     }
     function heartSkills(state) {
       const book = state?.characterSkills;
@@ -5593,7 +5554,7 @@
       template, equipQuality, setTemplateIds, sellPlan, gemScoreOrder, smeltProtected, MATERIAL_TYPES,
       SLOT_NAMES, SLOT_SHORT, setCollection, setOfTemplate, boundFilterMatch, bagFilterMatch, equipmentTemplateId, setIndex,
       poolMaps, scoreTargets, survivalWeight, healPerSecond, scoringStatus, scoringText, SUSTAIN_LINE, LOW_HP_SHARE, HP_LINE,
-      CHANNEL_SKILLS, CHANNEL_GUESS, channelTicks, heartSkills, heartAttack, queueChoice,
+      CHANNEL_SKILLS, CHANNEL_GUESS, channelTicks, heartSkills, heartAttack,
       viewedState, isViewedProfile, viewedSkillsMissing, listingBuyable, profileRoleId, profileState, profileScoreText, profileScoreValue, tooltipContext,
       TRADE_CATEGORIES, TRADE_CURRENCIES, TRADE_FEED, tradeCategory, tradeCategoryKey, tradeRuleId, tradeRule, tradeConfig,
       tradeRules, tradeNeedsTarget, tradeTarget, tradeSafe, tradeAmount, tradeUnitText, tradeNet, tradeExpiry, tradeClaimText, tradeAssetNames,

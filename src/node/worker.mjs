@@ -471,13 +471,9 @@ async function runLocked() {
     return send(type, payload);
   };
   const sendManual = controller.bridge.sendManual.bind(controller.bridge);
-  controller.bridge.sendManual = (type, payload, towerRound = false) => {
+  controller.bridge.sendManual = (type, payload) => {
     if (monitorPersistence() || connection.state !== 'online') return false;
-    if (!towerRound && type === 'COMBAT_QUEUE_SKILL' && Date.now() < Number(controller.manualUntil || 0)) return false;
-    const sent = sendManual(type, payload);
-    if (sent && type === 'COMBAT_QUEUE_SKILL')
-      responseRegistry.trackGenericCommand(type, connection.timings?.stageResponseTimeout);
-    return sent;
+    return sendManual(type, payload);
   };
   const controllerTick = controller.tick.bind(controller);
   controller.tick = async (...args) => {
@@ -985,7 +981,6 @@ async function runLocked() {
       clearDeferredRewardSale();
       releaseLateBridgeReservations();
       releaseReducerSaleReservations();
-      responseRegistry.clearGenericCommands();
       responseRegistry.wake();
     }
     if (next !== 'online' && connectionStatus.state === 'online') {
