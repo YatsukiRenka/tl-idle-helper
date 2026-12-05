@@ -1,3 +1,4 @@
+import { TLPolicy } from '../core/policy.mjs';
 import { deriveAttributes } from './attributes.mjs';
 import { gemAttributeEntries } from './gem-stats.mjs';
 
@@ -966,9 +967,14 @@ export class GameState {
         const { logs, ...frame } = ownFrame;
         ownFrame = frame;
       }
+      const previous = this.latestBattleFrame;
       this.latestBattleFrame = ownFrame;
       this.battleReceivedAt = Date.now();
       this.serverTimeOffset = Number.isFinite(data.serverTime) ? this.battleReceivedAt - data.serverTime : 0;
+      if (Number(data.mapId ?? this.character.role?.mapId) === TLPolicy.PARTY_ONLY_MAP_ID && previous &&
+          (previous.stage !== 'idle' || previous.player?.isDead) &&
+          data.stage === 'idle' && !ownFrame.player?.isDead && ownFrame.player?.currentHp > 0 &&
+          this.qinhuang.myParty && this.qinhuang.myParty.started !== false) this.qinhuang.myParty = null;
       return undefined;
     }
     if (type === 'COMBAT_REWARD') {

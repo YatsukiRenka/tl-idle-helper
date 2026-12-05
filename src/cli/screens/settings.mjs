@@ -2,7 +2,7 @@ import React, { useLayoutEffect, useRef, useState } from 'react';
 import { Box, Text } from 'ink';
 import htm from 'htm';
 import { TLPolicy } from '../../core/policy.mjs';
-import { SETTING_FIELDS, SETTING_GROUP_LABELS, settingChoicesFor, settingGroupKey } from '../../core/settings.mjs';
+import { SETTING_FIELDS, SETTING_GROUP_LABELS, settingChoicesFor, settingDependencyMet, settingGroupKey } from '../../core/settings.mjs';
 import { isCliSettingEditable } from '../../node/config-settings.mjs';
 import { Panel, Selectable, listMove, useFocusHint, useFocusZone, useListWindow,
   useRequestFocus, useScreenCursor } from '../ui-layout.mjs';
@@ -111,11 +111,6 @@ function candidateLoadingMessage(path, editorModel, candidates) {
   return loading ? message : '';
 }
 
-function settingDim(path, config, dependsOn) {
-  const dependency = typeof dependsOn === 'string' ? { path: dependsOn, value: true } : dependsOn;
-  return Boolean(dependency && atPath(config, dependency.path) !== dependency.value);
-}
-
 function displayValue(value, kind, choices) {
   if (kind === 'toggle') return value ? '是' : '否';
   const choice = choices?.find(([id]) => String(id) === String(value));
@@ -139,7 +134,7 @@ function settingLeaves(config, path, candidates) {
   const sentence = typeof meta.help === 'string' ? meta.help.split(/[。！？]/u, 1)[0] : '';
   const help = `${sentence || label}${editable ? '' : ' · 仅在网页版面板生效'}`;
   return [{ path, value, meta, label, choices, kind, editable, help,
-    dim: !editable || settingDim(path, config, meta.dependsOn), display: displayValue(value, kind, choices) }];
+    dim: !editable || !settingDependencyMet(config, meta.dependsOn), display: displayValue(value, kind, choices) }];
 }
 
 function scrolledIndex(index, length, delta) {

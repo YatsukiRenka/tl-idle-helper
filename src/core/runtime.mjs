@@ -1262,8 +1262,8 @@ import { TLPolicy } from './policy.mjs';
         this.battleStartReason = '等待进入战斗';
         return true;
       }
-      resetPartyFrameWait(role) {
-        const roleId = P.num(role?.id), mapId = P.num(role?.mapId);
+      resetPartyFrameWait(role, targetMapId = role?.mapId, entering = false) {
+        const roleId = P.num(role?.id), mapId = P.num(targetMapId);
         if (!roleId || !P.PARTY_MAP_IDS.includes(mapId)) {
           this.partyFrameWait = null;
           return;
@@ -1272,6 +1272,7 @@ import { TLPolicy } from './policy.mjs';
           roleId,
           mapId,
           startedAt: Date.now(),
+          entering,
           sawFrame: false,
           baseline: host.page.battleFrame?.(),
         };
@@ -1279,7 +1280,10 @@ import { TLPolicy } from './policy.mjs';
       partyFramePending(roleId, mapId, now = Date.now()) {
         const wait = this.partyFrameWait;
         if (!wait || wait.roleId !== P.num(roleId) || wait.mapId !== P.num(mapId) ||
-            wait.sawFrame || now >= wait.startedAt + 5000) return false;
+            now >= wait.startedAt + 5000) return false;
+        if (wait.mapId === P.PARTY_ONLY_MAP_ID && P.num(this.character()?.role?.mapId) !== wait.mapId) return true;
+        if (wait.sawFrame) return false;
+        if (wait.entering) return true;
         const frame = host.page.battleFrame?.(), baseline = wait.baseline;
         wait.sawFrame = !!frame && (!baseline || frame.sessionId !== baseline.sessionId ||
           frame.sequence !== baseline.sequence || frame.receivedAt > baseline.receivedAt);
@@ -1490,7 +1494,14 @@ import { TLPolicy } from './policy.mjs';
           if (command === 'BROWSE') Object.assign(party, { parties: copy(P.array(packet.data.parties)), at: this.lastMessage });
           if (command === 'LEAVE' || Object.hasOwn(packet.data || {}, 'myParty')) party.myParty = packet.data?.myParty || null;
           else if (command === 'JOIN' || command === 'CREATE') party.myParty ||= true;
-          if (command === 'JOIN' || command === 'CREATE') this.resetPartyFrameWait(this.character()?.role);
+          if (command === 'JOIN' || command === 'CREATE') {
+            // A floor-two entry can be acknowledged before the role moves to the map.
+            const target = this.waiter?.partyCommand === command ? this.waiter.partyMapId : null;
+            const role = this.character()?.role;
+            const floorTwo = P.num(target ?? packet.data?.myParty?.mapId ?? role?.mapId) === P.PARTY_ONLY_MAP_ID;
+            this.resetPartyFrameWait(role, floorTwo ? P.PARTY_ONLY_MAP_ID : undefined,
+              floorTwo && packet.data?.myParty?.started !== false);
+          }
         }
         if (type === 'COMBAT_STATE') {
           const role = this.character()?.role, roleId = P.num(role?.id),
@@ -1502,9 +1513,17 @@ import { TLPolicy } from './policy.mjs';
           const stage = packet.data?.stage, previous = this.lastCombatFrame;
           const mapId = P.num(packet.data?.mapId ?? role?.mapId);
           if (packet.success !== false && ownFrame && typeof stage === 'string') {
-            const wait = this.partyFrameWait;
-            if (wait?.roleId === roleId && wait.mapId === mapId) wait.sawFrame = true;
+            const wait = this.partyFrameWait, player = packet.data?.player;
+            // An old idle frame on the same floor does not confirm a new entry.
+            const entering = wait?.roleId === roleId && wait.mapId === mapId && wait.entering &&
+              !wait.sawFrame && this.lastMessage < wait.startedAt + 5000;
+            if (wait?.roleId === roleId && wait.mapId === mapId && (!entering || stage !== 'idle' || player?.isDead))
+              wait.sawFrame = true;
             if (stage !== 'idle') this.clearBattleStarts(roleId, mapId);
+            // COMBAT_STOP can leave a healthy idle frame even though the started party is gone.
+            const party = this.cache.qinhuang;
+            if (mapId === P.PARTY_ONLY_MAP_ID && !entering && stage === 'idle' && !player?.isDead && player?.currentHp > 0 &&
+                party?.myParty && party.myParty.started !== false) party.myParty = null;
           }
           if (host.page.battleMenuToggle && packet.success !== false && typeof stage === 'string') {
             if (stage === 'idle' || previous?.roleId !== roleId || this.lastMessage - previous.at >= BATTLE_FRAME_FRESH_MS)
@@ -2155,6 +2174,7 @@ import { TLPolicy } from './policy.mjs';
             ...(action.type === 'PET_COMMAND' && { petAction: action.payload.action, petId: action.payload.petId,
               page: action.payload.page, petSession: this.cache.petHall }),
             ...(action.type === 'RINGS_COMMAND' && { ringsAction: action.payload.action }),
+            ...(action.partyMapId && { partyCommand: action.payload.action, partyMapId: action.partyMapId }),
             towerCommand: action.towerCommand,
             strictErrorId: action.strictErrorId,
             key: responseKey(action),
@@ -3056,14 +3076,17 @@ import { TLPolicy } from './policy.mjs';
           refusals: 0, lastRunId: null, lastResult: null, ...ledger?.rings };
       }
       waitingForPartyFrame(s, now) {
-        if (this.prefs.battle?.party && this.bridge.partyFramePending?.(s.role?.id, s.role?.mapId, now)) {
+        const battle = this.prefs.battle;
+        const mapId = P.num(battle?.mapId) === P.PARTY_ONLY_MAP_ID ? P.PARTY_ONLY_MAP_ID : s.role?.mapId;
+        if ((battle?.party || P.num(mapId) === P.PARTY_ONLY_MAP_ID) &&
+            this.bridge.partyFramePending?.(s.role?.id, mapId, now)) {
           this.reason = '等待秦皇地宫战斗状态';
           this.paint();
           return true;
         }
         return false;
       }
-      // 秦皇地宫 with 自动组队 (P.partyPlan): one party step instead of a lone battle. True when the step took this tick.
+      // One 秦皇地宫 party step (P.partyPlan). True when the step took this tick.
       async partyTurn(s, runtime, now) {
         if (this.waitingForPartyFrame(s, now)) return true;
         const a = P.partyPlan(s, this.prefs, now, { stage: runtime.stage, members: P.array(runtime.party).length,
@@ -3080,8 +3103,7 @@ import { TLPolicy } from './policy.mjs';
         if (!this.bridge.responsePending?.(a)) await this.execute(a);
         return true;
       }
-      // A refused join is skipped for a minute (the party may be full or gone); a refused CREATE too, and while it is
-      // refused the role fights alone.
+      // A refused JOIN or CREATE is skipped for a minute. Only floor one can fall back to a lone battle.
       partyResult(a, result) {
         if (result.success ?? result.code === 200) {
           if (!a.readOnly) this.log(a.label + '：完成', 'success');
@@ -3664,8 +3686,11 @@ import { TLPolicy } from './policy.mjs';
         const map = P.num(role.mapId), cache = this.bridge.cache ?? {};
         if (cache.rings?.rings?.run || P.RINGS_MAP_IDS.includes(map)) return '新三环进行中';
         if (cache.arenaMatch?.active || this.arenaPending) return '比武进行中';
-        if (host.page.qinhuang?.()?.myParty || cache.qinhuang?.myParty || role.partyId ||
-            (battle ?? this.bridge.battle())?.party?.length > 1) return '队伍进行中，请先离队';
+        if (host.page.qinhuang?.()?.myParty || cache.qinhuang?.myParty || role.partyId) return '队伍进行中，请先离队';
+        const runtime = battle ?? this.bridge.battle();
+        const inParty = map === P.PARTY_ONLY_MAP_ID
+          ? runtime && (runtime.stage !== 'idle' || runtime.player?.isDead) : runtime?.party?.length > 1;
+        if (inParty) return '队伍进行中，请先离队';
         if (this.invasionVisit || cache.invasionMapId === map) return '宵小入侵进行中';
         if (this.activity || [20050, 20051, 20052].includes(map)) return '活动战斗进行中';
         return '';
@@ -5259,12 +5284,14 @@ import { TLPolicy } from './policy.mjs';
         }
         if (this.handleArenaMatch(now)) return;
         const runtime = sampleBattle ?? this.bridge.battle(),
-          map = P.roleMap(s),
+          map = P.roleMap(s), mapId = P.num(s.role.mapId), partyOnly = mapId === P.PARTY_ONLY_MAP_ID,
           special =
-            [20050, 20051, 20052].includes(P.num(s.role.mapId)) ||
-            (this.activity && P.num(s.role.mapId) === this.activity.mapId);
-        // 「队伍全员阵亡，战斗已停止。点击“战斗”离开队伍。」: 战斗 then only leaves the party (live on 2026-12-01).
-        if (runtime.stage === 'idle' && P.array(runtime.party).length) {
+            [20050, 20051, 20052].includes(mapId) || (this.activity && mapId === this.activity.mapId);
+        const floorTwoTarget = P.num(this.prefs.battle.mapId) === P.PARTY_ONLY_MAP_ID;
+        if ((partyOnly || floorTwoTarget) && this.waitingForPartyFrame(s, now)) return;
+        // On floor one, clicking 战斗 after the whole party dies leaves the party (live on 2026-12-01).
+        if (!partyOnly && (!floorTwoTarget || P.PARTY_MAP_IDS.includes(mapId) && runtime.player?.isDead) &&
+            runtime.stage === 'idle' && P.array(runtime.party).length) {
           if (actionBlocked || this.waitingForPartyFrame(s, now)) return;
           this.bridge.setBattle(true);
           if (this.bridge.battleStartReason) this.reason = this.bridge.battleStartReason;
@@ -5292,7 +5319,7 @@ import { TLPolicy } from './policy.mjs';
             this.deaths.push(now);
             if (P.fieldMap(map)) this.mapRates?.died(now, P.num(map.id), this.prefs.battle);
             if (this.prefs.battle.deathDowngrade) this.penalty += 5;
-            this.log('检测到阵亡，准备按游戏入口返城', 'warning');
+            this.log(partyOnly ? '检测到阵亡，准备退出秦皇地宫二层队伍' : '检测到阵亡，准备按游戏入口返城', 'warning');
           }
           // A limit of 0 means no limit.
           if (
@@ -5300,6 +5327,12 @@ import { TLPolicy } from './policy.mjs';
             (this.prefs.battle.maxDeathsPerHour > 0 && this.deaths.length >= this.prefs.battle.maxDeathsPerHour)
           ) {
             this.pause('阵亡次数达到策略限制');
+            return;
+          }
+          if (partyOnly) {
+            // Floor two stays idle and dead with no revive timer until COMBAT_STOP leaves the party.
+            this.bridge.sendManual('COMBAT_STOP', {}, true);
+            this.lastLocal = now;
             return;
           }
           this.bridge.setBattle(false);
@@ -5449,27 +5482,35 @@ import { TLPolicy } from './policy.mjs';
           this.paint();
           return;
         }
-        if (P.num(target.id) !== P.num(s.role.mapId)) {
+        const partyEntry = P.num(target.id) === P.PARTY_ONLY_MAP_ID;
+        if (P.num(target.id) !== mapId) {
           if (runtime.stage !== 'idle') {
             this.bridge.setBattle(false);
             this.lastLocal = now;
             return;
           }
-          await this.execute({
-            kind: 'request',
-            type: 'ENTER_MAP',
-            payload: { mapId: P.num(target.id) },
-            label: '进入挂机地图「' + target.name + '」',
-            family: 'travel',
-            moneyCost: 0,
-            expCost: 0,
-            key: 'map:' + target.id,
-          });
-          return;
+          if (!partyEntry) {
+            await this.execute({
+              kind: 'request',
+              type: 'ENTER_MAP',
+              payload: { mapId: P.num(target.id) },
+              label: '进入挂机地图「' + target.name + '」',
+              family: 'travel',
+              moneyCost: 0,
+              expCost: 0,
+              key: 'map:' + target.id,
+            });
+            return;
+          }
         }
         if (!special && await this.partyTurn(s, runtime, now)) return;
         const party = P.array(runtime.party).length;
         if (runtime.stage === 'idle') {
+          if (partyEntry) {
+            this.reason = '等待重试进入秦皇地宫二层';
+            this.paint();
+            return;
+          }
           this.bridge.closeOwnedWindows();
           const started = this.bridge.setBattle(true);
           if (this.bridge.battleStartReason) this.reason = this.bridge.battleStartReason;
