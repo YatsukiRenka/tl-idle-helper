@@ -3649,7 +3649,7 @@ import { TLPolicy } from './policy.mjs';
             active: s?.pets?.pets.find((entry) => entry.pet.id === s.pets.activePetId) || null,
             eggs: s ? P.petEggs(s).reduce((sum, item) => sum + P.num(item.count), 0) : null,
             list: s?.pets?.pets || null },
-          version: '2.2.1',
+          version: '2.3.0',
         };
       }
       loadTower(roleId) {
