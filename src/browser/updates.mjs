@@ -67,7 +67,7 @@ import { TLRuntime } from '../core/runtime.mjs';
         this.source = source;
         // Greasy Fork allows a script one update check a day; a copy from GitHub checks hourly.
         this.interval = source.greasyFork ? 24 * HOUR : HOUR;
-        this.currentVersion = '2.2.0';
+        this.currentVersion = '2.2.1';
         this.busy = false;
         this.onChange = () => {};
         this.timer = null;
