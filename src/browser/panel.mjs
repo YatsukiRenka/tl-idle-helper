@@ -44,6 +44,7 @@ import { TLUpdates } from './updates.mjs';
       tradeWarehouse: '商会只能上架背包里的物品；开启后，仓库里符合上架规则的未绑定物品会自动取出到背包再上架（战斗中取出，不用停战）',
       tradeBuy: '只买一口价的道具和材料（不买装备、珍兽、以物易物）。按物品名完全一致匹配，单价 = 整单价 ÷ 数量。买的人只能买下整单。物品留空或选大类时，只买别人指定卖给你的商品。为防止高频扫货，采购最快 5 分钟查一次商会（查询间隔更长时按查询间隔）。',
       warehouse: "装备存仓只处理未穿戴的装备；可穿戴的更优装备会先穿戴。仓库装备格满 200 时暂停存装备。符合存仓条件的装备不会被自动出售。",
+      warehouseStock: '这两项各自独立，不受上面“自动将装备存入仓库”开关影响；要停止自动存入道具和材料，把这两项关掉。',
       warehouseItems: '只存仓库里已有同种（绑定状态也相同）的道具和材料，整组存入，战斗中进行；回血回蓝药和托管要用的物品不存',
       warehouseMaterials: '包括材料页中类型为 3 或 4 的所有物品，例如宝石、棉布、秘银、碎片和箭。每次只存一组，战斗中也执行。材料组含有计划所需数量时会整组保留。其他多余的独立材料组仍可存入仓库。也可打开对应的“材料不足时从仓库取出”，让材料需要时再取回。',
       gemsWarehouse: '合成所需宝石或合成符在背包不足时，从仓库取出缺少数量。取出后会留在背包，直到计划合成完成或取消。',
@@ -1689,14 +1690,16 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             f('每日出售操作上限', 'sell.maxPerDay', { unit: '次', help: '0 不限' }) +
             '<div class="sell-preview">' + this.sellPreview(s) + '</div>' +
             '', true, { help: HELP.sell }) +
-            g('自动存入仓库',
+            g('装备自动存入仓库',
             f('自动将装备存入仓库', 'warehouse.enabled') +
             f('存仓最低品质', 'warehouse.minQuality', { help: '≥此品质', dependsOn: 'warehouse.enabled' }) +
             f('套装装备一律存仓', 'warehouse.sets', { help: '无视品质', dependsOn: 'warehouse.enabled' }) +
             f('自动存入双完美资质装备', 'warehouse.perfect', { dependsOn: 'warehouse.enabled' }) +
+            '', false, { help: HELP.warehouse }) +
+            g('道具和材料自动存入仓库',
             f('自动存入仓库已有的道具和材料', 'warehouse.items', { help: HELP.warehouseItems }) +
             f('自动将所有材料存入仓库', 'warehouse.materials', { help: HELP.warehouseMaterials }) +
-            '', false, { help: HELP.warehouse }) +
+            '', false, { help: HELP.warehouseStock }) +
             g('自动锁定',
             f('启用自动锁定', 'lock.enabled') +
             f('身上穿戴的装备', 'lock.worn') +

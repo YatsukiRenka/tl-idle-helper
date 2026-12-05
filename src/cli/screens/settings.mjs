@@ -2,7 +2,7 @@ import React, { useLayoutEffect, useRef, useState } from 'react';
 import { Box, Text } from 'ink';
 import htm from 'htm';
 import { TLPolicy } from '../../core/policy.mjs';
-import { SETTING_FIELDS, SETTING_GROUP_LABELS, settingChoicesFor } from '../../core/settings.mjs';
+import { SETTING_FIELDS, SETTING_GROUP_LABELS, settingChoicesFor, settingGroupKey } from '../../core/settings.mjs';
 import { isCliSettingEditable } from '../../node/config-settings.mjs';
 import { Panel, Selectable, listMove, useFocusHint, useFocusZone, useListWindow,
   useRequestFocus, useScreenCursor } from '../ui-layout.mjs';
@@ -19,7 +19,7 @@ const RUNTIME_GROUP = 'runtime-settings';
 const RUNTIME_SETTING_ROOTS = ['reconnect', 'tickMs', 'requestTimeoutMs'];
 const GROUP_ORDER = [
   'battle', 'activities', 'welfare', 'arena', 'rings', 'invasion', 'growth', 'gear', 'hidden', 'pets',
-  'market', 'gems', 'smithy', 'craft', 'sell', 'warehouse', 'lock', 'shop', 'potions', 'trade', 'budget',
+  'market', 'gems', 'smithy', 'craft', 'sell', 'warehouse', 'warehouseItems', 'lock', 'shop', 'potions', 'trade', 'budget',
   RUNTIME_GROUP, 'roleConfig', 'logs', WEB_ONLY_GROUP,
 ];
 const CLI_HINTS = {
@@ -69,7 +69,11 @@ const DATA_LOADING_TEXT = Object.freeze({
 
 export function configGroups(config) {
   const roots = Object.keys(config || {}).filter((key) => key !== 'version');
-  const sections = roots.filter((key) => !RUNTIME_SETTING_ROOTS.includes(key)).map((key) => [key, [key]]);
+  const sections = roots.filter((key) => !RUNTIME_SETTING_ROOTS.includes(key)).flatMap((key) => {
+    if (key !== 'warehouse') return [[key, [key]]];
+    const paths = Object.keys(config.warehouse || {}).map((field) => `warehouse.${field}`);
+    return Object.entries(Object.groupBy(paths, settingGroupKey));
+  });
   sections.push([RUNTIME_GROUP, RUNTIME_SETTING_ROOTS.filter((key) => roots.includes(key))]);
   const groups = [];
   const browserRoots = [];

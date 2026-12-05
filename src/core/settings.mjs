@@ -116,7 +116,8 @@ const SETTING_GROUP_LABELS = Object.freeze({
   tickMs: '恢复与调度', requestTimeoutMs: '恢复与调度', disguise: '仅网页版', logs: '日志', storage: '仅网页版', budget: '资源预算',
   battle: '战斗', activities: '日常活动', welfare: '快活叁福彩', pets: '珍兽', arena: '比武天梯', rings: '新三环', invasion: '宵小入侵',
   hidden: '暗器养成', potions: '自动回复', growth: '人物与技能', gear: '装备方案', market: '物品展示', convenience: '便捷操作',
-  sell: '自动售卖', warehouse: '自动存入仓库', shop: '金币补药', trade: '商会自动交易', gems: '宝石策略', smithy: '铁匠与神器', craft: '裁缝与御赐套装',
+  sell: '自动售卖', warehouse: '装备自动存入仓库', warehouseItems: '道具和材料自动存入仓库',
+  shop: '金币补药', trade: '商会自动交易', gems: '宝石策略', smithy: '铁匠与神器', craft: '裁缝与御赐套装',
   lock: '自动锁定', reconnect: '恢复与调度', updates: '仅网页版', webOnly: '仅网页版',
 });
 
@@ -606,11 +607,16 @@ function settingChoicesFor(path, value) {
   return choices;
 }
 
+function settingGroupKey(path) {
+  if (path === 'warehouse.items' || path === 'warehouse.materials') return 'warehouseItems';
+  return String(path || '').split('.')[0];
+}
+
 function formatSettingPath(path) {
   const parts = String(path || '').split('.');
   const label = SETTING_FIELDS[path]?.label || parts.at(-1) || String(path);
-  const group = SETTING_GROUP_LABELS[parts[0]] || '配置';
+  const group = SETTING_GROUP_LABELS[settingGroupKey(path)] || '配置';
   return `${group} · ${label}`;
 }
 
-export { SETTING_CHOICES, SETTING_FIELDS, SETTING_GROUP_LABELS, TRADE_RULE_CHOICES, formatSettingPath, settingChoicesFor, qualityChoices, tradeCategoryChoices, warehouseKeyChoices };
+export { SETTING_CHOICES, SETTING_FIELDS, SETTING_GROUP_LABELS, TRADE_RULE_CHOICES, formatSettingPath, settingGroupKey, settingChoicesFor, qualityChoices, tradeCategoryChoices, warehouseKeyChoices };
