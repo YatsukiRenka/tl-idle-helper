@@ -20,7 +20,7 @@
 - **成长装备**：升级人物和心法，按评分自动换装并实测核对，装备方案一键切换，一键代打一轮无相浮屠，装备推荐，暗器养成。
 - **实战评分**：按实测拟合的伤害公式计算“输出 × 生存”，兼容九个门派；背包、仓库、商会、装备详情和人物面板都显示评分。
 - **珍兽**：自动出战、孵蛋筛选、鉴定、放生、繁殖和喂养。
-- **宝石工艺**：宝石合成；铁匠、神器冶炼与打造；裁缝与御赐套装；材料不足时可从仓库取出。
+- **宝石与铁匠**：自动合成宝石，材料不足时可从仓库取出。自动鉴定 50 级以上武器。
 - **出售补药与预算**：装备回收、自动存仓（装备和材料）、自动锁定装备、按实测掉血选药补药，每日金币和经验额度。
 - **商会交易**：战斗中查询，自动上架、采购和领取。
 - **便利性**：背包仓库整组存取与筛选、快捷出售、商会全页排序、工坊一键放入、珍兽升到 30 级。
@@ -42,7 +42,7 @@
 | 升级人物与心法、自动换装与实测核对、装备方案、装备推荐、暗器 | [成长装备](https://github.com/YatsukiRenka/tl-idle-helper/wiki/成长装备) |
 | 实战评分的算法、生存权重、参照怪物、计算公式 | [评分](https://github.com/YatsukiRenka/tl-idle-helper/wiki/评分) |
 | 出战、孵蛋筛选、鉴定、放生、繁殖 | [珍兽](https://github.com/YatsukiRenka/tl-idle-helper/wiki/珍兽) |
-| 宝石、铁匠与神器、裁缝与御赐套装 | [宝石工艺](https://github.com/YatsukiRenka/tl-idle-helper/wiki/宝石工艺) |
+| 宝石合成、武器鉴定 | [宝石工艺](https://github.com/YatsukiRenka/tl-idle-helper/wiki/宝石工艺) |
 | 装备回收、自动存仓、补药、预算 | [出售补药与预算](https://github.com/YatsukiRenka/tl-idle-helper/wiki/出售补药与预算) |
 | 自动上架、采购、领取与到期 | [商会交易](https://github.com/YatsukiRenka/tl-idle-helper/wiki/商会交易) |
 | 背包仓库存取与筛选、评分显示、商会排序、工坊放料 | [便利性](https://github.com/YatsukiRenka/tl-idle-helper/wiki/便利性) |

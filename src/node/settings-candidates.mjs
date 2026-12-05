@@ -39,8 +39,6 @@ function savedSettingNames(s, prefs) {
     ['growth.skillPriority', prefs?.growth?.skillPriority, skills],
     ['sell.keepTemplateIds', prefs?.sell?.keepTemplateIds, equipment],
     ['sell.materialIds', prefs?.sell?.materialIds, items],
-    ['smithy.artifactIds', prefs?.smithy?.artifactIds, equipment],
-    ['craft.targetIds', prefs?.craft?.targetIds, equipment],
   ];
   return Object.fromEntries(fields.flatMap(([path, saved, catalog]) => {
     const names = list(saved).flatMap((savedId) => {
@@ -60,7 +58,7 @@ export function buildSettingsCandidates(runtimeState, prefs, gameState) {
     ['battle.mapId', !loaded || !Array.isArray(runtimeState?.maps)],
     ['gear.profile', !loaded],
     ...['growth.skillPriority', 'potions.hpPriority', 'potions.mpPriority', 'sell.keepTemplateIds',
-      'sell.materialIds', 'smithy.artifactIds', 'craft.targetIds']
+      'sell.materialIds']
       .map((path) => [path, !Array.isArray(candidates[path])]),
   ]);
   return {
