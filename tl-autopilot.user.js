@@ -138,7 +138,7 @@
         smeltExpPerDay: 1000000,
       },
       battle: { enabled: true, mapId: 0, levelOffset: 5, smart: false, smartGoal: 'exp', smartMaps: 4,
-        smartMinutes: 10, smartHours: 6, recoverDeath: true, deathDowngrade: true, maxDeathsPerHour: 3, queueSkills: true,
+        smartMinutes: 10, smartHours: 6, recoverDeath: true, deathDowngrade: true, maxDeathsPerHour: 3,
         party: true },
       activities: {
         enabled: true,
@@ -1519,45 +1519,6 @@
       if (!points.length || !Object.hasOwn(HEART_ATTACKS, d.attackAttribute)) return null;
       return { attrs: HEART_ATTACKS[d.attackAttribute], base: num(points[0]), grow: num(array(d.attackGrowth)[0]),
         direct: d.attackAttribute === 'direct' };
-    }
-    // 预约招式 (client of 2026-11-28): the server's own choice casts the 心法 skills rarely on farm maps (歌: 9 of a
-    // possible 80 西子捧心 in 22 minutes). Queuing (COMBAT_QUEUE_SKILL, the skill bar's left click) a ready damage skill
-    // worth more than the basic attack (coefficient 1) whenever the queue is empty raised own damage per second by 38%,
-    // 19% and 33% for 歌, 华 and Ai (2 × 2 minutes each, live 2026-11-28). The chosen rage skill goes first when it has
-    // the rage and is off cooldown; queuing past it cut its casts by half. An area skill counts its further targets.
-    // Since the evening update the combat state's skills carry no damage data (and cost 内力): a skill's worth is its
-    // expected damage from the book's attack bonus on the current target and then the other living monsters up to its
-    // target cap, each at most the monster's remaining 气血, and it must beat the basic attack's. Where the basic attack
-    // kills, queuing single-target skills anyway cut 歌's kills per minute from 35.5 to 26 (2 minutes each, live
-    // 2026-11-28 evening); with the cap nothing was queued and kills held (37). The cap ignores the unknown role factor.
-    function queueChoice(d, book) {
-      const p = d?.player;
-      if (d?.stage !== 'running' || !p || p.isDead || p.queuedSkillId != null || !Array.isArray(book?.skills)) return null;
-      const defs = new Map(book.skills.map((e) => [num(e?.definition?.id), e.definition]));
-      const now = num(d.serverTime), skills = array(p.skills).filter((s) => defs.has(num(s?.id)));
-      const ready = (s) => !s.stanceBlocked && num(s.nextAvailableAt) <= now && num(p.currentMp) >= num(s.mpCost);
-      const rageSkill = skills.find((s) => num(defs.get(num(s.id)).rage) > 0);
-      if (rageSkill && num(p.rage ?? p.characterState?.rage) >= num(defs.get(num(rageSkill.id)).rage) && ready(rageSkill)) return null;
-      const alive = array(d.monsterSlots).filter((m) => m && !m.isDead && m.base);
-      const targets = [...alive.filter((m) => m.id === p.targetId), ...alive.filter((m) => m.id !== p.targetId)];
-      const mult = Object.fromEntries(elements.map((e, i) => [e, 1 + num(array(book.rates)[i]) / 100]));
-      const worth = (s) => {
-        const def = defs.get(num(s.id)), attack = heartAttack(def);
-        if (!attack || !p.base) return 0;
-        const bonus = effectValue(attack, Math.max(1, num(s.level))), a = { ...p.base };
-        for (const k of attack.attrs) a[k] = num(a[k]) + bonus;
-        return targets.slice(0, Math.max(1, num(def.maxTargets))).reduce((sum, m) => sum + Math.min(num(m.currentHp),
-          combatDamage(a, m.base, num(p.level), num(m.level), mult, {}, attack.direct ? bonus : 0)), 0);
-      };
-      const basic = skills.find((s) => defs.get(num(s.id)).kind === '普攻');
-      let best = null, bestValue = basic ? worth(basic) : 0;
-      for (const s of skills) {
-        const def = defs.get(num(s.id));
-        if (def.kind === '普攻' || num(def.rage) > 0 || !ready(s)) continue;
-        const value = worth(s);
-        if (value > bestValue) { best = s; bestValue = value; }
-      }
-      return best ? num(best.id) : null;
     }
     function heartSkills(state) {
       const book = state?.characterSkills;
@@ -5615,7 +5576,7 @@
       template, equipQuality, setTemplateIds, sellPlan, gemScoreOrder, smeltProtected, MATERIAL_TYPES,
       SLOT_NAMES, SLOT_SHORT, setCollection, setOfTemplate, boundFilterMatch, bagFilterMatch, equipmentTemplateId, setIndex,
       poolMaps, scoreTargets, survivalWeight, healPerSecond, scoringStatus, scoringText, SUSTAIN_LINE, LOW_HP_SHARE, HP_LINE,
-      CHANNEL_SKILLS, CHANNEL_GUESS, channelTicks, heartSkills, heartAttack, queueChoice,
+      CHANNEL_SKILLS, CHANNEL_GUESS, channelTicks, heartSkills, heartAttack,
       viewedState, isViewedProfile, viewedSkillsMissing, listingBuyable, profileRoleId, profileState, profileScoreText, profileScoreValue, tooltipContext,
       TRADE_CATEGORIES, TRADE_CURRENCIES, TRADE_FEED, tradeCategory, tradeCategoryKey, tradeRuleId, tradeRule, tradeConfig,
       tradeRules, tradeNeedsTarget, tradeTarget, tradeSafe, tradeAmount, tradeUnitText, tradeNet, tradeExpiry, tradeClaimText, tradeAssetNames,
@@ -5806,7 +5767,8 @@ const SETTING_GROUP_LABELS = Object.freeze({
   tickMs: '恢复与调度', requestTimeoutMs: '恢复与调度', disguise: '仅网页版', logs: '日志', storage: '仅网页版', budget: '资源预算',
   battle: '战斗', activities: '日常活动', welfare: '快活叁福彩', pets: '珍兽', arena: '比武天梯', rings: '新三环', invasion: '宵小入侵',
   hidden: '暗器养成', potions: '自动回复', growth: '人物与技能', gear: '装备方案', market: '物品展示', convenience: '便捷操作',
-  sell: '自动售卖', warehouse: '自动存入仓库', shop: '金币补药', trade: '商会自动交易', gems: '宝石策略', smithy: '铁匠与神器', craft: '裁缝与御赐套装',
+  sell: '自动售卖', warehouse: '装备自动存入仓库', warehouseItems: '道具和材料自动存入仓库',
+  shop: '金币补药', trade: '商会自动交易', gems: '宝石策略', smithy: '铁匠与神器', craft: '裁缝与御赐套装',
   lock: '自动锁定', reconnect: '恢复与调度', updates: '仅网页版', webOnly: '仅网页版',
 });
 
@@ -5820,7 +5782,6 @@ const settingLabels = {
   'battle.smartMaps': '候选地图数',
   'battle.smartMinutes': '每图试打',
   'battle.smartHours': '复查间隔',
-  'battle.queueSkills': '自动预约招式',
   'battle.recoverDeath': '阵亡后返城重新选择',
   'battle.deathDowngrade': '阵亡后降低选图等级',
   'battle.maxDeathsPerHour': '每小时阵亡上限',
@@ -6297,10 +6258,15 @@ function settingChoicesFor(path, value) {
   return choices;
 }
 
+function settingGroupKey(path) {
+  if (path === 'warehouse.items' || path === 'warehouse.materials') return 'warehouseItems';
+  return String(path || '').split('.')[0];
+}
+
 function formatSettingPath(path) {
   const parts = String(path || '').split('.');
   const label = SETTING_FIELDS[path]?.label || parts.at(-1) || String(path);
-  const group = SETTING_GROUP_LABELS[parts[0]] || '配置';
+  const group = SETTING_GROUP_LABELS[settingGroupKey(path)] || '配置';
   return `${group} · ${label}`;
 }
 
@@ -9942,7 +9908,7 @@ function formatSettingPath(path) {
         this.tower = ['prepare', 'enter', 'floors', 'stopped', 'restore'].includes(record?.phase) &&
           Object.hasOwn(record, 'previousProfile') ? { roleId, key, raw, record } : null;
       }
-      saveTower(round, changes, flush = true) {
+      saveTower(round, changes) {
         if (storageBlocked) throw new Error('无法保存浮屠状态');
         const record = { ...round.record, ...changes };
         if (host.storage.getItem(round.key) !== round.raw) throw new Error('浮屠状态已变化');
@@ -9950,7 +9916,7 @@ function formatSettingPath(path) {
         host.storage.setItem(round.key, raw);
         round.raw = raw;
         round.record = record;
-        if (flush) host.storage.flush?.();
+        host.storage.flush?.();
       }
       clearTower(round) {
         if (this.tower !== round || host.storage.getItem(round.key) !== round.raw) return;
@@ -10101,7 +10067,7 @@ function formatSettingPath(path) {
           else {
             this.setRole(roleId);
             if (!current() || !this.acquireLease()) return towerRefusal('此角色已在另一标签页操作浮屠');
-            const next = { roleId, key, raw, record: { previousProfile: null, runId: null, queued: 0 } };
+            const next = { roleId, key, raw, record: { previousProfile: null, runId: null } };
             if (trial.run) this.towerEnterFloors(next, trial, true);
             else this.saveTower(next, { phase: 'prepare', entryPending: false, ended: false });
             this.tower = next;
@@ -10133,7 +10099,7 @@ function formatSettingPath(path) {
       towerEnterFloors(round, trial, adopt = false) {
         const run = trial.run, runId = towerRunId(run);
         if (runId == null) { this.towerWarn(round, '未能确认浮屠轮次，已停止'); return; }
-        this.saveTower(round, { phase: 'floors', runId, entryPending: false, ended: false, ...(adopt && { queued: 0 }),
+        this.saveTower(round, { phase: 'floors', runId, entryPending: false, ended: false,
           floor: 0, startFloor: run.startFloor ?? towerFloorNumber(trial) });
         round.liveSocket = this.bridge.socket;
         this.towerProgress(round, trial);
@@ -10146,9 +10112,9 @@ function formatSettingPath(path) {
         if (s?.runId != null && String(round.record.runId) === String(s.runId)) {
           const sand = P.num(s.normalSand) + P.num(s.historySand) + P.num(s.firstSand);
           const jade = P.num(s.normalJade) + P.num(s.firstJade) + P.num(s.weeklyJade);
-          this.log(`浮屠结束：第 ${s.startFloor} 层进入，止于第 ${s.deathFloor} 层，通关 ${s.cleared} 层；寒铁砂 ${sand}，百淬神玉 ${jade}；预约技能 ${round.record.queued} 次` +
+          this.log(`浮屠结束：第 ${s.startFloor} 层进入，止于第 ${s.deathFloor} 层，通关 ${s.cleared} 层；寒铁砂 ${sand}，百淬神玉 ${jade}` +
             (s.refunded ? '；门票已退回' : ''), 'success');
-        } else this.log(`浮屠结束：未收到本轮结算；预约技能 ${round.record.queued} 次`, 'warning');
+        } else this.log('浮屠结束：未收到本轮结算', 'warning');
         this.saveTower(round, { phase, ended: true, entryPending: false });
       }
       towerWarn(round, text, phase = 'stopped') {
@@ -10339,37 +10305,6 @@ function formatSettingPath(path) {
           if (!stopped && current()) this.towerWarn(round, error.serverMessage || safeMessage(error.message));
         } finally { round.working = false; this.paint(); }
       }
-      // At most one 预约 a second, while the autopilot runs; the next state shows whether the queue took it.
-      queueSkill(data, now = Date.now()) {
-        if (this.tower) {
-          const round = this.tower, character = this.bridge.character?.(), role = character?.role;
-          if (P.num(role?.id) === round.roleId && P.num(data?.mapId ?? data?.combatProgress?.mapId ?? role?.mapId) === TOWER_MAP) {
-            const frameRole = data?.roleId ?? data?.player?.roleId ?? role.id;
-            if (round.record.phase === 'floors' && round.liveSocket === this.bridge.socket &&
-                sameTowerRun(round.record, this.towerTrial(round)?.run) && this.towerReady() &&
-                P.num(frameRole) === round.roleId && now - (this.queuedSkillAt ?? -Infinity) >= 1000) {
-              const id = P.queueChoice(data, character.characterSkills);
-              if (id && host.storage.getItem(round.key) === round.raw && this.acquireLease() &&
-                  this.bridge.sendManual('COMBAT_QUEUE_SKILL', { skillId: id }, true)) {
-                this.queuedSkillAt = now;
-                this.saveTower(round, { queued: round.record.queued + 1 }, false);
-              }
-            }
-            return;
-          }
-          if (round.record.phase !== 'stopped') return;
-        }
-        if (this.reloading || !this.enabled || now - (this.queuedSkillAt || 0) < 1000) return;
-        const character = this.bridge.character?.();
-        if (this.prefs.roleConfig === 'per-role') {
-          const role = P.num(character?.role?.id);
-          if (!Number.isSafeInteger(role) || role <= 0) return;
-          if (this.configRole !== role || this.provisionalResume) observeRole(this, role);
-        }
-        if (!this.enabled || !this.prefs.battle.queueSkills) return;
-        const id = P.queueChoice(data, character?.characterSkills);
-        if (id && this.bridge.sendManual('COMBAT_QUEUE_SKILL', { skillId: id })) this.queuedSkillAt = now;
-      }
       received(type, packet, socket = this.bridge.socket) {
         const round = this.tower;
         if (round && socket === this.bridge.socket) {
@@ -10405,7 +10340,6 @@ function formatSettingPath(path) {
             }
           }
         }
-        if (type === 'COMBAT_STATE' && (!round || socket === this.bridge.socket)) this.queueSkill?.(packet?.data);
         if (type === 'XIAOXIAO_STATE') {
           const roleId = P.num(this.bridge.character()?.role?.id);
           if (roleId && (!packet.data?.roleInfo?.role || roleId === packet.data.roleInfo.role.id)) {
@@ -14465,7 +14399,7 @@ function formatSettingPath(path) {
       gear: "比较同一张图上换装前后的每小时击杀；只有下降超过设定值且统计上可信（约 2 个标准差）才换回，换装后出现阵亡也会换回。核对期间不换其他装备。被换下的装备留在背包，不会自动出售。",
       hiddenClaim: "领取前请确认属攻；领错后转换要 5 砂。",
       hidden: "洗炼和喂养需要回洛阳找薛飞，会中断挂机。无相浮屠（300金/轮）不会自动进入；手动进塔时托管不干预。",
-      tower: '暂停托管后可手动启动一轮。入塔前在城里换上浮屠方案，战斗时自动预约技能，结束后换回原方案。停止后可继续本轮，也可手动打完。',
+      tower: '暂停托管后可手动启动一轮。入塔前在城里换上浮屠方案，结束后换回原方案。停止后可继续本轮，也可手动打完。',
       pets: "孵蛋、出战、喂养、领取、放生都要先停止战斗（不用回城）；鉴定要回苏州找云飘飘。孵蛋筛选只放生脚本自己刚孵出的、1 级、未锁定、未出战、资质均值低于设定值的普通宝宝。珍兽栏满了（含繁殖预留位）时跳过孵蛋和繁殖领取，其他照常托管；栏位空出或过 1 小时后再试。「自动放生」按所选条件放生，出战中和繁殖中的不放。放生不可恢复。",
       fill: "宝石、铁匠、裁缝窗口和云飘飘珍兽面板的标题栏出现“一键放入”：按当前功能页把最合适的装备、宝石、符和材料放进槽位，执行仍需自己点。镶嵌、打孔、合成、摘除、雕琢成功后，自动从背包补回刚用掉的同种符、打孔材料和宝石（合成、雕琢），直到用完。",
       tailor: "打造按角色已持有材料处理，目标以当前下发的模板与神器预览为准。",
@@ -14476,6 +14410,7 @@ function formatSettingPath(path) {
       tradeWarehouse: '商会只能上架背包里的物品；开启后，仓库里符合上架规则的未绑定物品会自动取出到背包再上架（战斗中取出，不用停战）',
       tradeBuy: '只买一口价的道具和材料（不买装备、珍兽、以物易物）。按物品名完全一致匹配，单价 = 整单价 ÷ 数量。买的人只能买下整单。物品留空或选大类时，只买别人指定卖给你的商品。为防止高频扫货，采购最快 5 分钟查一次商会（查询间隔更长时按查询间隔）。',
       warehouse: "装备存仓只处理未穿戴的装备；可穿戴的更优装备会先穿戴。仓库装备格满 200 时暂停存装备。符合存仓条件的装备不会被自动出售。",
+      warehouseStock: '这两项各自独立，不受上面“自动将装备存入仓库”开关影响；要停止自动存入道具和材料，把这两项关掉。',
       warehouseItems: '只存仓库里已有同种（绑定状态也相同）的道具和材料，整组存入，战斗中进行；回血回蓝药和托管要用的物品不存',
       warehouseMaterials: '包括材料页中类型为 3 或 4 的所有物品，例如宝石、棉布、秘银、碎片和箭。每次只存一组，战斗中也执行。材料组含有计划所需数量时会整组保留。其他多余的独立材料组仍可存入仓库。也可打开对应的“材料不足时从仓库取出”，让材料需要时再取回。',
       gemsWarehouse: '合成所需宝石或合成符在背包不足时，从仓库取出缺少数量。取出后会留在背包，直到计划合成完成或取消。',
@@ -15915,7 +15850,6 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             f('候选地图数', 'battle.smartMaps', { unit: '张', dependsOn: 'battle.smart', min: 2, max: 8 }) +
             f('每图试打', 'battle.smartMinutes', { unit: '分钟', dependsOn: 'battle.smart', min: 5, max: 60 }) +
             f('复查间隔', 'battle.smartHours', { unit: '小时', dependsOn: 'battle.smart', min: 1, max: 48, help: '实测数据超过这个时间就重新试打；明显较差的地图按 4 倍间隔复查' }) +
-            f('自动预约招式', 'battle.queueSkills', { help: '游戏 11 月 28 日起挂机时很少自己放招式。开启后战斗中预约位空着时，替你预约一个已冷却好、内力够、比普攻伤害高的招式（同左键点技能栏）：按心法的攻击加成估算对当前目标和其余怪物（不超过目标上限）的伤害，每只怪最多算到它剩下的气血，所以普攻就能打死时不预约单体招式，群攻按在场怪物数算；出战怒气技能放时先让它放' }) +
             f('阵亡后返城重新选择', 'battle.recoverDeath') +
             f('阵亡后降低选图等级', 'battle.deathDowngrade', { help: '每次阵亡把自动选图的等级再降 5 级，刷新页面后恢复；关闭后按原选图等级差挂机。智能选图时改为阵亡的地图暂停 4 个复查间隔（默认 24 小时）', dependsOn: 'battle.recoverDeath' }) +
             f('每小时阵亡上限', 'battle.maxDeathsPerHour', { unit: '次', help: '达到后暂停托管，0 不限', dependsOn: 'battle.recoverDeath' }) +
@@ -16122,14 +16056,16 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             f('每日出售操作上限', 'sell.maxPerDay', { unit: '次', help: '0 不限' }) +
             '<div class="sell-preview">' + this.sellPreview(s) + '</div>' +
             '', true, { help: HELP.sell }) +
-            g('自动存入仓库',
+            g('装备自动存入仓库',
             f('自动将装备存入仓库', 'warehouse.enabled') +
             f('存仓最低品质', 'warehouse.minQuality', { help: '≥此品质', dependsOn: 'warehouse.enabled' }) +
             f('套装装备一律存仓', 'warehouse.sets', { help: '无视品质', dependsOn: 'warehouse.enabled' }) +
             f('自动存入双完美资质装备', 'warehouse.perfect', { dependsOn: 'warehouse.enabled' }) +
+            '', false, { help: HELP.warehouse }) +
+            g('道具和材料自动存入仓库',
             f('自动存入仓库已有的道具和材料', 'warehouse.items', { help: HELP.warehouseItems }) +
             f('自动将所有材料存入仓库', 'warehouse.materials', { help: HELP.warehouseMaterials }) +
-            '', false, { help: HELP.warehouse }) +
+            '', false, { help: HELP.warehouseStock }) +
             g('自动锁定',
             f('启用自动锁定', 'lock.enabled') +
             f('身上穿戴的装备', 'lock.worn') +

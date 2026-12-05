@@ -33,7 +33,7 @@ import { TLUpdates } from './updates.mjs';
       gear: "比较同一张图上换装前后的每小时击杀；只有下降超过设定值且统计上可信（约 2 个标准差）才换回，换装后出现阵亡也会换回。核对期间不换其他装备。被换下的装备留在背包，不会自动出售。",
       hiddenClaim: "领取前请确认属攻；领错后转换要 5 砂。",
       hidden: "洗炼和喂养需要回洛阳找薛飞，会中断挂机。无相浮屠（300金/轮）不会自动进入；手动进塔时托管不干预。",
-      tower: '暂停托管后可手动启动一轮。入塔前在城里换上浮屠方案，战斗时自动预约技能，结束后换回原方案。停止后可继续本轮，也可手动打完。',
+      tower: '暂停托管后可手动启动一轮。入塔前在城里换上浮屠方案，结束后换回原方案。停止后可继续本轮，也可手动打完。',
       pets: "孵蛋、出战、喂养、领取、放生都要先停止战斗（不用回城）；鉴定要回苏州找云飘飘。孵蛋筛选只放生脚本自己刚孵出的、1 级、未锁定、未出战、资质均值低于设定值的普通宝宝。珍兽栏满了（含繁殖预留位）时跳过孵蛋和繁殖领取，其他照常托管；栏位空出或过 1 小时后再试。「自动放生」按所选条件放生，出战中和繁殖中的不放。放生不可恢复。",
       fill: "宝石、铁匠、裁缝窗口和云飘飘珍兽面板的标题栏出现“一键放入”：按当前功能页把最合适的装备、宝石、符和材料放进槽位，执行仍需自己点。镶嵌、打孔、合成、摘除、雕琢成功后，自动从背包补回刚用掉的同种符、打孔材料和宝石（合成、雕琢），直到用完。",
       tailor: "打造按角色已持有材料处理，目标以当前下发的模板与神器预览为准。",
@@ -44,6 +44,7 @@ import { TLUpdates } from './updates.mjs';
       tradeWarehouse: '商会只能上架背包里的物品；开启后，仓库里符合上架规则的未绑定物品会自动取出到背包再上架（战斗中取出，不用停战）',
       tradeBuy: '只买一口价的道具和材料（不买装备、珍兽、以物易物）。按物品名完全一致匹配，单价 = 整单价 ÷ 数量。买的人只能买下整单。物品留空或选大类时，只买别人指定卖给你的商品。为防止高频扫货，采购最快 5 分钟查一次商会（查询间隔更长时按查询间隔）。',
       warehouse: "装备存仓只处理未穿戴的装备；可穿戴的更优装备会先穿戴。仓库装备格满 200 时暂停存装备。符合存仓条件的装备不会被自动出售。",
+      warehouseStock: '这两项各自独立，不受上面“自动将装备存入仓库”开关影响；要停止自动存入道具和材料，把这两项关掉。',
       warehouseItems: '只存仓库里已有同种（绑定状态也相同）的道具和材料，整组存入，战斗中进行；回血回蓝药和托管要用的物品不存',
       warehouseMaterials: '包括材料页中类型为 3 或 4 的所有物品，例如宝石、棉布、秘银、碎片和箭。每次只存一组，战斗中也执行。材料组含有计划所需数量时会整组保留。其他多余的独立材料组仍可存入仓库。也可打开对应的“材料不足时从仓库取出”，让材料需要时再取回。',
       gemsWarehouse: '合成所需宝石或合成符在背包不足时，从仓库取出缺少数量。取出后会留在背包，直到计划合成完成或取消。',
@@ -1483,7 +1484,6 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             f('候选地图数', 'battle.smartMaps', { unit: '张', dependsOn: 'battle.smart', min: 2, max: 8 }) +
             f('每图试打', 'battle.smartMinutes', { unit: '分钟', dependsOn: 'battle.smart', min: 5, max: 60 }) +
             f('复查间隔', 'battle.smartHours', { unit: '小时', dependsOn: 'battle.smart', min: 1, max: 48, help: '实测数据超过这个时间就重新试打；明显较差的地图按 4 倍间隔复查' }) +
-            f('自动预约招式', 'battle.queueSkills', { help: '游戏 11 月 28 日起挂机时很少自己放招式。开启后战斗中预约位空着时，替你预约一个已冷却好、内力够、比普攻伤害高的招式（同左键点技能栏）：按心法的攻击加成估算对当前目标和其余怪物（不超过目标上限）的伤害，每只怪最多算到它剩下的气血，所以普攻就能打死时不预约单体招式，群攻按在场怪物数算；出战怒气技能放时先让它放' }) +
             f('阵亡后返城重新选择', 'battle.recoverDeath') +
             f('阵亡后降低选图等级', 'battle.deathDowngrade', { help: '每次阵亡把自动选图的等级再降 5 级，刷新页面后恢复；关闭后按原选图等级差挂机。智能选图时改为阵亡的地图暂停 4 个复查间隔（默认 24 小时）', dependsOn: 'battle.recoverDeath' }) +
             f('每小时阵亡上限', 'battle.maxDeathsPerHour', { unit: '次', help: '达到后暂停托管，0 不限', dependsOn: 'battle.recoverDeath' }) +
@@ -1690,14 +1690,16 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             f('每日出售操作上限', 'sell.maxPerDay', { unit: '次', help: '0 不限' }) +
             '<div class="sell-preview">' + this.sellPreview(s) + '</div>' +
             '', true, { help: HELP.sell }) +
-            g('自动存入仓库',
+            g('装备自动存入仓库',
             f('自动将装备存入仓库', 'warehouse.enabled') +
             f('存仓最低品质', 'warehouse.minQuality', { help: '≥此品质', dependsOn: 'warehouse.enabled' }) +
             f('套装装备一律存仓', 'warehouse.sets', { help: '无视品质', dependsOn: 'warehouse.enabled' }) +
             f('自动存入双完美资质装备', 'warehouse.perfect', { dependsOn: 'warehouse.enabled' }) +
+            '', false, { help: HELP.warehouse }) +
+            g('道具和材料自动存入仓库',
             f('自动存入仓库已有的道具和材料', 'warehouse.items', { help: HELP.warehouseItems }) +
             f('自动将所有材料存入仓库', 'warehouse.materials', { help: HELP.warehouseMaterials }) +
-            '', false, { help: HELP.warehouse }) +
+            '', false, { help: HELP.warehouseStock }) +
             g('自动锁定',
             f('启用自动锁定', 'lock.enabled') +
             f('身上穿戴的装备', 'lock.worn') +
