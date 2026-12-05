@@ -33,7 +33,7 @@ import { TLUpdates } from './updates.mjs';
       gear: "比较同一张图上换装前后的每小时击杀；只有下降超过设定值且统计上可信（约 2 个标准差）才换回，换装后出现阵亡也会换回。核对期间不换其他装备。被换下的装备留在背包，不会自动出售。",
       hiddenClaim: "领取前请确认属攻；领错后转换要 5 砂。",
       hidden: "洗炼和喂养需要回洛阳找薛飞，会中断挂机。无相浮屠（300金/轮）不会自动进入；手动进塔时托管不干预。",
-      tower: '仅手动启动新一轮，托管暂停时可用。确认后换上浮屠方案进入一轮，战斗时自动预约技能。停止后可继续浮屠，或手动打完/认负；离塔后换回原装备。',
+      tower: '暂停托管后可手动启动一轮。入塔前在城里换上浮屠方案，战斗时自动预约技能，结束后换回原方案。停止后可继续本轮，也可手动打完。',
       pets: "孵蛋、出战、喂养、领取、放生都要先停止战斗（不用回城）；鉴定要回苏州找云飘飘。孵蛋筛选只放生脚本自己刚孵出的、1 级、未锁定、未出战、资质均值低于设定值的普通宝宝。珍兽栏满了（含繁殖预留位）时跳过孵蛋和繁殖领取，其他照常托管；栏位空出或过 1 小时后再试。「自动放生」按所选条件放生，出战中和繁殖中的不放。放生不可恢复。",
       fill: "宝石、铁匠、裁缝窗口和云飘飘珍兽面板的标题栏出现“一键放入”：按当前功能页把最合适的装备、宝石、符和材料放进槽位，执行仍需自己点。镶嵌、打孔、合成、摘除、雕琢成功后，自动从背包补回刚用掉的同种符、打孔材料和宝石（合成、雕琢），直到用完。",
       tailor: "打造按角色已持有材料处理，目标以当前下发的模板与神器预览为准。",
@@ -1048,7 +1048,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
           add('page', '', '');
           if (page === 'status') {
             add('section', '当前状态', '');
-            if (TLRuntime.features?.towerRun) add('section', '浮屠一轮', 'status:tower', {}, ['无相浮屠', HELP.tower]);
+            add('section', '浮屠一轮', 'status:tower', {}, ['无相浮屠', HELP.tower]);
           }
           let fields = [];
           builder.field = (label, path, options = {}) => {
@@ -1458,16 +1458,9 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         }
         if (this.section === 'status') {
           this.statusBudgetsKey = this.statusBudgetsHTML(status);
-          let towerButton = '', towerFeedback = '';
-          if (TLRuntime.features?.towerRun) {
-            const tower = this.towerControl(status);
-            towerButton = '<button type="button" class="btn" data-action="tower"' + (tower.disabled ? ' disabled' : '') +
-              ' title="' + esc(tower.title) + '">' + tower.label + '</button>' + this.help(HELP.tower);
-            towerFeedback = '<div class="tower-feedback" aria-live="polite">' +
-              (this.towerFeedback ? this.infoBar(this.towerFeedback, 'warn') : '') + '</div>';
-          }
           html = '<section class="group current-status"><div class="block-title">当前状态</div><div class="summary"></div><div class="actions"><button type="button" class="btn primary run-toggle" data-action="' + (status.enabled ? 'pause' : 'start') + '">' + (status.enabled ? '暂停托管' : '开始托管') + '</button><button type="button" class="btn" data-action="stopBattle">停止战斗</button>' +
-            towerButton + '<button type="button" class="btn" data-action="preview">预览计划</button></div>' + towerFeedback +
+            '<button type="button" class="btn" data-action="preview">预览计划</button></div>' +
+            (this.indexing ? '' : this.towerHTML(status)) +
             '</section><div class="login-status">' + (!s?.role?.id ? this.infoBar('请先在游戏里登录角色') : '') + '</div>' +
             g('今日预算', '<div class="status-budgets">' + this.statusBudgetsKey + '</div>', true, { help: [HELP.intro, HELP.budgetStatus] }) +
             g('运行状况', '<div class="runtime-status">' + this.runtimeHTML(status) + '</div>') +
@@ -1563,7 +1556,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             f('技能优先于人物升级', 'growth.skillBeforeLevel', { dependsOn: 'growth.skills' }) +
             f('优先技能模板ID', 'growth.skillPriority', { help: '逗号分隔', dependsOn: 'growth.skills' }), true) +
             g('装备方案', '<div class="gear-profile-status">' + this.profileStatusHTML(status) + '</div>' +
-            f('启用攻坚方案', 'gear.assault.enabled', { help: '挂机方案按挂机地图的怪物评分。三环方案按新三环的小怪和首领评分，浮屠方案按无相浮屠最近打到的高层敌人评分，生存权重更高。自动挑战新三环前换上三环装，结束后换回。脚本不会自动进塔，进塔前点“浮屠”，试炼结束自动换回。自动出售时各方案里评分高的都会保留。' })) +
+            f('启用攻坚方案', 'gear.assault.enabled', { help: '挂机方案按挂机地图的怪物评分。三环方案按新三环的小怪和首领评分，浮屠方案按无相浮屠最近打到的高层敌人评分，生存权重更高。自动挑战新三环前换上三环装，结束后换回。可在状态页手动启动“浮屠一轮”。自动出售时各方案里评分高的都会保留。' })) +
             g('装备选择',
             f('按评分自动穿戴', 'gear.enabled') +
             f('最低评分增益', 'gear.minGainPercent', { step: 0.1, unit: '%' }) +
@@ -1804,95 +1797,103 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         this.replaceBody(html);
         if (!this.query && this.section === 'status') this.paintSummary(status);
       }
-      towerState(status = this.controller.status()) {
-        return status?.tower || this.controller.towerStatus?.() || {};
-      }
       towerControl(status) {
-        const tower = this.towerState(status), resume = tower.canResume === true;
-        const stop = !!tower.active && !resume && tower.canAdopt !== true;
-        const disabled = this.towerBusy || (stop ? tower.canStop === false : tower.canStart !== true || !resume && status.enabled);
-        const title = disabled
-          ? this.towerBusy ? '正在读取浮屠状态' : tower.reason || (status.enabled ? '托管运行中，暂停后可用' : '浮屠暂不可开始')
-          : resume ? '继续本轮浮屠自动挑战' : stop ? '停止浮屠自动挑战，不会认负' : '手动开始一轮无相浮屠';
-        return { resume, stop, disabled, title, label: resume ? '继续浮屠' : stop ? '停止浮屠' : '浮屠一轮' };
+        const tower = status.tower || {};
+        const stop = tower.canStop === true;
+        const enabled = !this.towerBusy && (stop || tower.canStart);
+        const label = stop ? '停止浮屠' : tower.canResume ? '继续浮屠' : '浮屠一轮';
+        const title = enabled ? label : this.towerBusy ? '正在处理浮屠操作' :
+          (!tower.active && status.enabled ? '托管运行中，暂停后可用' : tower.reason || '浮屠暂不可用');
+        const text = tower.active ? tower.floor == null ? tower.text : `浮屠：第 ${tower.floor} 层 · 已通 ${tower.cleared} 层` : '';
+        return { stop, disabled: !enabled, label, title, text };
       }
-      paintTowerButton(status = this.controller.status()) {
+      towerHTML(status) {
+        const { disabled, title, label, text } = this.towerControl(status);
+        this.towerGearKey = this.quickGearKey(status);
+        this.towerProgressText = text;
+        this.towerErrorText = this.towerError;
+        return '<div data-section="status:tower"><div class="actions"><div class="quick-gear-profiles">' +
+          this.gearProfileButtons(status) + '</div><button type="button" class="btn" data-action="tower"' +
+          (disabled ? ' disabled' : '') + ' title="' + esc(title) + '">' + label + '</button>' + this.help(HELP.tower) +
+          '</div><div class="tower-progress">' + esc(text || '') +
+          '</div><div class="tower-error" role="alert">' + this.towerErrorHTML() + '</div></div>';
+      }
+      towerErrorHTML() {
+        return this.towerError ? this.infoBar(this.towerError, 'warn') : '';
+      }
+      quickGearKey(status) {
+        const profile = status.gearProfile;
+        const mode = profile?.mode || this.pending.gear.profile;
+        const enabled = profile?.enabled ?? this.controller?.prefs?.gear.enabled ?? this.pending.gear.enabled;
+        let key = mode + ':' + enabled;
+        for (const option of profile?.profiles || []) if (option.available) key += ':' + option.id;
+        return key;
+      }
+      paintTower(status = this.controller.status()) {
         const button = this.root.querySelector('[data-action="tower"]');
         if (!button) return;
-        const { disabled, title, label } = this.towerControl(status);
-        if (button.textContent !== label) button.textContent = label;
+        const { disabled, title, label, text } = this.towerControl(status);
         if (button.disabled !== disabled) button.disabled = disabled;
         if (button.title !== title) button.title = title;
+        if (button.textContent !== label) button.textContent = label;
+        const gearKey = this.quickGearKey(status);
+        if (this.towerGearKey !== gearKey) {
+          this.towerGearKey = gearKey;
+          this.paintFragment('.quick-gear-profiles', this.gearProfileButtons(status));
+        }
+        if (this.towerProgressText !== text) {
+          this.towerProgressText = text;
+          this.paintFragment('.tower-progress', esc(text || ''));
+        }
+        if (this.towerErrorText !== this.towerError) {
+          this.towerErrorText = this.towerError;
+          this.paintFragment('.tower-error', this.towerErrorHTML());
+        }
       }
       async runTowerAction() {
-        if (!TLRuntime.features?.towerRun) return;
-        const status = this.controller.status(), { resume, stop, disabled } = this.towerControl(status);
-        if (disabled) return;
-        if (stop) {
-          this.towerBusy = true;
-          this.paintTowerButton(status);
-          try {
-            const result = await this.controller.stopTower();
-            this.towerFeedback = result?.ok ? '' : result?.message || '停止浮屠失败';
-          } catch (error) {
-            this.towerFeedback = '停止浮屠失败：' + error.message;
-          } finally {
-            this.towerBusy = false;
-            this.requestBody();
-            this.controller.paint(true);
-          }
-          return;
-        }
+        const { stop, disabled } = this.towerControl(this.controller.status());
+        if (disabled || this.modal) return;
+        if (stop) return this.submitTower('停止浮屠', () => this.controller.stopTower());
         this.towerBusy = true;
-        this.paintTowerButton(status);
+        this.towerError = '';
+        this.paintTower();
         try {
-          const preview = await this.controller.previewTower();
-          if (!preview?.ok) {
-            this.towerFeedback = preview?.message || '浮屠状态读取失败';
-            this.requestBody();
-            return;
-          }
-          const quote = preview.data?.quote;
-          if (resume !== (quote?.resume === true)) {
-            this.towerFeedback = '浮屠状态已变化，请重新确认';
-            this.requestBody();
-            return;
-          }
-          if (resume) {
-            const result = await this.controller.startTower(quote);
-            this.towerFeedback = result?.ok ? '' : result?.message || '继续浮屠失败';
-            this.requestBody();
-            this.controller.paint(true);
-            return;
-          }
-          this.towerFeedback = '';
-          const lines = Array.isArray(preview.data?.lines) ? preview.data.lines : [];
-          const body = '<div class="transfer-changes">' + lines.map((line) => '<div>' + esc(line) + '</div>').join('') + '</div>';
+          const { ok, quote, reason } = await this.controller.previewTower();
+          if (!ok || !quote) { this.towerError = reason || '读取浮屠状态失败'; return; }
+          if (this.modal) return;
+          const coins = TLPolicy.coins;
+          const recovery = quote.resume ? '继续浮屠' : quote.restore ? '换回原方案' : '';
+          const lines = recovery ? [quote.resume ? '继续本轮浮屠。' : '当前没有进行中的浮屠。'] :
+            [`起始层：第 ${quote.startFloor} 层`, `门票：${coins(quote.fee)}`,
+              `当前铜钱：${coins(quote.money)}`, `预计剩余：${coins(quote.after)}`, quote.gear];
+          const body = '<div class="transfer-changes">' + lines.map(line => '<div>' + esc(line) + '</div>').join('') + '</div>';
+          let dialog;
           const close = () => this.hideUpdateDialog();
-          this.towerModalOpen = true;
-          this.showDialog(this.dialogHTML('开始浮屠一轮', body, ['取消', '开始'], 1), close, async index => {
-            if (!index) { close(); return; }
-            if (this.towerBusy) return;
-            this.towerBusy = true;
-            this.paintTowerButton();
-            try {
-              const result = await this.controller.startTower(quote);
-              this.towerFeedback = result?.ok ? '' : result?.message || '启动浮屠失败';
-            } catch (error) {
-              this.towerFeedback = '启动浮屠失败：' + error.message;
-            } finally {
-              this.towerBusy = false;
-              close();
-              this.requestBody();
-              this.controller.paint(true);
-            }
+          this.showDialog(this.dialogHTML(recovery || '开始浮屠一轮', body, ['取消', recovery || '开始'], 1), close, index => {
+            if (this.modal !== dialog) return;
+            close();
+            if (index === 1) return this.submitTower(recovery || '启动浮屠', () => this.controller.startTower(quote));
           });
+          dialog = this.towerDialog = this.modal;
         } catch (error) {
-          this.towerFeedback = (resume ? '继续浮屠失败：' : '读取浮屠状态失败：') + error.message;
-          this.requestBody();
+          this.towerError = '读取浮屠状态失败：' + error.message;
         } finally {
           this.towerBusy = false;
-          this.paintTowerButton();
+          this.paintTower();
+        }
+      }
+      async submitTower(label, action) {
+        this.towerBusy = true;
+        this.towerError = '';
+        this.paintTower();
+        try {
+          const result = await action();
+          if (!result.ok) this.towerError = result.reason || result.message || label + '失败';
+        } catch (error) {
+          this.towerError = label + '失败：' + error.message;
+        } finally {
+          this.towerBusy = false;
+          this.controller.paint(true);
         }
       }
       replaceBody(html) {
@@ -2511,7 +2512,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
       }
       hideUpdateDialog() {
         this.fullExportModalOpen = false;
-        if (TLRuntime.features?.towerRun) this.towerModalOpen = false;
+        this.towerDialog = null;
         if (!this.modal) return;
         this.modal.remove();
         this.modal = null;
@@ -2521,7 +2522,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         this.dialogReturnFocus = null;
       }
       syncUpdateDialog(status) {
-        if (this.transfer || this.fullExportModalOpen || TLRuntime.features?.towerRun && this.towerModalOpen) return;
+        if (this.transfer || this.fullExportModalOpen || this.towerDialog) return;
         const u = !this.cover && this.controller.prefs.updates.remind && (status ?? this.controller.updates?.status());
         if (!u?.dialog) return this.hideUpdateDialog();
         const key = JSON.stringify([u.latestVersion, u.currentVersion, u.notes]);
@@ -2597,6 +2598,12 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
           '<button type="button" data-' + attribute + '="' + name + '" aria-pressed="' + (name === selected) + '"' +
           (disabled(name) ? ' disabled' : '') + '>' + (name === 'auto' ? '自动' : TLPolicy.profileLabel(name)) + '</button>').join('') + '</div>';
       }
+      gearProfileButtons(status) {
+        const profile = status.gearProfile || {}, mode = profile.mode || this.pending.gear.profile;
+        return this.profileButtons('gear-profile', ['auto', ...TLPolicy.PROFILE_IDS], mode, name =>
+          !(profile.enabled ?? this.controller?.prefs?.gear.enabled ?? this.pending.gear.enabled) || (TLPolicy.ASSAULT_IDS.includes(name) &&
+          !profile.profiles?.some(option => option.id === name && option.available)));
+      }
       profileStatusHTML(status) {
         const g = status.gearProfile || {}, mode = g.mode || this.pending.gear.profile;
         const unavailable = (g.profiles || []).filter((profile) => !profile.available);
@@ -2607,9 +2614,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
           this.statRow('方案实战评分', score ?? '—', { help: '当前穿戴方案下的人物实战评分（全身装备的合计贡献），切换方案后跟着变' }) +
           (done && !g.running ? this.statRow('切换结果', '已更换为' + TLPolicy.longLabel(done.name) + '（换装 ' + done.changed + ' 件）' + when) : '') +
           [...new Set(unavailable.map((profile) => profile.why))].map((why) => this.infoBar(why)).join('') +
-          this.profileButtons('gear-profile', ['auto', ...TLPolicy.PROFILE_IDS], mode, (name) =>
-            !(g.enabled ?? this.controller?.prefs?.gear.enabled ?? this.pending.gear.enabled) || (TLPolicy.ASSAULT_IDS.includes(name) &&
-            !g.profiles?.some((profile) => profile.id === name && profile.available)));
+          this.gearProfileButtons(status);
       }
       profileScoreHTML(status, s) {
         const choices = (status.gearProfile?.profiles || []).filter((v) => v.available).map((v) => v.id);
@@ -2931,7 +2936,11 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         const u = s.updates;
         this.syncUpdateDialog(u);
         const key = s.role?.id || '';
-        if (this.roleKey != null && key !== this.roleKey) { this.roleKey = key; this.bodyDirty = true; }
+        if (this.roleKey != null && key !== this.roleKey) {
+          this.roleKey = key;
+          this.towerError = '';
+          this.bodyDirty = true;
+        }
         this.paintUpdates(u);
         if (this.bodyDirty) this.renderBody(s);
         if (!this.dirty && JSON.stringify(this.pending) !== JSON.stringify(this.controller.prefs)) {
@@ -2966,10 +2975,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         if (this.section === 'status') {
           this.paintFragment('.runtime-status', this.runtimeHTML(s));
           this.paintFragment('.login-status', !s.role?.id ? this.infoBar('请先在游戏里登录角色') : '');
-          if (TLRuntime.features?.towerRun) {
-            this.paintFragment('.tower-feedback', this.towerFeedback ? this.infoBar(this.towerFeedback, 'warn') : '');
-            this.paintTowerButton(s);
-          }
+          this.paintTower(s);
           const budgets = this.root.querySelector('.status-budgets'), html = this.statusBudgetsHTML(s);
           if (budgets && html !== this.statusBudgetsKey) {
             this.hideTooltip();
@@ -2998,11 +3004,9 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
       }
       paintSummary(s) {
         const tone = this.statusTone({ ...s, pausedBySelf: s.pausedBySelf ?? (!s.enabled && this.controller.lastPause?.byUser === false && !!this.controller.lastPause.reason) });
-        const tower = TLRuntime.features?.towerRun ? this.towerState(s) : null;
-        const reasonText = tower?.active && tower.text ? tower.text : s.reason;
         const fact = (label, value, detail = false, progress = null) => value == null || value === '' ? '' :
           `<div class="stat-row${detail ? ' fact-detail' : ''}"><dt class="stat-label">${label}</dt><dd class="stat-value${progress ? ' level-reason tone-' + (['paused', 'uncertain'].includes(progress.code) ? 'warn' : 'neutral') : ''}"${progress ? ' data-code="' + esc(progress.code) + '"' : ''}>${progress ? esc(value) : String(value).split(' · ').map((part) => '<span>' + esc(part) + '</span>').join('<span aria-hidden="true"> · </span>')}</dd></div>`;
-        let summary = `<div class="status-line"><span class="status-label"><span class="dot ${tone}"></span><span>${s.enabled ? '托管运行中' : '已暂停'} · ${s.ready ? '角色在线' : s.connected ? '等待角色' : '等待连接'}</span></span>${s.role ? `<span class="role-name" title="${esc(s.role.nickname)} · Lv.${esc(s.role.level)}">${esc(s.role.nickname)} · Lv.${esc(s.role.level)}</span>` : ''}</div><div class="reason">${tone === 'on' ? '<div class="info-bar tone-neutral"><span>' + esc(reasonText) + '</span></div>' : this.infoBar(reasonText, tone)}</div>`;
+        let summary = `<div class="status-line"><span class="status-label"><span class="dot ${tone}"></span><span>${s.enabled ? '托管运行中' : '已暂停'} · ${s.ready ? '角色在线' : s.connected ? '等待角色' : '等待连接'}</span></span>${s.role ? `<span class="role-name" title="${esc(s.role.nickname)} · Lv.${esc(s.role.level)}">${esc(s.role.nickname)} · Lv.${esc(s.role.level)}</span>` : ''}</div><div class="reason">${tone === 'on' ? '<div class="info-bar tone-neutral"><span>' + esc(s.reason) + '</span></div>' : this.infoBar(s.reason, tone)}</div>`;
         if (s.role) {
           const income = s.stats?.summary?.recent;
           if (income?.wall >= 60000) summary += '<div class="figures">' +

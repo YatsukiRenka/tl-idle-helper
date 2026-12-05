@@ -258,7 +258,8 @@ function actionConfirmation(action) {
 }
 
 function preparingRole(overlay) {
-  if ((overlay?.type === 'input' || overlay?.type === 'confirm') && overlay.action?.kind === 'action') {
+  if ((overlay?.type === 'input' || overlay?.type === 'confirm') &&
+      overlay.action?.kind === 'action' && overlay.action.name !== 'startTower') {
     return overlay.action.roleId;
   }
   return null;

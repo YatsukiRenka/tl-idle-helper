@@ -844,9 +844,7 @@ export class GameState {
     const settings = autoSaleSettings(this.character.role);
     if (!settings.enabled || !settings.autoSellOnDrop) return [];
     const candidates = matchingEquipmentForAutoSale(this.character, settings);
-    if (!candidates.length) return candidates;
-    const protectedItem = this.autoSaleProtection?.(this.character);
-    return protectedItem ? candidates.filter((item) => !protectedItem(item)) : candidates;
+    return this.filterSaleEquipment?.(candidates, (item) => item.id, true) ?? candidates;
   }
 
   autoSellAfterReward() {
@@ -861,7 +859,8 @@ export class GameState {
 
   autoSalePreview(override) {
     const settings = { ...autoSaleSettings(this.character.role, override), enabled: true };
-    const candidates = matchingEquipmentForAutoSale(this.character, settings);
+    const matches = matchingEquipmentForAutoSale(this.character, settings);
+    const candidates = this.filterSaleEquipment?.(matches, (item) => item.id) ?? matches;
     return {
       roleEquipIds: candidates.map((item) => item.id),
       count: candidates.length,
