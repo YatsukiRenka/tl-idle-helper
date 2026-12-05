@@ -37,12 +37,6 @@ import { TLPage } from './page.mjs';
       document.addEventListener('visibilitychange', () => {
         if (controller.enabled) controller.tick().catch(() => {});
       });
-      if (TLRuntime.features.towerRun) {
-        window.addEventListener('storage', (event) => {
-          const roleId = Number(controller.bridge.character()?.role?.id);
-          if (roleId && event.key === TLRuntime.taggedKey('towerStop', roleId)) controller.timer?.soon?.(0);
-        });
-      }
     },
     market(controller) { return new TLPage.MarketScore(controller); },
     page: TLPage.page,

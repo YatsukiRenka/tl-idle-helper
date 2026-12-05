@@ -58,17 +58,96 @@ import { TLRuntime } from '../core/runtime.mjs';
       }
       return false;
     }
+    const NATIVE_WRITE_TYPES = new Set([
+      'COMBAT_START', 'COMBAT_STOP', 'COMBAT_QUEUE_SKILL', 'ENTER_MAP', 'EQUIP_ITEM', 'SET_EQUIPMENT_LOCK',
+      'LEVEL_UP', 'UPDATE_SETTINGS', 'USE_ITEM', 'SHOP_BUY', 'SHOP_SELL', 'SHOP_SELL_BATCH',
+      'WAREHOUSE_DEPOSIT', 'WAREHOUSE_WITHDRAW', 'ARTIFACT_ADVANCE', 'CRAFT_EQUIP', 'SYNTHESIZE_COTTON',
+      'GEM_DRILL', 'GEM_INLAY', 'GEM_REMOVE', 'GEM_POLISH', 'GEM_TRANSFER', 'GEM_SYNTH',
+      'SMITHY_APPRAISAL', 'SMITHY_ENHANCE', 'SMITHY_ENHANCE_BATCH', 'SMITHY_INSCRIBE', 'SMITHY_FORGE',
+      'SMITHY_REPAIR_ARTIFACT', 'SMITHY_SMELT_START', 'SMITHY_SMELT_INVEST', 'SMITHY_SMELT_COMPLETE',
+      'YUCI_EXCHANGE', 'YANHOU_EXCHANGE', 'YANHOU_REROLL', 'YANHOU_BLOOD_JADE', 'CREDIT_WITHDRAW', 'CREDIT_REDEEM',
+      'WUSHUANG_CLAIM', 'ZL_CLAIM_TOKEN', 'ZL_ENTER', 'CAMP_ENTER', 'BEAR_ENTER',
+    ]);
+    const NATIVE_WRITE_ACTIONS = new Map([
+      ['ARENA_COMMAND', ['challenge', 'like', 'claim', 'surrender']],
+      ['PET_COMMAND', ['summon', 'feed', 'rename', 'lock', 'release', 'settings', 'appraise', 'root', 'book', 'rebirth',
+        'cast', 'potion', 'autoPotion', 'claimRewards', 'publishBreeding', 'updateBreeding', 'startBreeding', 'cancel', 'claim']],
+      ['TRIAL_COMMAND', ['claim', 'feed', 'washAttribute', 'washQuality', 'element', 'enter', 'autoContinue', 'surrender', 'inbox', 'exchange']],
+      ['RINGS_COMMAND', ['enter', 'surrender', 'inbox', 'exchange']],
+      ['QINHUANG_COMMAND', ['CREATE', 'JOIN', 'START', 'LEAVE']],
+      ['XIAOXIAO_COMMAND', ['create', 'join', 'leave', 'claim', 'exchange', 'learn', 'exchangeStudyFragment']],
+      ['MARKET_COMMAND', ['buy', 'legacyBuy', 'create', 'offer', 'accept', 'cancel', 'legacyCancel', 'withdraw', 'claim']],
+      ['ONLINE_LOTTERY_COMMAND', ['draw']],
+      ['WELFARE_LOTTERY_COMMAND', ['bet']],
+      ['MATERIAL_FAIR_COMMAND', ['gift', 'buff']],
+      ['MOUNT_COMMAND', ['buy', 'exchange', 'equip', 'unequip']],
+      ['FASHION_COMMAND', ['hairStyle', 'hairColor', 'buy', 'equip', 'unequip']],
+      ['GEM_WORKSHOP', ['melt', 'carve', 'separate']],
+      ['UPGRADE_SKILL', [undefined, 'upgrade', 'stance', 'rage']],
+    ]);
+    const NATIVE_COMBAT_WRITES = new Set(['COMBAT_START', 'COMBAT_STOP', 'COMBAT_QUEUE_SKILL']);
+    function nativeReplyMatches(write, packet) {
+      const { type, data } = packet, id = packet.requestId ?? data?.requestId ?? packet.ringsRequestId;
+      const idMatches = id != null && String(id) === write.id;
+      if (id != null && !idMatches) return false;
+      if (type === 'ERROR') return idMatches;
+      if (write.combat && (type === 'COMBAT_ERROR' || type === 'COMBAT_STATE')) {
+        const roleId = data?.roleId ?? data?.player?.roleId ?? packet.roleId, members = P.array(data?.partyMembers);
+        const mapId = data?.mapId ?? data?.combatProgress?.mapId ?? packet.mapId;
+        if (write.roleId && (roleId != null && P.num(roleId) !== write.roleId ||
+            members.length && !members.some(member => P.num(member?.roleId) === write.roleId)) ||
+            mapId != null && write.mapId && P.num(mapId) !== write.mapId) return false;
+        if (type === 'COMBAT_ERROR') return true;
+        if (packet.success === false || typeof data?.stage !== 'string') return false;
+        if (write.type === 'COMBAT_QUEUE_SKILL') return P.num(data.player?.queuedSkillId) === write.skillId;
+        return (data.stage === 'idle') === (write.type === 'COMBAT_STOP');
+      }
+      if (type !== write.reply || write.action != null && data?.action != null && data.action !== write.action) return false;
+      // Shared response types can also carry read results. An ID or the write's echoed action distinguishes them.
+      return idMatches || write.action == null || write.id == null && data?.action === write.action;
+    }
+    class NativeActions {
+      constructor(bridge) {
+        this.bridge = bridge;
+        this.pending = new Map();
+      }
+      clear() { this.pending.clear(); }
+      hasPending(now = Date.now()) {
+        for (const [key, write] of this.pending) if (write.until <= now) this.pending.delete(key);
+        return this.pending.size > 0;
+      }
+      sent({ type, payload, requestId }) {
+        const actions = NATIVE_WRITE_ACTIONS.get(type);
+        if (actions ? !actions.includes(payload?.action) : !NATIVE_WRITE_TYPES.has(type)) return;
+        const now = Date.now(), rawId = requestId ?? payload?.requestId, id = rawId == null ? null : String(rawId);
+        const combat = NATIVE_COMBAT_WRITES.has(type), role = combat ? this.bridge.character()?.role : null;
+        const reply = type === 'SHOP_SELL_BATCH' ? 'SHOP_SELL_RESPONSE' : type.replace(/_COMMAND$/, '') + '_RESPONSE';
+        // A retry with the same ID is the same transaction. Unkeyed writes each need their own reply.
+        this.hasPending(now);
+        this.pending.set(id == null ? Symbol() : type + ':' + id, { type, id, reply, combat, until: now + 10000,
+          action: actions && type !== 'GEM_WORKSHOP' && type !== 'UPGRADE_SKILL' ? payload.action : null,
+          roleId: P.num(role?.id), mapId: P.num(payload?.mapId ?? role?.mapId), skillId: P.num(payload?.skillId) });
+      }
+      received(packet) {
+        if (!this.hasPending()) return;
+        for (const [key, write] of this.pending) {
+          if (!nativeReplyMatches(write, packet)) continue;
+          this.pending.delete(key);
+          break;
+        }
+      }
+    }
     // The game page as the bridge reads it: the client's pinia stores and Vue components, and its own sockets.
     const page = {
       battleMenuToggle: true,
+      nativeActions: (bridge) => new NativeActions(bridge),
       hookSockets(bridge) {
         const Native = window.WebSocket;
         if (typeof Native !== 'function') throw new Error('浏览器没有 WebSocket');
         const send = Native.prototype.send;
         Native.prototype.send = function (...args) {
-          if (bridge.tryAdopt(this)) {
-            if (bridge.observeSend(args[0], this) === false) return false;
-          } else bridge.tryAdoptLane(this);
+          if (bridge.tryAdopt(this)) bridge.observeSend(args[0]);
+          else bridge.tryAdoptLane(this);
           return Reflect.apply(send, this, args);
         };
         window.WebSocket = new Proxy(Native, {
@@ -198,6 +277,8 @@ import { TLRuntime } from '../core/runtime.mjs';
         this.socket = socket;
         this.send = send;
         this.requests = new Map();
+        this.rewardPackets = new WeakMap();
+        this.rewardSettings = new WeakMap();
         this.sets = new Map();
         this.failures = new Map();
         this.prefix = 'tl-market-' + Math.random().toString(36).slice(2) + '-';
@@ -221,18 +302,70 @@ import { TLRuntime } from '../core/runtime.mjs';
               const deliver = (message) => Reflect.apply(handler, this, [message]);
               let message = event;
               try { message = pages.receive(event, deliver); } catch {}
-              if (typeof message?.data === 'string' && message.data.includes('"SHOP_SELL_RESPONSE"')) {
-                let packet;
-                try { packet = JSON.parse(message.data); } catch {}
-                if (packet?.type === 'SHOP_SELL_RESPONSE')
-                  return pages.bridge.trackCompactSale(packet, () => deliver(message));
+              const data = message?.data;
+              let packet = pages.parseReward(message);
+              if (packet === undefined && typeof data === 'string' && data.includes('"SHOP_SELL_RESPONSE"')) {
+                try { packet = JSON.parse(data); } catch {}
               }
+              if (packet?.type === 'SHOP_SELL_RESPONSE')
+                return pages.bridge.trackCompactSale(packet, () => deliver(message));
+              if (packet?.type === 'COMBAT_REWARD' && packet.success)
+                return pages.deliverReward(packet, () => deliver(message));
               if (message) return deliver(message);
             } : null;
             native?.set?.call(socket, wrapped);
           },
         });
         socket.onmessage = current;
+      }
+      parseReward(event) {
+        const data = event?.data;
+        if (typeof data !== 'string' || !data.includes('"COMBAT_REWARD"')) return;
+        // The native wrapper and the bridge listener may run in either order.
+        if (this.rewardPackets.has(event)) return this.rewardPackets.get(event);
+        let packet = null;
+        try { packet = JSON.parse(data); } catch {}
+        this.rewardPackets.set(event, packet);
+        if (packet?.type === 'COMBAT_REWARD') this.rewardSettings.set(packet, undefined);
+        return packet;
+      }
+      readRewardSettings(packet, character) {
+        const cached = this.rewardSettings.get(packet);
+        if (cached !== undefined || !this.rewardSettings.has(packet)) return cached;
+        const own = character?.role, snapshot = packet.data?.roleInfo?.role ? packet.data.roleInfo : packet.data;
+        const sent = snapshot?.role;
+        const applies = sent && (!own || sent.id === own.id) && !(snapshot.viewVersion < character?.viewVersion);
+        const settings = P.parse((applies ? sent : own)?.settings, {}) ?? {};
+        this.rewardSettings.set(packet, settings);
+        return settings;
+      }
+      deliverReward(packet, deliver) {
+        const controller = this.bridge.marketScore?.controller, character = this.bridge.character();
+        if (!controller || !character) return deliver();
+        const settings = this.readRewardSettings(packet, character)?.autoSell;
+        if (!settings?.enabled || !(settings.autoSellOnDrop === undefined || settings.autoSellOnDrop)) return deliver();
+
+        const store = raw(character), field = Object.getOwnPropertyDescriptor(store, 'equipments');
+        if (!field?.configurable || !field.writable) return deliver();
+        // The client updates the equipment ref before scanning it synchronously. Scope the filtered view to its
+        // reward handler so the native sale, count and proceeds all use the same candidates.
+        let equipment = field.value;
+        Object.defineProperty(store, 'equipments', {
+          configurable: true, enumerable: field.enumerable,
+          get() {
+            const items = equipment?.__v_isRef ? equipment.value : equipment;
+            const roleId = P.num(storeField(character, 'role')?.id);
+            if (!Array.isArray(items) || !roleId) return equipment;
+            if (controller.gearRoleId !== roleId) controller.ensureGearState?.(roleId);
+            const saved = P.loadoutProtection({ gearProfile: controller.gearProfile });
+            // Worn pieces still inform the client's upgrade comparisons.
+            const filtered = P.filterUnsavedGear(items, saved, item => item.isEquipped ? null : item.id);
+            return filtered.length === items.length ? equipment : filtered;
+          },
+          set(value) { equipment = value; },
+        });
+        try { return deliver(); }
+        finally { Object.defineProperty(store, 'equipments', { ...field, value: equipment }); }
       }
       observe(payload) {
         if (payload?.action !== 'list' || payload.mine || !['SALE', 'BARTER'].includes(payload.mode) ||
@@ -1673,19 +1806,6 @@ import { TLRuntime } from '../core/runtime.mjs';
         this.toast('装备已锁定，请先按住 Shift 左键点击装备解锁', 'warning');
         return true;
       }
-      towerProtectedEquipmentIds(character = this.bridge.character()) {
-        const protectedIds = this.controller.towerProtectedEquipmentIds?.({
-          role: character?.role,
-          equipments: character?.equipments,
-          warehouseEquips: character?.warehouseEquips,
-        });
-        return new Set(P.array(protectedIds).map(Number));
-      }
-      refuseTowerGear(equip) {
-        if (!TLRuntime.features.towerRun || !this.towerProtectedEquipmentIds().has(Number(equip?.id))) return false;
-        this.toast('浮屠原装备尚未恢复，不能出售或存入仓库', 'warning');
-        return true;
-      }
       bagEquipment() {
         return P.array(this.bridge.character()?.equipments).filter(e => e?.id != null && !e.isEquipped);
       }
@@ -1700,11 +1820,9 @@ import { TLRuntime } from '../core/runtime.mjs';
       }
       confirmSale(equip) {
         const character = this.bridge.character(), reasons = [];
-        if (this.refuseTowerGear(equip)) return false;
         this.controller.ensureGearState?.(P.num(character.role?.id));
         const state = { artifactSkills: Array.from(character.artifactSkillConfigs?.values() || []),
           gearProfile: this.controller.gearProfile };
-        if (TLRuntime.features.towerRun) state.towerProtectedEquipIds = [...this.towerProtectedEquipmentIds(character)];
         if (equip.gemSlots && equip.gemSlots !== '[]' && equip.gemSlots.length > 2) reasons.push('带宝石');
         if (equip.enhanceLevel > 0) reasons.push('强化 +' + equip.enhanceLevel);
         if (P.smeltProtected(equip, state) === '神器') reasons.push('神器');
@@ -1745,7 +1863,6 @@ import { TLRuntime } from '../core/runtime.mjs';
         const lookup = () => this.bridge.character()?.warehouseEquips?.find(e => e?.id === id);
         const equip = lookup();
         if (!equip?.equipTmpl) return false;
-        if (this.refuseTowerGear(equip)) return false;
         if (this.refuseLocked(equip)) return false;
         if (!(equip.equipTmpl.price > 0)) {
           this.toast('该装备无法出售', 'warning');
@@ -1756,7 +1873,6 @@ import { TLRuntime } from '../core/runtime.mjs';
         if (!this.saleActive()) return null;
         const current = lookup();
         if (!current) return false;
-        if (this.refuseTowerGear(current)) return false;
         if (this.refuseLocked(current)) return false;
         const oldIds = new Set(this.bagEquipment().map(e => e.id));
         const packet = await this.send(withdraw, { roleEquipId: id });
@@ -1771,7 +1887,6 @@ import { TLRuntime } from '../core/runtime.mjs';
         if (!this.saleActive()) return null;
         const item = this.bagEquipment().find(e => e.id === id);
         if (!item) return false;
-        if (this.refuseTowerGear(item)) return false;
         if (this.refuseLocked(item)) return false;
         const money = () => P.num(this.bridge.character()?.role?.money), before = money();
         const sale = await this.send('SHOP_SELL', { roleEquipId: id, count: 1 });
@@ -1785,11 +1900,6 @@ import { TLRuntime } from '../core/runtime.mjs';
       async send(type, payload) {
         let timer;
         this.pause(5000);
-        if (TLRuntime.features.towerRun && ['SHOP_SELL', 'WAREHOUSE_DEPOSIT'].includes(type) && payload?.roleEquipId != null &&
-            this.towerProtectedEquipmentIds().has(Number(payload.roleEquipId))) {
-          this.toast('浮屠原装备尚未恢复，不能出售或存入仓库', 'warning');
-          return false;
-        }
         try {
           const packet = await new Promise(resolve => {
             this.bridge.manualResponse = { type: type + '_RESPONSE', resolve };
@@ -1897,7 +2007,7 @@ import { TLRuntime } from '../core/runtime.mjs';
         const view = this.doc.defaultView || globalThis;
         picker.style.left = Math.max(0, Math.min(rect.left, view.innerWidth - 242)) + (view.scrollX || 0) + 'px';
         picker.style.top = Math.max(0, Math.min(rect.bottom, view.innerHeight - 322)) + (view.scrollY || 0) + 'px';
-        const state = c.bridge.state(), current = repair ? { selectedSection: this.repairSection(root, state) } : stores.get('gemInlay') || {};
+        const state = this.craftState(mode), current = repair ? { selectedSection: this.repairSection(root, state) } : stores.get('gemInlay') || {};
         const choices = P.slotChoices(mode, kind, state, c.prefs, current);
         const preferred = repair && kind === 'charm' && current.selectedSection ? P.num(current.selectedSection.itemId ?? current.selectedSection.itemTmpl?.id) + 6 : 0;
         for (const item of choices) picker.appendChild(this.choiceRow(item, mode, !!preferred && P.num(item.itemId ?? item.itemTmpl?.id) !== preferred));
@@ -1996,7 +2106,7 @@ import { TLRuntime } from '../core/runtime.mjs';
       click() {
         const c = this.controller, stores = c.bridge.stores(), interaction = stores.get('interaction');
         if (!interaction) return;
-        const current = stores.get('gemInlay') || {}, mode = interaction.mode, state = c.bridge.state();
+        const current = stores.get('gemInlay') || {}, mode = interaction.mode, state = this.craftState(mode);
         if (mode === 'GEM_SYNTH' && !current.selectedSynthGems?.length) {
           current.clearSynthGems?.();
           current.clearSynthCharm?.();
@@ -2008,6 +2118,12 @@ import { TLRuntime } from '../core/runtime.mjs';
         }
         for (const item of picks.items) if (interaction.handleItemClick(this.live(item)) === false) return;
         stores.get('ui')?.showMessage(picks.message, picks.items.length ? 'success' : 'warning');
+      }
+      craftState(mode) {
+        const c = this.controller, state = c.bridge.state();
+        if (mode !== 'SMITHY_SMELT' || !state) return state;
+        c.ensureGearState?.(P.num(state.role?.id));
+        return { ...state, gearProfile: c.gearProfile };
       }
       // bridge.state() holds copies; the game windows keep the store's own objects.
       live(item) {

@@ -335,12 +335,12 @@ export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onActio
     });
   }
 
-  function requestBatchSale(roleEquipIds, confirmation) {
+  function requestBatchSale(roleEquipIds, confirmation, autoSale = false) {
     if (!roleEquipIds.length) return onToast('请选择要出售的装备');
     const sellingRole = roleId;
     const sold = new Set(roleEquipIds);
     onAction({
-      name: 'sellBatch', args: { roleEquipIds }, ...confirmation,
+      name: 'sellBatch', args: { roleEquipIds, ...(autoSale && { autoSale }) }, ...confirmation,
       onSuccess: () => {
         if (!mounted.current || String(activeRoleId.current) !== String(sellingRole)) return;
         setMarked((current) => new Set([...current].filter((id) => !sold.has(id))));
@@ -382,7 +382,7 @@ export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onActio
     const proceeds = money(preview.proceeds);
     requestBatchSale(preview.roleEquipIds, {
       confirm: `确定要立即售卖背包中符合条件的 ${count} 件装备吗？预计可获得 ${proceeds}。`,
-      confirmTitle: '立即售卖确认' });
+      confirmTitle: '立即售卖确认' }, true);
   }
 
   function settingGroups() {
@@ -555,7 +555,8 @@ export function BagScreen({ model = {}, roleId, columns = 76, rows = 18, onActio
     }
     if (tab === 'settings' && button.key === 'i') {
       const args = { roleEquipIds: palettePreview.roleEquipIds || [] };
-      return { ...button, name: 'sellBatch', args, target: { autoSell: paletteSettings.autoSell || {}, ...args } };
+      return { ...button, name: 'sellBatch', args: { ...args, autoSale: true },
+        target: { autoSell: paletteSettings.autoSell || {}, ...args } };
     }
     if (button.key === 'Enter') {
       return { ...button, name: 'toggleDetail', args: { id: selected?.id ?? null },

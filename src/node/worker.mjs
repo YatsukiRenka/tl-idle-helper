@@ -17,6 +17,7 @@ import { isCliSettingEditable } from './config-settings.mjs';
 import { SETTING_CHOICES, SETTING_FIELDS } from '../core/settings.mjs';
 
 const { account, home, requireRegisteredAccount } = workerData;
+const TOWER_ACTIONS = new Set(['previewTower', 'startTower', 'stopTower']);
 let gameConnection;
 const accountCredentials = () => [account?.password, gameConnection?.sessionToken];
 const logCredentials = () => ({ values: accountCredentials(), mask: '[已隐藏]' });
@@ -343,17 +344,20 @@ async function runLocked() {
     host.session.setItem(`${TLRuntime.PREFIX}:role`, String(savedGameRoleId));
   TLRuntime.useHost(host);
   controller = new HeadlessController({ logStore });
-  state.autoSaleProtection = (character) => {
-    if (!character.role) return () => true;
+  state.filterSaleEquipment = (items, idOf, respectAutoLock = false) => {
+    if (!items.length) return items;
+    const character = state.character;
+    if (!character.role) return [];
     const roleId = TLPolicy.num(character.role.id);
     if (roleId && controller.gearRoleId !== roleId) controller.ensureGearState(roleId);
+    const gearProfile = controller.gearProfile;
+    const profileItems = TLPolicy.loadoutProtection({ gearProfile });
+    const unsaved = TLPolicy.filterUnsavedGear(items, profileItems, idOf);
+    if (!respectAutoLock || !controller.prefs.lock.enabled || !unsaved.length) return unsaved;
     const current = { ...character,
       artifactSkills: Array.from(character.artifactSkillConfigs?.values?.() || []),
-      gearProfile: controller.gearProfile };
-    const autoProtected = (item) => Boolean(TLPolicy.autoLockReason(item, current, controller.prefs, controller.ledger));
-    if (!TLRuntime.features.towerRun) return autoProtected;
-    const towerIds = controller.towerProtectedEquipmentSet(character);
-    return towerIds ? (item) => towerIds.has(TLPolicy.num(item?.id)) || autoProtected(item) : autoProtected;
+      gearProfile };
+    return unsaved.filter((item) => !TLPolicy.autoLockReason(item, current, controller.prefs, controller.ledger, profileItems));
   };
   const controllerTakeOff = controller.takeOff.bind(controller);
   controller.takeOff = async (...args) => {
@@ -404,7 +408,7 @@ async function runLocked() {
       if (monitorPersistence()) throw codedHostError('PERSISTENCE_BLOCKED', persistenceBlockedMessage);
       return await bridgeRequest(action, timeout, beforeSend);
     } catch (error) {
-      retainedLate = retainUntaggedTimeout(reservation, error);
+      retainedLate = !action.towerCommand && retainUntaggedTimeout(reservation, error);
       throw error;
     } finally {
       if (!retainedLate) reservation.release();
@@ -414,8 +418,8 @@ async function runLocked() {
   controller.bridge.request = requestWithReservation;
   const manual = new ManualActions({ state, connection, controller, storage, responseRegistry,
     timeout: workerData.manualTimeoutMs });
-  if (TLRuntime.features.towerRun)
-    controller.bridge.manualBusy = () => manual.active || manual.lateReservations.size > 0;
+  controller.bridge.isOnline = () => connection.state === 'online';
+  controller.bridge.isManualBusy = () => manual.active || manual.lateReservations.size > 0;
   const manualTasks = new Set();
   const viewTracker = createViewTracker();
   const autopilotView = createAutopilotView(controller, logStore, {
@@ -467,9 +471,9 @@ async function runLocked() {
     return send(type, payload);
   };
   const sendManual = controller.bridge.sendManual.bind(controller.bridge);
-  controller.bridge.sendManual = (type, payload) => {
+  controller.bridge.sendManual = (type, payload, towerRound = false) => {
     if (monitorPersistence() || connection.state !== 'online') return false;
-    if (type === 'COMBAT_QUEUE_SKILL' && Date.now() < Number(controller.manualUntil || 0)) return false;
+    if (!towerRound && type === 'COMBAT_QUEUE_SKILL' && Date.now() < Number(controller.manualUntil || 0)) return false;
     const sent = sendManual(type, payload);
     if (sent && type === 'COMBAT_QUEUE_SKILL')
       responseRegistry.trackGenericCommand(type, connection.timings?.stageResponseTimeout);
@@ -544,7 +548,7 @@ async function runLocked() {
     const sale = waiter?.responseType === 'SHOP_SELL_RESPONSE';
     const lateUntil = Number(waiter?.lateUntil);
     if (error?.code !== 'RESPONSE_TIMEOUT' || !waiter || waiter.answered ||
-        (waiter.requestId != null && !sale && !(TLRuntime.features.towerRun && waiter.towerRequest))) return false;
+        (waiter.requestId != null && !sale)) return false;
     if (!Number.isFinite(lateUntil) || lateUntil <= Date.now()) return false;
     const entry = reservation.entry;
     entry.waiter = waiter;
@@ -881,8 +885,8 @@ async function runLocked() {
     return value;
   }
 
-  function status() {
-    const role = state.character.role, { stage, player, party } = page.battle();
+  function status(includeTower = false) {
+    const role = state.character.role, battle = page.battle(), { stage, player, party } = battle;
     const recent = role && controller.statsRoleId === role.id ? controller.stats?.summary().recent : null;
     const hud = controller.hudStatus();
     return {
@@ -900,7 +904,7 @@ async function runLocked() {
       reloginAt: revocation?.retryAt ?? null,
       battle: { stage, party: party.length, hpPct: percent(player?.currentHp, player?.base?.hp),
         mpPct: percent(player?.currentMp, player?.base?.mp) },
-      ...(TLRuntime.features.towerRun && { tower: controller.towerStatus() }),
+      ...(includeTower && { tower: controller.towerStatus(battle, role) }),
       rates: hourlyRates(recent),
       version,
     };
@@ -933,7 +937,7 @@ async function runLocked() {
 
   function publishStatus() {
     resumeAfterPersistence();
-    const value = publicData(status()), serialized = JSON.stringify(value);
+    const value = publicData(status(true)), serialized = JSON.stringify(value);
     publishLogHistory(TLPolicy.num(value.role?.id));
     if (serialized === lastStatus) return;
     lastStatus = serialized;
@@ -1491,10 +1495,8 @@ async function runLocked() {
   }
 
   function configTransactionKeys() {
-    const keys = Array.from({ length: storage.length }, (_, index) => storage.key(index));
-    if (TLRuntime.features.towerRun) return keys;
-    return keys.filter((key) => !key?.startsWith(transferPrefix) ||
-      !/^(?:towerRun|towerStop|towerRecovery)(?::|$)/.test(key.slice(transferPrefix.length)));
+    return Array.from({ length: storage.length }, (_, index) => storage.key(index))
+      .filter((key) => !key?.startsWith(`${transferPrefix}towerRun:`));
   }
 
   function storageSnapshot() {
@@ -1672,7 +1674,7 @@ async function runLocked() {
           choices: args.choices, ...logs,
         });
       }
-      case 'status': return status();
+      case 'status': return status(true);
       case 'statistics': return controller.stats?.summary() ?? null;
       case 'inventory': return inventory();
       case 'getConfig': return controller.prefs;
@@ -1699,6 +1701,27 @@ async function runLocked() {
     }
   }
 
+  async function executeTowerAction(name, args) {
+    if (name === 'previewTower') {
+      const { ok, quote, reason } = await controller.previewTower();
+      if (!ok) return { ok, message: reason, data: null };
+      const lines = quote.resume || quote.restore ? [] : [
+        `第 ${quote.startFloor} 层进入`,
+        `门票 ${TLPolicy.coins(quote.fee)}`,
+        `铜钱 ${TLPolicy.coins(quote.money)} → ${TLPolicy.coins(quote.after)}`,
+        quote.gear,
+      ];
+      return { ok, message: '', data: { quote, lines } };
+    }
+    if (name === 'stopTower') {
+      const { ok, reason } = controller.stopTower();
+      return { ok, message: ok ? '已停止浮屠' : reason, data: null };
+    }
+    const { quote } = args;
+    const { ok, reason } = await controller.startTower(quote);
+    return { ok, message: ok ? (quote?.restore ? '正在换回原方案' : !quote || quote.resume ? '已继续浮屠' : '浮屠一轮已启动') : reason, data: null };
+  }
+
   parentPort.on('message', (request) => {
     if (request?.type === 'input') {
       // Legacy compatibility. Navigation and key presses do not yield the autopilot.
@@ -1723,19 +1746,13 @@ async function runLocked() {
     const { id, name, args = {} } = request;
     const reply = (ok, result) => parentPort.postMessage({ type: 'reply', id, ok,
       ...(ok ? { value: publicData(result) } : { error: messageOf(result) }) });
-    const towerAction = request.type === 'action' && (name === 'previewTower' || name === 'startTower' || name === 'stopTower');
-    if (towerAction && !TLRuntime.features.towerRun) {
-      reply(true, { ok: false, message: TLRuntime.TOWER_DISABLED_MESSAGE });
-      return;
-    }
     if (quitting || reloadRequested) {
       reply(false, '工作线程即将退出');
       return;
     }
     if (request.type === 'action') {
-      const operation = towerAction
-        ? Promise.resolve().then(() => name === 'previewTower' ? controller.previewTower()
-          : name === 'startTower' ? controller.startTower(args?.quote) : controller.stopTower())
+      const operation = TOWER_ACTIONS.has(name)
+        ? executeTowerAction(name, args ?? {})
         : manual.execute(name, args ?? {});
       const task = operation
         .then((value) => reply(true, value), (error) => reply(false, error))

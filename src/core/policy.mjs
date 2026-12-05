@@ -869,12 +869,12 @@
       if (e?.crafterName || num(e?.creatorId) > 0 || array(ledger?.keptEquipIds).includes(num(e?.id))) return '打造武器';
       return '';
     }
-    function autoLockReason(eq, s, prefs, ledger) {
+    function autoLockReason(eq, s, prefs, ledger, profileItems) {
       const lock = prefs?.lock;
       if (!lock?.enabled || !eq) return '';
       const id = num(eq.id), templateId = num(eq.tmplId || template(eq).id);
       if (lock.worn && eq.isEquipped) return '穿戴中';
-      if (lock.profiles && loadoutProtection(s).has(id)) return '装备方案保存';
+      if (lock.profiles && (profileItems ?? loadoutProtection(s)).has(id)) return '装备方案保存';
       if (lock.sets && setTemplateIds(s).has(templateId)) return '套装部件';
       if (lock.invested && (num(eq.enhanceLevel) > 0 || slots(eq).some((gemId) => gemId > 0) || eq.inscribed))
         return '强化、镶嵌宝石或刻铭';
@@ -955,9 +955,27 @@
       for (const name of PROFILE_IDS)
         for (const id of array(profile?.loadouts?.[name])) reasons.set(num(id), longLabel(name) + '的装备');
       for (const id of array(profile?.pending)) reasons.set(num(id), longLabel(profile.worn) + '的装备');
-      if (s.towerProtectedEquipIds?.length)
-        for (const id of array(s.towerProtectedEquipIds)) reasons.set(num(id), '浮屠原装备尚未恢复');
       return reasons;
+    }
+    function filterUnsavedGear(items, protectedIds, idOf) {
+      if (!protectedIds.size) return items;
+      return items.filter((item) => {
+        const id = idOf(item);
+        return id == null || !protectedIds.has(num(id));
+      });
+    }
+    function profileItemRefusal(a, s) {
+      const { type, payload = {} } = a;
+      let ids;
+      if (type === 'SHOP_SELL_BATCH') ids = array(payload.roleEquipIds);
+      else if ((type === 'SHOP_SELL' && payload.bagItemId == null) ||
+          type === 'WAREHOUSE_DEPOSIT' || type === 'SMITHY_SMELT_START')
+        ids = payload.roleEquipId == null ? [] : [payload.roleEquipId];
+      else if (type === 'MARKET_COMMAND' && ['create', 'offer'].includes(payload.action))
+        ids = array(payload.assets).filter((asset) => asset?.kind === 'EQUIP').map((asset) => asset.id);
+      if (!ids?.length) return '';
+      const protectedIds = loadoutProtection(s);
+      return ids.some((id) => protectedIds.has(num(id))) ? '方案装备已保留' : '';
     }
     function sellPlanFrom(s, prefs, ledger, now, onLocked) {
       const p = config(prefs), sell = [], keep = [],
@@ -1007,7 +1025,7 @@
         if (eq.isEquipped) continue;
         const t = eq.equipTmpl, id = num(eq.id), tid = num(eq.tmplId || t?.id);
         // The first matching protection explains why this bag item cannot be sold.
-        const reasonWithoutLock = autoLockReason(eq, s, p, ledger) || protection.get(id) || reserve.get(id) || (provisional ? '实战评分还没有数据，暂不出售'
+        const reasonWithoutLock = autoLockReason(eq, s, p, ledger, protection) || protection.get(id) || reserve.get(id) || (provisional ? '实战评分还没有数据，暂不出售'
           : protectedGear.has(id) ? '换装核对中或在换回名单'
           : eq.hiddenWeapon || num(t?.slotType) === 12 ? '暗器'
           : p.warehouse.enabled && warehouseEligible(eq, p, setIds, true) ? '符合存仓条件'
@@ -2201,15 +2219,9 @@
       const p = config(prefs), payload = a.payload || {},
         bagEquipment = (id) => array(s.equipments).find((e) => String(e.id) === String(id)),
         storedEquipment = (id) => array(s.warehouseEquips).find((e) => String(e.id) === String(id)),
-        reasons = [], towerIds = s?.towerProtectedEquipIds,
-        marketListing = a.type === 'MARKET_COMMAND' && ['create', 'offer'].includes(payload.action),
-        towerProtected = towerIds?.length && (a.type === 'WAREHOUSE_DEPOSIT' || a.type === 'SHOP_SELL' ||
-          a.type === 'SHOP_SELL_BATCH' || a.type === 'SMITHY_SMELT_START' || marketListing)
-          ? new Set(array(towerIds).map(num)) : null;
+        reasons = [];
       const add = (eq, reason, { allowAutoMove = false, protectAuto = false } = {}) => {
         if (!eq) return;
-        if (towerProtected?.has(num(eq.id)))
-          reasons.push('浮屠原装备尚未恢复，' + reason);
         const protectedByRule = protectAuto && autoLockReason(eq, s, p, ledger);
         if (protectedByRule) reasons.push('装备符合自动锁定条件：' + protectedByRule);
         else if (eq.isLocked && !(allowAutoMove && autoLockedByScript(eq, s)))
@@ -2233,7 +2245,7 @@
       if (['SMITHY_INSCRIBE', 'YANHOU_REROLL', 'YANHOU_BLOOD_JADE'].includes(a.type))
         add(bagEquipment(payload.roleEquipId), '不修改装备');
       if (a.type === 'ARTIFACT_ADVANCE') add(bagEquipment(payload.equipId), '不进阶', { protectAuto: true });
-      if (marketListing)
+      if (a.type === 'MARKET_COMMAND' && ['create', 'offer'].includes(payload.action))
         for (const asset of array(payload.assets))
           if (asset?.kind === 'EQUIP') add(bagEquipment(asset.id), '不上架', { protectAuto: true });
       return reasons.length ? { ok: false, reason: reasons[0] } : null;
@@ -2246,6 +2258,8 @@
       const equipment = (id) => array(s.equipments).find((e) => num(e.id) === num(id));
       const lockRefusal = equipmentLockRefusal(a, s, prefs, ledger);
       if (lockRefusal) return lockRefusal;
+      const profileRefusal = profileItemRefusal(a, s);
+      if (profileRefusal) return fail(profileRefusal);
       if (a.type.startsWith('GEM_')) {
         if (a.type === 'GEM_SYNTH') {
           const ids = payload.gemBagItemIds;
@@ -2361,12 +2375,6 @@
         )
           ? ok
           : fail('缺少该装备等级所需的可用强化精华');
-      }
-      if (a.type === 'WAREHOUSE_DEPOSIT' || a.type === 'SMITHY_SMELT_START' || a.type === 'SHOP_SELL_BATCH' ||
-          (a.type === 'SHOP_SELL' && payload.bagItemId == null)) {
-        const protectedIds = loadoutProtection(s);
-        if ([payload.roleEquipId, ...array(payload.roleEquipIds)].some((id) => protectedIds.has(num(id))))
-          return fail('方案装备已保留');
       }
       if (a.type === 'SMITHY_SMELT_START') {
         const eq = equipment(payload.roleEquipId);
@@ -2519,11 +2527,10 @@
       );
     }
     const RINGS_MAP_IDS = [20100, 20101, 20102];
-    const TOWER_MAP_ID = 20070, TOWER_TOWN_ID = 4;
     const ASSAULT_PROFILES = {
       rings: { label: '三环', longLabel: '攻坚方案·新三环', maps: RINGS_MAP_IDS, reference: ringsTargets,
         survival: (s) => s.profileStats?.rings?.survival, waiting: '三环：等待怪物数据（56 级开放）' },
-      tower: { label: '浮屠', longLabel: '攻坚方案·无相浮屠', maps: [TOWER_MAP_ID], reference: towerTargets,
+      tower: { label: '浮屠', longLabel: '攻坚方案·无相浮屠', maps: [20070], reference: towerTargets,
         survival: () => ({ weight: 1 }), waiting: '浮屠：等待试炼数据' },
     };
     const ASSAULT_IDS = Object.keys(ASSAULT_PROFILES), PROFILE_IDS = ['farm', ...ASSAULT_IDS];
@@ -2643,131 +2650,6 @@
         longLabel(profile) + '：' + (inBag ? '穿戴' : '取出') + '「' + template(eq).name + '」' +
           (off.unequipName ? '（换下「' + off.unequipName + '」）' : ''),
         'gear', { inBattle: true, profileSwitch: profile, ...off });
-    }
-    const towerInside = (s) => !!s?.trial?.run || num(s?.role?.mapId) === TOWER_MAP_ID;
-    const towerFeeKnown = (s) => s?.trial?.entryFee != null && Number.isSafeInteger(num(s.trial.entryFee, NaN)) && num(s.trial.entryFee) >= 0;
-    const TOWER_ACTIVITY_LABELS = { zl: '珍珑棋局', camp: '伪宋军', bear: '熊林' };
-    function towerActivityName(s, activity) {
-      const mapId = num(s?.role?.mapId), mapName =
-        String(roleMap(s)?.name || s?.role?.mapName || '').trim();
-      const value = typeof activity === 'string' ? activity : activity?.name;
-      const name = typeof value === 'string' ? value.trim() : '';
-      const activityName = TOWER_ACTIVITY_LABELS[name] || name;
-      if ([20050, 20051, 20052].includes(mapId)) return mapName || activityName;
-      if (activityName) return activityName;
-      if (activity && num(activity.mapId) === mapId && mapName) return mapName;
-      return '';
-    }
-    function towerExclusiveReason(s, { party, activity, arenaPending, invasionVisit } = {}) {
-      const mapId = num(s?.role?.mapId);
-      if (s?.rings?.run || RINGS_MAP_IDS.includes(mapId)) return '新三环进行中';
-      if (s?.arenaMatch?.active || arenaPending) return '比武进行中';
-      if (s?.qinhuang?.myParty) return '秦皇地宫队伍进行中，请先离队';
-      if (party || s?.party?.id || s?.partyId || s?.role?.partyId) return '队伍进行中，请先离队';
-      const mapName = towerActivityName(s, activity);
-      if (mapName) return mapName + '进行中';
-      const invasion = invasionVisit || s?.invasionVisit;
-      if ([20050, 20051, 20052].includes(mapId))
-        return num(invasion?.mapId) === mapId ? '宵小入侵进行中' : '活动战斗进行中';
-      if (invasion) return '宵小入侵进行中';
-      if (activity) return '活动进行中';
-      return '';
-    }
-    function towerStartReason(s, context = {}, checkFee = true) {
-      const { enabled, ready, active, manual } = context;
-      if (active) return '浮屠一轮正在进行';
-      if (enabled) return '托管运行中，暂停后可用';
-      if (!ready || !s?.role?.id) return '角色未在线或数据尚未加载';
-      if (num(s.role.level) < 50) return '等级不足 50';
-      const exclusive = towerExclusiveReason(s, context);
-      if (exclusive) return exclusive;
-      if (manual) return '有手动操作尚未完成';
-      if (checkFee && !towerInside(s) && towerFeeKnown(s) && num(s.role.money) < num(s.trial.entryFee))
-        return '铜钱不足（需 ' + coins(s.trial.entryFee) + '）';
-      return '';
-    }
-    const profilePieces = (s) => array(s?.equipments).filter((e) => e.isEquipped && num(template(e).slotType) !== 12);
-    const pieceIds = (pieces) => pieces.map((e) => num(e.id));
-    const canMoveProfilePiece = (e, s) => !e.isLocked || autoLockedByScript(e, s);
-    function towerLoadout(s, p, saved) {
-      const original = profilePieces(s), currentIds = pieceIds(original), bag = array(s.equipments);
-      const eligible = (e) => profileWearable(e, s, p) && num(template(e).slotType) > 0 && canMoveProfilePiece(e, s);
-      const pool = bag.filter(eligible).concat(p.gear.fromWarehouse
-        ? array(s.warehouseEquips).filter((e) => !e.isLocked && eligible(e)) : []);
-      let worn = original;
-      const presets = array(saved).map(num);
-      for (const id of presets) {
-        if (worn.some((e) => num(e.id) === id)) continue;
-        const eq = pool.find((e) => num(e.id) === id),
-          option = eq && gearOptions(eq, worn, s).find(({ replaced }) => !replaced || !presets.includes(num(replaced.id)));
-        if (option) worn = option.rest.concat(eq);
-      }
-      const usefulPreset = worn.some((eq) => presets.includes(num(eq.id)));
-      const view = profileView(s, p, 'tower'), ctx = !usefulPreset && assaultAvailable(s, p, 'tower') && combatContext(view.state, view.prefs);
-      if (ctx) {
-        const candidates = pool.filter((e) => !e.isEquipped);
-        for (let step = 0; step < 15 && candidates.length; step++) {
-          const base = combatValue(equipmentValues(worn, view.state, ctx), ctx);
-          let best = null, score = base;
-          for (const eq of candidates) {
-            if (worn.includes(eq)) continue;
-            for (const { rest } of gearOptions(eq, worn, s)) {
-              const next = rest.concat(eq), nextScore = combatValue(equipmentValues(next, view.state, ctx), ctx);
-              if (nextScore > score && (base <= 0 || nextScore >= base * (1 + p.gear.minGainPercent / 100))) {
-                best = next;
-                score = nextScore;
-              }
-            }
-          }
-          if (!best) break;
-          worn = best;
-        }
-      }
-      const ids = pieceIds(worn);
-      return { ids, changes: ids.filter((id) => !currentIds.includes(id)).length,
-        available: usefulPreset || !!ctx, partial: presets.some((id) => !ids.includes(id)) };
-    }
-    function towerGearMove(s, p, desired, profile, restore, unidentified = []) {
-      if (towerInside(s)) return { move: null, partial: false };
-      const bag = array(s.equipments), worn = profilePieces(s), wanted = desired.map(num);
-      const missing = wanted.filter((id) => !worn.some((e) => num(e.id) === id));
-      const bagFull = restore && bag.filter(e => !e.isEquipped).length >=
-        num(s.inventoryCapacity?.equip ?? DEFAULT_INVENTORY_CAPACITY);
-      let blocker = '';
-      for (const id of missing) {
-        if (unidentified.includes(id)) continue;
-        const inBag = bag.find((e) => num(e.id) === id),
-          eq = inBag || ((restore || p.gear.fromWarehouse) && array(s.warehouseEquips).find((e) => num(e.id) === id));
-        if (!eq) continue;
-        if (!canMoveProfilePiece(eq, s) || !inBag && eq.isLocked) {
-          blocker ||= '原装备「' + (template(eq).name || id) + '」被手动锁定，解锁后自动换回';
-          continue;
-        }
-        if (!profileWearable(eq, s, p)) continue;
-        const option = gearOptions(eq, worn, s).find(({ replaced }) => !replaced || !wanted.includes(num(replaced.id)));
-        if (!option) continue;
-        const move = profileWearAction(s, eq, inBag, profile, option.replaced);
-        if (!bagFull || inBag && !move.unequipFirst) return { move, partial: false };
-        blocker ||= '装备背包已满，腾出空位后自动换回';
-      }
-      const extras = worn.filter((e) => !wanted.includes(num(e.id)));
-      if (restore && !missing.length) {
-        const extra = extras.find((e) => canMoveProfilePiece(e, s));
-        if (extra && !bagFull) return { move: action('EQUIP_ITEM', { roleEquipId: num(extra.id) },
-          '换下「' + template(extra).name + '」', 'gear', { towerTakeOff: true }), partial: false };
-        if (extra) blocker ||= '装备背包已满，腾出空位后自动换回';
-      }
-      return { move: null, partial: !!(missing.length || unidentified.length || restore && extras.length),
-        ...(restore && blocker && { blocker }) };
-    }
-    function towerSettlementText(run, settlement) {
-      const start = num(settlement?.startFloor, run.startFloor), floor = num(settlement?.deathFloor) || run.floor || start,
-        cleared = num(settlement?.cleared, run.cleared || 0);
-      const sand = num(settlement?.normalSand) + num(settlement?.historySand) + num(settlement?.firstSand),
-        jade = num(settlement?.normalJade) + num(settlement?.firstJade) + num(settlement?.weeklyJade);
-      return `浮屠结束：第 ${start} 层进入，止于第 ${floor} 层，通关 ${cleared} 层；` +
-        (settlement ? `寒铁砂 ${sand}，百淬神玉 ${jade}` : '未收到结算奖励数据') +
-        (settlement?.refunded ? '；门票已退回' : '');
     }
     function ringPotion(s, attr, missing, prefix) {
       if (!(missing > 0)) return null;
@@ -5502,7 +5384,14 @@
       }
       if (mode === 'SMITHY_APPRAISAL') return result([eqs.filter((e) => [1, 12].includes(num(template(e).slotType)) && num(template(e).reqLevel) >= 50 && !e.isAppraisal).sort((a, b) => Number(!!b.isEquipped) - Number(!!a.isEquipped))[0]], '没有未鉴定的50级以上武器');
       if (mode === 'SMITHY_REINFORCE') return result([equipped.filter((e) => !isFashion(e) && num(e.enhanceLevel) < 9 && (num(template(e).reqLevel) < 40 ? find(5050) : find(5051, 5079))).sort((a, b) => num(a.enhanceLevel) - num(b.enhanceLevel))[0]]);
-      if (mode === 'SMITHY_SMELT') return result([eqs.filter((e) => !e.isEquipped && num(template(e).slotType) === 1 && num(template(e).reqLevel) >= 50 && doublePerfect(e) && !smeltProtected(e, s)).sort((a, b) => num(template(a).reqLevel) - num(template(b).reqLevel))[0]], '没有可冶炼的完美资质武器（已穿戴的不会自动放入）');
+      if (mode === 'SMITHY_SMELT') {
+        const protectedIds = loadoutProtection(s);
+        return result([eqs.filter((e) => !e.isEquipped && !protectedIds.has(num(e.id)) &&
+          num(template(e).slotType) === 1 && num(template(e).reqLevel) >= 50 &&
+          doublePerfect(e) && !smeltProtected(e, s))
+          .sort((a, b) => num(template(a).reqLevel) - num(template(b).reqLevel))[0]],
+        '没有可冶炼的完美资质武器（已穿戴的不会自动放入）');
+      }
       if (mode === 'SMITHY_REPAIR') {
         const complete = (b) => num(stats(b.extraData).repairs) >= 5;
         const section = bags.filter((b) => id(b) >= 5032 && id(b) <= 5037 && (complete(b) || find(id(b) + 6))).sort((a, b) => id(b) - id(a))[0];
@@ -5560,7 +5449,12 @@
       if (kind !== 'any') return [];
       if (mode === 'SMITHY_APPRAISAL') return eqs.filter((e) => [1, 12].includes(num(template(e).slotType)) && num(template(e).reqLevel) >= 50).sort((a, b) => Number(!!a.isAppraisal) - Number(!!b.isAppraisal) || worn(a, b));
       if (mode === 'SMITHY_REINFORCE') return eqs.filter((e) => !isFashion(e) && num(e.enhanceLevel) < 9).sort((a, b) => worn(a, b) || num(a.enhanceLevel) - num(b.enhanceLevel));
-      if (mode === 'SMITHY_SMELT') return eqs.filter((e) => num(template(e).slotType) === 1 && num(template(e).reqLevel) >= 50 && doublePerfect(e)).sort((a, b) => -worn(a, b) || num(template(a).reqLevel) - num(template(b).reqLevel));
+      if (mode === 'SMITHY_SMELT') {
+        const protectedIds = loadoutProtection(s);
+        return eqs.filter((e) => !protectedIds.has(num(e.id)) && num(template(e).slotType) === 1 &&
+          num(template(e).reqLevel) >= 50 && doublePerfect(e))
+          .sort((a, b) => -worn(a, b) || num(template(a).reqLevel) - num(template(b).reqLevel));
+      }
       if (mode === 'SMITHY_REPAIR') return bags.filter((b) => id(b) >= 5032 && id(b) <= 5043).sort((a, b) => id(b) - id(a));
       if (mode === 'SMITHY_FORGE') return bags.filter((b) => id(b) >= 5044 && id(b) <= 5049);
       if (mode === 'TAILOR_ADD_MATERIAL') return bags.filter((b) => id(b) >= 5008 && id(b) <= 5015 || id(b) >= 5017 && id(b) <= 5024).sort((a, b) => (id(b) >= 5017 ? id(b) - 5017 : id(b) - 5008) - (id(a) >= 5017 ? id(a) - 5017 : id(a) - 5008) || bound(a, b));
@@ -5731,8 +5625,6 @@
       roleMap,
       townFor,
       RINGS_MAP_IDS, ASSAULT_PROFILES, ASSAULT_IDS, PROFILE_IDS, longLabel, mapProfile, keptFloors,
-      TOWER_MAP_ID, TOWER_TOWN_ID, towerInside, towerFeeKnown, towerStartReason, towerExclusiveReason, towerLoadout, towerGearMove,
-      towerSettlementText, profilePieces, pieceIds,
       assaultTargets, assaultWeight, assaultAvailable, profileView, gearProfileTarget,
       combatSignature, profileLabel, profileLocked, profileWearable, gearChange, RING_NAMES, ringStage, ringsStatus, ringsPlan, ringsPrepare,
       invasionPlan, invasionDaily, invasionStatus, petOwnerBuffs,
@@ -5746,7 +5638,8 @@
       statsNumber, coins, statsCoins,
       doubleExpUntil,
       potionEffect,
-      sortDepositPlan, warehouseItemPlans, withdrawBagShortfall, bagCellItem, bagTabItems, warehouseTabItems, warehouseKeys, keysMatch, shortcutConflicts, loadoutProtection,
+      sortDepositPlan, warehouseItemPlans, withdrawBagShortfall, bagCellItem, bagTabItems, warehouseTabItems, warehouseKeys, keysMatch, shortcutConflicts,
+      loadoutProtection, filterUnsavedGear,
       potionChoices,
       potionSettings,
       potionPick,

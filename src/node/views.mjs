@@ -521,7 +521,6 @@ function modelBattle(context) {
     partySize: frame?.partyMembers?.length || (role ? 1 : 0),
     battleSeconds: Math.max(0, battleSeconds),
     rates: status?.rates ?? null,
-    ...(TLRuntime.features.towerRun && status?.tower && { tower: status.tower }),
     player: {
       id: role?.id ?? null,
       name: role?.nickname || player?.name || '',

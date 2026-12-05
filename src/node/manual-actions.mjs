@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto';
 import { TLPolicy } from '../core/policy.mjs';
-import { TLRuntime } from '../core/runtime.mjs';
 import { legacySkillCost, legacySkillCanUpgrade } from './skill-cost.mjs';
 import { levelUpThreshold } from './leveling.mjs';
 
@@ -404,8 +403,10 @@ function actionPlan(name, args, state, connection, now, storage) {
         data: { count, price: price * count } };
     }
     case 'sellBatch': {
-      const ids = Array.isArray(args.roleEquipIds) ? args.roleEquipIds : [];
-      if (!ids.length) return { error: '请选择要出售的装备' };
+      const selected = Array.isArray(args.roleEquipIds) ? args.roleEquipIds : [];
+      if (!selected.length) return { error: '请选择要出售的装备' };
+      const ids = args.autoSale === true ? state.filterSaleEquipment?.(selected, (id) => id) ?? selected : selected;
+      if (!ids.length) return { error: '方案装备已保留，没有可出售的装备' };
       const equipments = ids.map((id) => rowById(state.character.equipments, id));
       if (equipments.some((item) => !item)) return { error: '批量出售仅支持出售装备' };
       if (equipments.some((item) => item.isLocked))
@@ -882,25 +883,6 @@ export class ManualActions {
     this.controller.manualUntil = Math.max(Number(this.controller.manualUntil || 0), until);
   }
 
-  towerActionRefusal(name, args) {
-    if (!TLRuntime.features.towerRun) return '';
-    const role = this.state.character?.role;
-    if (['equip', 'takeOff', 'setEquipmentLock'].includes(name) &&
-        TLPolicy.towerInside({ role, trial: this.controller?.bridge?.cache?.trial?.trial }))
-      return '浮屠中不能更换装备';
-
-    const itemIds = (name === 'sellItem' || name === 'deposit') && args.kind === 'gear'
-      ? [args.id]
-      : name === 'sellBatch' ? TLPolicy.array(args.roleEquipIds) : [];
-    if (!itemIds.length) return '';
-    const current = { role, equipments: this.state.character?.equipments,
-      warehouseEquips: this.state.character?.warehouseEquips };
-    const protectedIds = this.controller?.towerProtectedEquipmentSet?.(current);
-    return protectedIds && itemIds.some(id => protectedIds.has(TLPolicy.num(id)))
-      ? '浮屠原装备尚未恢复，不能出售或存入仓库'
-      : '';
-  }
-
   async execute(name, args = {}) {
     const gameAction = GAME_ACTIONS.has(name);
     const label = actionLabel(name, args, this.state);
@@ -921,16 +903,11 @@ export class ManualActions {
           ownsQinhuangPending = true;
         }
         if (this.closed) throw new Error('手动操作已关闭');
-        const towerRefusal = this.towerActionRefusal(name, args);
-        if (towerRefusal) {
-          result = { ok: false, message: towerRefusal, data: null };
-        } else if (!(await this.waitForAutopilotStep())) {
+        if (!(await this.waitForAutopilotStep())) {
           result = { ok: false, message: '托管正在执行操作，请稍候', data: null };
         } else {
           const plan = actionPlan(name, args, this.state, this.connection, this.now(), this.storage);
-          const refusal = this.towerActionRefusal(name, args);
-          if (refusal) result = { ok: false, message: refusal, data: null };
-          else if (plan.error) result = { ok: false, message: plan.error, data: null };
+          if (plan.error) result = { ok: false, message: plan.error, data: null };
           else if (plan.sequence) result = await this.goToMap(plan.mapId);
           else if (plan.local) result = { ok: true, message: plan.sent, data: plan.data ?? null };
           else result = await this.runPlan(plan, name, args);
@@ -996,6 +973,7 @@ export class ManualActions {
       },
     };
   }
+
   removeIdleWaiter(waiter) {
     clearTimeout(waiter.timer);
     this.idleWaiters?.delete(waiter);
@@ -1026,8 +1004,6 @@ export class ManualActions {
       if (!(await this.waitForAutopilotStep()))
         return { ok: false, message: '托管正在执行操作，请稍候', data: null };
       plan = actionPlan(name, args, this.state, this.connection, this.now(), this.storage);
-      const refusal = this.towerActionRefusal(name, args);
-      if (refusal) return { ok: false, message: refusal, data: null };
       if (plan.error) return { ok: false, message: plan.error, data: null };
       if (plan.responseType) return this.runPlan(plan, name, args);
       if (plan.type === 'COMBAT_START' && this.controller?.bridge?.sendBattleStart) {
@@ -1053,8 +1029,6 @@ export class ManualActions {
       if (!(await this.waitForAutopilotStep()))
         return { ok: false, message: '托管正在执行操作，请稍候', data: null };
       plan = actionPlan(name, args, this.state, this.connection, this.now(), this.storage);
-      const refusal = this.towerActionRefusal(name, args);
-      if (refusal) return { ok: false, message: refusal, data: null };
       if (plan.error) return { ok: false, message: plan.error, data: null };
       if (!plan.responseType || plan.responseType !== reservation.entry.responseType) {
         reservation.release();

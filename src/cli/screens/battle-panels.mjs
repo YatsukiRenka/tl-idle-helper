@@ -1,7 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Box, Text } from 'ink';
 import htm from 'htm';
-import { TLRuntime } from '../../core/runtime.mjs';
 import { useScreenInput } from '../ui.mjs';
 import { formatLargeNumber, truncateDisplay, wrapDisplay } from '../ui-format.mjs';
 import { MouseTarget, Panel, Selectable, SubTabs, listMove, useActionBarDividers, useFocusZone, useListWindow,
@@ -186,14 +185,13 @@ export function BattleScreen({ model = {}, status = {}, onAction = () => {}, onP
   const monsters = model.monsters || [];
   const buffs = model.buffs || [];
   const active = Boolean(model.stage && model.stage !== 'idle');
-  const tower = TLRuntime.features.towerRun ? model.tower || status?.tower || {} : null;
-  const towerActive = Boolean(tower?.active), towerResume = tower?.canResume === true;
-  const towerStop = towerActive && !towerResume && tower.canAdopt !== true;
-  const towerLine = towerActive ? tower.text ||
-    `浮屠：第 ${tower.floor ?? '—'} 层 · 已通 ${tower.cleared ?? 0} 层 · 预约技能中` : '';
-  const towerLines = towerLine ? wrapDisplay(towerLine, columns - 2) : [];
+  const tower = status?.tower;
+  const towerResume = tower?.canResume === true;
+  const towerStop = tower?.canStop === true;
+  const towerLines = tower?.active && tower.text ? wrapDisplay(tower.text, columns - 2) : [];
   const battleHeaderRows = 2 + towerLines.length;
-  const towerPreviewPending = useRef(false);
+  const towerPreviewPending = useRef(null);
+  useEffect(() => () => { towerPreviewPending.current = null; }, []);
   const context = `${model.map?.name || '未选择地图'} · ${active ? '战斗中' : '空闲'}`;
   const compact = rows <= 12;
   const [skillIndex, setSkillIndex] = useScreenCursor('battle-skill', 0);
@@ -219,51 +217,39 @@ export function BattleScreen({ model = {}, status = {}, onAction = () => {}, onP
     ? { parent: 'battle' } : { parent: 'battle', mapId: qinhuangMapId(model.map?.id) });
   const runTower = async () => {
     if (towerStop) {
-      onAction({ name: 'stopTower', args: {} });
+      onAction({ name: 'stopTower', args: {}, roleId });
       return;
     }
     if (towerPreviewPending.current) return;
-    towerPreviewPending.current = true;
+    const previewRequest = {};
+    towerPreviewPending.current = previewRequest;
     try {
       const preview = await onPreview('previewTower', {});
-      if (preview?.ok === false) {
-        onToast(preview.message || tower.reason || '浮屠状态不可用', 'warning');
+      if (towerPreviewPending.current !== previewRequest) return;
+      const { quote, lines } = preview?.data ?? {};
+      if (!preview?.ok || !quote) {
+        onToast(preview?.message || '浮屠状态已变化，请重试', 'warning');
         return;
       }
-      const data = preview?.data;
-      if (!data?.quote) {
-        onToast(preview?.message || '浮屠方案信息不完整', 'warning');
-        return;
-      }
-      if (towerResume !== (data.quote.resume === true)) {
-        onToast('浮屠状态已变化，请重新确认', 'warning');
-        return;
-      }
-      if (towerResume) {
-        onAction({ name: 'startTower', args: { quote: data.quote }, roleId });
-        return;
-      }
-      const details = Array.isArray(data.lines) ? data.lines.filter(Boolean).join('\n') : '';
-      onAction({ name: 'startTower', args: { quote: data.quote }, confirmTitle: '确认浮屠一轮',
-        confirm: details || '确认开始浮屠一轮？' });
+      const recovery = quote.resume ? '继续浮屠' : quote.restore ? '换回原方案' : '';
+      onAction({ name: 'startTower', args: { quote }, roleId, confirmTitle: recovery || '确认浮屠一轮',
+        confirm: recovery ? `确认${recovery}？` : lines?.join('\n') || '确认开始浮屠一轮？' });
     } catch (error) {
-      onToast(error?.message || '浮屠预览失败', 'warning');
+      if (towerPreviewPending.current === previewRequest)
+        onToast(error?.message || '浮屠预览失败', 'warning');
     } finally {
-      towerPreviewPending.current = false;
+      if (towerPreviewPending.current === previewRequest) towerPreviewPending.current = null;
     }
   };
-  const towerReason = tower && (towerResume ? (tower.canStart ? '' : tower.reason || '当前无法继续浮屠') : towerStop
-    ? (tower.canStop === false ? tower.reason || '当前无法停止浮屠' : '')
-    : status?.enabled === true ? '托管运行中，暂停后可用'
-      : (tower.canStart ? '' : tower.reason || '浮屠状态未加载'));
+  const towerAvailable = towerStop || tower?.canStart;
+  const towerReason = towerAvailable ? '' : tower?.reason || '当前无法操作浮屠';
   const actions = [
     { key: 'b', label: active ? '停止战斗' : '开始战斗', reason: active ? stopReason : startReason,
       target: [model.map?.id ?? null, active],
       run: () => onAction({ name: active ? 'stopBattle' : 'startBattle', args: {} }) },
     { key: 'm', label: '地图', target: model.map?.id ?? null, run: () => navigate('maps') },
     { key: 'p', label: '秦皇队伍', target: model.map?.id ?? null, run: () => navigate('party') },
-    ...(tower ? [{ key: 't', label: towerResume ? '继续浮屠' : towerStop ? '停止浮屠' : '浮屠一轮', reason: towerReason,
-      target: [tower.active, tower.phase, tower.floor, tower.cleared, tower.canStart, tower.canStop, tower.canResume, tower.canAdopt],
+    ...(tower ? [{ key: 't', label: towerStop ? '停止浮屠' : towerResume ? '继续浮屠' : '浮屠一轮', reason: towerReason,
       run: runTower }] : []),
     { key: '1-9', label: '预约技能', reason: skills.length ? '' : '没有可用技能',
       target: selectedSkillNow()?.id ?? null,
