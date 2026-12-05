@@ -8650,6 +8650,7 @@ function formatSettingPath(path) {
         this.deaths = [];
         this.penalty = 0;
         this.lastDeathKey = '';
+        this.deathSettled = false;
         this.lastLocal = 0;
         this.idleSince = 0;
         this.lastSettings = 0;
@@ -11591,10 +11592,12 @@ function formatSettingPath(path) {
           this.paint();
           return;
         }
-        if (
-          runtime.player?.isDead ||
-          (runtime.player && P.num(runtime.player.currentHp) <= 0 && runtime.stage !== 'idle')
-        ) {
+        const dead = runtime.player?.isDead ||
+          (runtime.player && P.num(runtime.player.currentHp) <= 0 && runtime.stage !== 'idle');
+        // The server can keep isDead on its idle frame after a death; only the next battle clears it.
+        if (runtime.stage !== 'idle' || runtime.player && !dead) this.deathSettled = false;
+        else if (dead && P.num(map?.mapType) === 1) this.deathSettled = true;
+        if (dead && !this.deathSettled) {
           if (actionBlocked) return;
           const key =
             this.roleId +
@@ -11637,6 +11640,7 @@ function formatSettingPath(path) {
               expCost: 0,
               key: 'return-town',
             });
+          if (town && runtime.stage === 'idle') this.deathSettled = true;
           this.lastLocal = now;
           return;
         }
