@@ -84,8 +84,7 @@
     const IGNORE_RESISTANCE_WEIGHTS = { iceIgnoreDef: 'iceAtk', fireIgnoreDef: 'fireAtk',
       poisonIgnoreDef: 'poisonAtk', holyIgnoreDef: 'holyAtk' };
     const STAT_KEYS = [...Object.keys(WEIGHTS), ...Object.keys(IGNORE_RESISTANCE_WEIGHTS)];
-    const ENHANCE = [0, 10, 20, 30, 45, 65, 90, 120, 155, 195],
-      ENHANCE_RATE = [0, 100, 90, 90, 80, 65, 50, 35, 25, 15];
+    const ENHANCE = [0, 10, 20, 30, 45, 65, 90, 120, 155, 195];
     const GEM_TYPES = {
       attack: ['希望宝石', '智慧宝石', '玄微宝石', '幻冥宝石'],
       defense: ['生命宝石', '魅力宝石', '命运宝石', '天机宝石'],
@@ -102,8 +101,6 @@
       trial: 'npc_xuefei',
       gem: 'npc_gem_merchant',
       smithy: 'npc_smithy',
-      tailor: 'npc_tailor',
-      exchange: 'npc_yuci_exchange',
       zl: 'npc_zenlong',
       camp: 'npc_xiaowei',
       wushuang: 'npc_wushuang',
@@ -111,14 +108,6 @@
       cottonFair: 'npc_cotton_immortal',
       mithrilFair: 'npc_mithril_immortal',
     };
-    // Native TailorShop/YuciExchangeDialog recipes, verified in the post-migration frontend.
-    const TAILOR_DEFENSE = [
-      10115005, 10210011, 10210012, 10210031, 10210032, 10210051, 10210052, 10211011, 10211012,
-      10211031, 10211032, 10211051, 10211052, 10212011, 10212012, 10212031, 10212032, 10212051,
-      10212052, 10214011, 10214012, 10221006, 10221016, 10413071,
-    ];
-    const TAILOR_JEWELRY = [10222006, 10222016, 10223006, 10223016, 10420069];
-    const EXCHANGE_SETS = ['御赐精纺套', '御赐熟铜套', '御赐精钢套', '御赐黄金套', '御赐混沌套'];
     const DEFAULTS = {
       version: 2,
       roleConfig: 'shared',
@@ -135,7 +124,6 @@
         expReserve: 0,
         moneyPerDay: 100000,
         skillExpPerDay: 1000000,
-        smeltExpPerDay: 1000000,
       },
       battle: { enabled: true, mapId: 0, levelOffset: 5, smart: false, smartGoal: 'exp', smartMaps: 4,
         smartMinutes: 10, smartHours: 6, recoverDeath: true, deathDowngrade: true, maxDeathsPerHour: 3,
@@ -220,30 +208,7 @@
         minSynthSuccess: 80,
         maxPerDay: 20,
       },
-      smithy: {
-        enabled: true,
-        fromWarehouse: false,
-        appraisal: true,
-        enhance: true,
-        targetEnhance: 3,
-        minEnhanceSuccess: 90,
-        smelt: true,
-        allowSmeltEquipped: false,
-        investChunk: 5000000,
-        repair: true,
-        forge: true,
-        artifactIds: [],
-        maxPerDay: 12,
-      },
-      craft: {
-        enabled: true,
-        fromWarehouse: false,
-        tailor: true,
-        exchange: true,
-        targetIds: [],
-        minGainPercent: 3,
-        maxPerDay: 3,
-      },
+      smithy: { appraisal: true },
       lock: {
         enabled: false,
         worn: true,
@@ -327,9 +292,12 @@
       if (!transferObject(value)) return false;
       return Object.entries(value).some(([key, setting]) => {
         if (defaults === DEFAULTS && (key === 'version' || key === 'roleConfig')) return false;
+        if (defaults === DEFAULTS.smithy && key === 'enabled') return typeof setting === 'boolean';
         const field = defaults === DEFAULTS.budget && key === 'expPerDay' ? 'skillExpPerDay' : key;
-        if (!Object.hasOwn(defaults, field)) return false;
-        const current = defaults[field];
+        // Accept old imports even if this is their only setting. Config normalization drops it.
+        const retiredSmeltBudget = defaults === DEFAULTS.budget && key === 'smeltExpPerDay';
+        if (!retiredSmeltBudget && !Object.hasOwn(defaults, field)) return false;
+        const current = retiredSmeltBudget ? 0 : defaults[field];
         if (transferObject(current)) return hasConfigSettings(setting, current);
         if (Array.isArray(current)) return Array.isArray(setting);
         if (typeof current === 'number') return (typeof setting === 'number' || typeof setting === 'string' && setting.trim()) &&
@@ -715,14 +683,12 @@
         sell: tradeRuleList(value?.sell, 'sell'), buy: tradeRuleList(value?.buy, 'buy') };
     }
     function config(value) {
-      if (value?.budget && Object.hasOwn(value.budget, 'expPerDay')) {
-        const budget = { ...value.budget };
-        for (const key of ['skillExpPerDay', 'smeltExpPerDay'])
-          if (!Object.hasOwn(budget, key)) budget[key] = budget.expPerDay;
-        value = { ...value, budget };
-      }
+      const budget = value?.budget;
+      if (budget && Object.hasOwn(budget, 'expPerDay') && !Object.hasOwn(budget, 'skillExpPerDay'))
+        value = { ...value, budget: { ...budget, skillExpPerDay: budget.expPerDay } };
       const p = merge(DEFAULTS, value);
       p.trade = tradeConfig(value?.trade);
+      p.smithy.appraisal = value?.smithy?.enabled !== false && value?.smithy?.appraisal !== false;
       for (const key of ['depositKeys', 'sellKeys'])
         if (!warehouseKeys.includes(p.convenience[key])) p.convenience[key] = DEFAULTS.convenience[key];
       p.version = 2;
@@ -788,8 +754,6 @@
       const lockMinQuality = Number(p.lock.minQuality);
       p.lock.minQuality = p.lock.minQuality === 'off' || !Number.isFinite(lockMinQuality) || lockMinQuality < 1
         ? 'off' : Math.min(5, Math.max(1, Math.floor(lockMinQuality)));
-      p.smithy.investChunk = Math.max(1000000, integer(p.smithy.investChunk));
-      p.smithy.targetEnhance = Math.min(9, integer(p.smithy.targetEnhance, 3));
       p.potions.hpThreshold = Math.max(10, Math.min(80, integer(p.potions.hpThreshold, 50)));
       p.potions.mpThreshold = Math.max(10, Math.min(80, integer(p.potions.mpThreshold, 50)));
       if (!['fit', 'weak', 'strong', 'smart'].includes(p.potions.order)) p.potions.order = 'fit';
@@ -991,7 +955,7 @@
       let ids;
       if (type === 'SHOP_SELL_BATCH') ids = array(payload.roleEquipIds);
       else if ((type === 'SHOP_SELL' && payload.bagItemId == null) ||
-          type === 'WAREHOUSE_DEPOSIT' || type === 'SMITHY_SMELT_START')
+          type === 'WAREHOUSE_DEPOSIT')
         ids = payload.roleEquipId == null ? [] : [payload.roleEquipId];
       else if (type === 'MARKET_COMMAND' && ['create', 'offer'].includes(payload.action))
         ids = array(payload.assets).filter((asset) => asset?.kind === 'EQUIP').map((asset) => asset.id);
@@ -2054,8 +2018,6 @@
     const materialUsable = (s, bag, quantity = 1) =>
       bagUsable(s, bag, quantity) && MATERIAL_TYPES.includes(num(bag.itemTmpl.type, 3));
     const charmUsable = (s, bag) => bagUsable(s, bag) && [2, 3].includes(num(bag.itemTmpl.type, 3));
-    const materialBag = (s, id) =>
-      array(s.bagItems).find((b) => materialId(b) === num(id) && materialUsable(s, b));
     const materialCount = (s, id) =>
       array(s.bagItems)
         .filter((b) => materialId(b) === num(id) && materialUsable(s, b))
@@ -2173,10 +2135,6 @@
         return null;
       return raw.length ? raw.map(Number) : [-1, -1, -1];
     }
-    const TAILOR_CLOTH = Array.from({ length: 8 }, (_, i) => 5008 + i);
-    const TAILOR_MITHRIL = Array.from({ length: 8 }, (_, i) => 5017 + i);
-    const tailorMaterialIds = targetId => TAILOR_DEFENSE.includes(num(targetId)) ? TAILOR_CLOTH
-      : TAILOR_JEWELRY.includes(num(targetId)) ? TAILOR_MITHRIL : [];
     const drillBag = (s, b, range = drillRange(b.itemTmpl)) =>
       materialUsable(s, b) && num(b.itemTmpl.functionType) === 2 && !!range;
     function drillMaterial(s, eq) {
@@ -2220,7 +2178,6 @@
       if (a.type === 'SHOP_SELL') add(bagEquipment(payload.roleEquipId), '不出售', { protectAuto: true });
       if (a.type === 'SHOP_SELL_BATCH')
         for (const id of array(payload.roleEquipIds)) add(bagEquipment(id), '不出售', { protectAuto: true });
-      if (a.type === 'SMITHY_SMELT_START') add(bagEquipment(payload.roleEquipId), '不用于冶炼', { protectAuto: true });
       if (a.type === 'GEM_TRANSFER') {
         add(bagEquipment(payload.sourceEquipId), '不转移宝石', { protectAuto: true });
         add(bagEquipment(payload.targetEquipId), '不接收宝石', { protectAuto: true });
@@ -2345,115 +2302,6 @@
           return ok;
         }
       }
-      if (a.type === 'SMITHY_ENHANCE') {
-        const eq = equipment(payload.roleEquipId),
-          level = num(template(eq).reqLevel),
-          next = num(eq?.enhanceLevel) + 1;
-        if (!eq || level <= 0 || !Number.isInteger(next) || next < 1 || next > 9)
-          return fail('装备等级或强化目标无效');
-        if (isFashion(eq)) return fail('时装不可强化');
-        const id = level >= 40 ? 5051 : 5050;
-        return array(s.bagItems).some(
-          (b) => b.id === payload.materialBagId && materialId(b) === id && materialUsable(s, b) && materialSupports(b, '装备', level),
-        )
-          ? ok
-          : fail('缺少该装备等级所需的可用强化精华');
-      }
-      if (a.type === 'SMITHY_SMELT_START') {
-        const eq = equipment(payload.roleEquipId);
-        return eq &&
-          num(template(eq).slotType) === 1 &&
-          num(template(eq).reqLevel) >= 50 &&
-          eq.isAppraisal &&
-          doublePerfect(eq) &&
-          !smeltProtected(eq, s) &&
-          (!eq.isEquipped || prefs.smithy.allowSmeltEquipped) &&
-          !num(s.role.smeltingItemId)
-          ? ok
-          : fail(eq && smeltProtected(eq, s) ? smeltProtected(eq, s) + '不用于冶炼'
-            : '冶炼武器资质、等级、穿戴保护或冶炼状态不符合条件');
-      }
-      if (a.type === 'SMITHY_SMELT_INVEST' || a.type === 'SMITHY_SMELT_COMPLETE') {
-        const remaining = num(s.role.smeltingTargetExp) - num(s.role.smeltingExp),
-          amount = num(payload.expAmount);
-        if (!num(s.role.smeltingItemId) || num(s.role.smeltingTargetExp) <= 0)
-          return fail('当前没有已确认的神器冶炼项目');
-        if (a.type === 'SMITHY_SMELT_COMPLETE')
-          return remaining <= 0 ? ok : fail('当前冶炼经验尚未完成');
-        return Number.isInteger(amount) && amount > 0 && amount <= remaining
-          ? ok
-          : fail('冶炼经验投入超出当前剩余需求');
-      }
-      if (a.type === 'SMITHY_REPAIR_ARTIFACT') {
-        const section = byId(payload.sectionBagId),
-          talisman = byId(payload.talismanBagId),
-          id = materialId(section);
-        return materialUsable(s, section) &&
-          materialUsable(s, talisman) &&
-          id >= 5032 &&
-          id <= 5037 &&
-          materialId(talisman) === id + 6
-          ? ok
-          : fail('神节与神符数量、使用等级或等级配对不符合条件');
-      }
-      if (a.type === 'SMITHY_FORGE' || a.type === 'SMITHY_FORGE_PREVIEW') {
-        const section = byId(payload.sectionBagId),
-          id = materialId(section);
-        if (!materialUsable(s, section) || id < 5044 || id > 5049)
-          return fail('没有可用的完整连戎神节');
-        if (a.type === 'SMITHY_FORGE') {
-          const entry = array(s.forgePreviews?.[num(section.id)] ?? s.forgePreviews?.['item:' + id]).find(
-              (e) => num(e.id) === num(payload.targetArtifactId),
-            ),
-            t =
-              entry?.tmpl ||
-              entry?.equipTmpl ||
-              lookup(s.allEquipTemplates, payload.targetArtifactId);
-          if (
-            !entry ||
-            !t ||
-            num(t.id) !== num(payload.targetArtifactId) ||
-            num(t.reqLevel) <= 0 ||
-            num(t.slotType) < 1 ||
-            num(t.slotType) > 11
-          )
-            return fail('该神节当前打造预览中没有完整的目标神器数据');
-        }
-        return ok;
-      }
-      if (a.type === 'CRAFT_EQUIP') {
-        const t = lookup(s.allEquipTemplates, payload.targetEquipTmplId),
-          ids = tailorMaterialIds(payload.targetEquipTmplId);
-        if (
-          !t ||
-          num(t.reqLevel) <= 0 ||
-          num(t.reqLevel) > num(s.role.level) ||
-          !ids.includes(num(payload.materialItemTmplId))
-        )
-          return fail('打造目标等级、材料类别或配方不匹配');
-        const bag = materialBag(s, payload.materialItemTmplId);
-        return bag && materialSupports(bag, '装备', num(t.reqLevel))
-          ? ok
-          : fail('打造材料数量、使用等级或装备适用范围不足');
-      }
-      if (a.type === 'YUCI_EXCHANGE') {
-        const t = lookup(s.allEquipTemplates, payload.equipTmplId),
-          index = EXCHANGE_SETS.findIndex((name) =>
-            array(s.equipSets).some(
-              (set) =>
-                set.name === name &&
-                array(parse(set.equipTmplIds, [])).map(num).includes(num(payload.equipTmplId)),
-            ),
-          );
-        return t &&
-          num(s.role.level) >= 10 &&
-          num(t.reqLevel) > 0 &&
-          num(t.reqLevel) <= num(s.role.level) &&
-          index >= 0 &&
-          materialCount(s, 5273 + index) >= 5 + index
-          ? ok
-          : fail('兑换目标、角色等级或对应万灵石数量不足');
-      }
       if (a.type === 'BEAR_ENTER')
         return num(s.role.level) >= 30 && materialCount(s, 51002) > 0
           ? ok
@@ -2498,10 +2346,7 @@
           num(m.mapType) === 1 &&
           m.show !== false &&
           num(m.reqLevel) <= num(s.role.level) &&
-          (!npc ||
-            npcs(m).some(
-              (n) => n.id === npc || (npc === NPC.tailor && String(n.name).includes('裁缝')),
-            )),
+          (!npc || npcs(m).some((n) => n.id === npc)),
       );
       return (
         all.find((m) => num(m.id) === num(s.role.mapId)) ||
@@ -3436,7 +3281,6 @@
         expAccountingVersion: 2,
         levelExp: 0,
         skillExp: 0,
-        smeltExp: 0,
         unclassifiedExp: 0,
         ops: {},
         arena: { attempts: 0, lost: [] },
@@ -3455,13 +3299,14 @@
       if (source.expAccountingVersion !== 2) {
         out.levelExp = 0;
         out.skillExp = 0;
-        out.smeltExp = 0;
         out.unclassifiedExp = Math.max(0, num(source.exp));
       }
       out.expAccountingVersion = 2;
-      for (const key of ['money', 'exp', 'levelExp', 'skillExp', 'smeltExp', 'unclassifiedExp'])
+      for (const key of ['money', 'exp', 'levelExp', 'skillExp', 'unclassifiedExp'])
         out[key] = Math.max(0, num(out[key]));
-      out.exp = Math.max(out.exp, out.levelExp + out.skillExp + out.smeltExp + out.unclassifiedExp);
+      if (Object.hasOwn(source, 'smeltExp'))
+        out.smeltExp = source.expAccountingVersion === 2 ? Math.max(0, num(source.smeltExp)) : 0;
+      out.exp = Math.max(out.exp, out.levelExp + out.skillExp + num(out.smeltExp) + out.unclassifiedExp);
       out.ops = out.ops || {};
       out.activities = { zl: 0, camp: 0, bear: 0, ...out.activities };
       out.welfare = { gold: 0, yuanbao: 0, bets: 0, periods: {}, ...out.welfare };
@@ -3476,7 +3321,7 @@
     }
     function experienceCategory(type) {
       return (
-        { LEVEL_UP: 'levelExp', UPGRADE_SKILL: 'skillExp', SMITHY_SMELT_INVEST: 'smeltExp' }[
+        { LEVEL_UP: 'levelExp', UPGRADE_SKILL: 'skillExp' }[
           type
         ] || 'unclassifiedExp'
       );
@@ -3489,12 +3334,11 @@
       ledger.exp = num(ledger.exp) + exp;
       ledger[key] = num(ledger[key]) + exp;
     }
-    function experienceBudget(p, ledger, kind) {
+    function experienceBudget(p, ledger) {
       const current = ledger?.expAccountingVersion === 2,
         old = Math.max(0, num(current ? ledger.unclassifiedExp : ledger?.exp));
-      const used =
-        old + Math.max(0, num(current ? ledger[kind === 'smelt' ? 'smeltExp' : 'skillExp'] : 0));
-      const limit = num(p.budget[kind === 'smelt' ? 'smeltExpPerDay' : 'skillExpPerDay']);
+      const used = old + Math.max(0, num(current ? ledger.skillExp : 0));
+      const limit = num(p.budget.skillExpPerDay);
       // 0 means unlimited.
       if (limit <= 0) return { used, limit: 0, unlimited: true, remaining: Infinity };
       return { used, limit, remaining: Math.max(0, limit - used) };
@@ -3574,36 +3418,22 @@
             reason: '需 ' + fmt(exp) + ' 经验；当前可用 ' + fmt(spare),
           };
         if (a.type !== 'LEVEL_UP') {
-          const key = experienceCategory(a.type),
-            kinds =
-              key === 'skillExp' ? ['skill'] : key === 'smeltExp' ? ['smelt'] : ['skill', 'smelt'];
-          for (const kind of kinds) {
-            const left = experienceBudget(p, ledger, kind).remaining;
-            if (exp > left)
-              return {
-                code: kind + '-daily',
-                reason:
-                  '需 ' +
-                  fmt(exp) +
-                  ' 经验；今日' +
-                  (kind === 'smelt' ? '冶炼' : '技能') +
-                  '经验额度仅剩 ' +
-                  fmt(left),
-              };
-          }
+          const left = experienceBudget(p, ledger).remaining;
+          if (exp > left)
+            return {
+              code: 'skill-daily',
+              reason: '需 ' + fmt(exp) + ' 经验；今日技能经验额度仅剩 ' + fmt(left),
+            };
         }
       }
       return null;
     }
     function allowed(a, s, p, ledger) {
       if (a.readOnly) return true;
-      const expense = a.warehouseUseMoneyCost ? { ...a, moneyCost: a.warehouseUseMoneyCost } : a;
-      if (budgetBlock(expense, s, p, ledger)) return false;
+      if (budgetBlock(a, s, p, ledger)) return false;
       const cap = {
         sell: p.sell.maxPerDay,
         gem: p.gems.maxPerDay,
-        smithy: p.smithy.maxPerDay,
-        craft: p.craft.maxPerDay,
       }[a.family];
       // 0 means unlimited.
       return cap == null || cap <= 0 || num(ledger.ops[a.family]) < cap;
@@ -3716,7 +3546,6 @@
         options.family || 'warehouse', { inBattle: true, warehouseMove: true });
       a.key = key;
       a.withdrawalFor = { itemId, count, isBound: !!item.isBound, actionType: options.actionType || '', actionKey };
-      if (options.useMoneyCost) a.warehouseUseMoneyCost = options.useMoneyCost;
       if (blockedReason) a.warehouseWithdrawBlocked = blockedReason;
       return a;
     }
@@ -4066,19 +3895,12 @@
     }
     function consumerFromWarehouse(p, family) {
       if (family === 'gem' || family === 'gems') return !!p.gems?.fromWarehouse;
-      if (family === 'smithy') return !!p.smithy?.fromWarehouse;
-      if (family === 'craft') return !!p.craft?.fromWarehouse;
       if (family === 'pet' || family === 'pets') return !!p.pets?.fromWarehouse;
       if (family === 'trade') return !!p.trade?.fromWarehouse;
       return false;
     }
-    function workshopKeepsItem(s, p, bag, id) {
-      if (p.gems.enabled && (legacyWorkshopGem(s, bag) || gemCharmKind(s, bag) || drillBag(s, bag))) return true;
-      if (p.smithy.enabled && ((p.smithy.enhance && [5050, 5051].includes(id)) ||
-          (p.smithy.repair && id >= 5032 && id <= 5043) ||
-          (p.smithy.forge && id >= 5044 && id <= 5049))) return true;
-      return p.craft.enabled && ((p.craft.exchange && id >= 5273 && id <= 5277) ||
-        (p.craft.tailor && (TAILOR_CLOTH.includes(id) || TAILOR_MITHRIL.includes(id))));
+    function workshopKeepsItem(s, p, bag) {
+      return p.gems.enabled && (legacyWorkshopGem(s, bag) || gemCharmKind(s, bag) || drillBag(s, bag));
     }
     function warehouseKeepsItem(s, p, sellRules, bag) {
       const id = materialId(bag);
@@ -4089,7 +3911,7 @@
           (p.activities.tianlingUse && p.battle.enabled && id === 51003))) return true;
       if (p.sell.enabled && p.sell.materialIds.map(num).includes(id) && num(bag.itemTmpl.price) > 0) return true;
       if (p.rings.enabled && RINGS_EXCHANGE_IDS[p.rings.exchange]?.includes(id)) return true;
-      return workshopKeepsItem(s, p, bag, id);
+      return workshopKeepsItem(s, p, bag);
     }
     function warehouseDepositPlan(s, p, now) {
       if (!p.warehouse?.items || s.warehouseSuppressed?.get(WAREHOUSE_ITEM_DEPOSIT_KEY) > now) return null;
@@ -4342,11 +4164,6 @@
       if (!s?.role || !num(s.role.id)) return [];
       const out = warehouseItemPlans(s, p, now), materials = !ASSAULT_IDS.includes(s?.gearProfile?.worn);
       const add = (a) => {
-        if (a.type === 'CRAFT_EQUIP') {
-          const itemId = num(a.payload.materialItemTmplId);
-          a.key = 'CRAFT_EQUIP:target=' + num(a.payload.targetEquipTmplId) + ':material=' + itemId;
-          a.consumedItems = [{ itemId, count: 1 }];
-        }
         if (allowed(a, s, p, ledger) && materialCheck(a, s, p, ledger).ok) {
           out.push(a);
           return true;
@@ -4871,338 +4688,25 @@
         }
 
       }
-      if (p.smithy.enabled) {
-        if (materials && p.smithy.appraisal) {
-          const eq = equipped
-            .concat(array(s.equipments).filter((e) => !e.isEquipped))
-            .find(
-              (e) =>
-                num(template(e).slotType) === 1 &&
-                num(template(e).reqLevel) >= 50 &&
-                !e.isAppraisal,
-            );
-          if (eq)
-            add(
-              action(
-                'SMITHY_APPRAISAL',
-                { roleEquipId: num(eq.id) },
-                '鉴定武器「' + template(eq).name + '」',
-                'smithy',
-                { moneyCost: 10000, requiresTown: true, npc: NPC.smithy },
-              ),
-            );
-        }
-        if (materials && p.smithy.enhance)
-          for (const eq of equipped.filter((e) => !isFashion(e))) {
-            const next = num(eq.enhanceLevel) + 1;
-            if (next > p.smithy.targetEnhance || ENHANCE_RATE[next] < p.smithy.minEnhanceSuccess)
-              continue;
-            const level = num(template(eq).reqLevel),
-              essence = level >= 40 ? 5051 : 5050,
-              key = 'SMITHY_ENHANCE:' + num(eq.id) + ':level=' + next,
-              stacks = array(s.bagItems).filter(
-                (b) => materialId(b) === essence && materialUsable(s, b) && materialSupports(b, '装备', level),
-              ),
-              material = stacks.find((b) => b.isBound) || stacks[0];
-            if (!material) {
-              if (p.smithy.fromWarehouse) {
-                const withdrawal = withdrawBagShortfall(s, essence, 1, {
-                  bagCount: 0, now, sourceFilter: (item) => materialUsable(s, item) && materialSupports(item, '装备', level),
-                  family: 'smithy', key, label: '取出强化精华「' + essence + '」', actionType: 'SMITHY_ENHANCE',
-                });
-                if (withdrawal) add(withdrawal);
-              }
-              continue;
-            }
-            const enhance = action(
-                  'SMITHY_ENHANCE',
-                  { roleEquipId: num(eq.id), materialBagId: material.id },
-                  '强化「' + template(eq).name + '」至 +' + next,
-                  'smithy',
-                  { requiresTown: true, npc: NPC.smithy },
-                );
-            enhance.key = key;
-            enhance.consumedItems = [{ itemId: essence, count: 1 }];
-            add(enhance);
-          }
-        if (materials && p.smithy.smelt) {
-          if (num(role.smeltingItemId) > 0 && num(role.smeltingTargetExp) > 0) {
-            const remaining = num(role.smeltingTargetExp) - num(role.smeltingExp);
-            if (remaining <= 0)
-              add(
-                action('SMITHY_SMELT_COMPLETE', {}, '完成神器冶炼', 'smithy', {
-                  requiresTown: true,
-                  npc: NPC.smithy,
-                }),
-              );
-            else {
-              const amount = Math.min(
-                remaining,
-                Math.max(0, num(role.currentExp) - p.budget.expReserve),
-                experienceBudget(p, ledger, 'smelt').remaining,
-              );
-              // The server accepts the investment during battle. Each answer is a full character
-              // snapshot, so exp is invested only once investChunk has accumulated.
-              if (amount >= Math.min(remaining, p.smithy.investChunk))
-                add(
-                  action(
-                    'SMITHY_SMELT_INVEST',
-                    { expAmount: Math.floor(amount) },
-                    '投入冶炼经验 ' + Math.floor(amount),
-                    'smithy',
-                    { expCost: Math.floor(amount), inBattle: true },
-                  ),
-                );
-            }
-          } else {
-            const eq = array(s.equipments)
-              .filter((e) => !e.hiddenWeapon && num(template(e).slotType) !== 12 &&
-                (!p.warehouse.enabled || !warehouseEligible(e, p, warehouseSetIds)) &&
-                !protection.has(num(e.id)) && !autoLockReason(e, s, p, ledger) &&
-                (p.smithy.allowSmeltEquipped || !e.isEquipped))
-              .find(
-                (e) =>
-                  num(template(e).slotType) === 1 &&
-                  num(template(e).reqLevel) >= 50 &&
-                  e.isAppraisal &&
-                  doublePerfect(e) &&
-                  !smeltProtected(e, s, ledger),
-              );
-            if (eq)
-              add(
-                action(
-                  'SMITHY_SMELT_START',
-                  { roleEquipId: num(eq.id) },
-                  '用完美资质备用武器开始冶炼',
-                  'smithy',
-                  { requiresTown: true, npc: NPC.smithy },
-                ),
-              );
-          }
-        }
-        if (p.smithy.repair)
-          for (let id = 5032; id <= 5037; id++) {
-            const section = materialBag(s, id), sectionKey = 'SMITHY_REPAIR_ARTIFACT:' + id + ':' + (id + 6);
-            const warehouseHas = (itemId) => p.smithy.fromWarehouse &&
-              array(s.warehouseItems).some((item) => materialId(item) === itemId && materialUsable(s, item));
-            if ((!section && !warehouseHas(id)) || (!materialBag(s, id + 6) && !warehouseHas(id + 6))) continue;
-            if (!section) {
-              if (p.smithy.fromWarehouse) {
-                const withdrawal = withdrawBagShortfall(s, id, 1, {
-                  bagCount: 0, now, sourceFilter: (item) => materialUsable(s, item),
-                  family: 'smithy', key: sectionKey, label: '取出修复用「' + id + '」',
-                  actionType: 'SMITHY_REPAIR_ARTIFACT',
-                });
-                if (withdrawal) {
-                  add(withdrawal);
-                  break;
-                }
-              }
-              continue;
-            }
-            const talisman = materialBag(s, id + 6);
-            if (!talisman) {
-              if (p.smithy.fromWarehouse) {
-                const withdrawal = withdrawBagShortfall(s, id + 6, 1, {
-                  bagCount: 0, now, sourceFilter: (item) => materialUsable(s, item),
-                  family: 'smithy', key: sectionKey, label: '取出修复用「' + (id + 6) + '」',
-                  actionType: 'SMITHY_REPAIR_ARTIFACT',
-                });
-                if (withdrawal) {
-                  add(withdrawal);
-                  break;
-                }
-              }
-              continue;
-            }
-            const repair = action(
-              'SMITHY_REPAIR_ARTIFACT',
-              { sectionBagId: num(section.id), talismanBagId: num(talisman.id) },
-              '修复「' + section.itemTmpl?.name + '」',
+      if (materials && p.smithy.appraisal) {
+        const eq = equipped
+          .concat(array(s.equipments).filter((e) => !e.isEquipped))
+          .find(
+            (e) =>
+              num(template(e).slotType) === 1 &&
+              num(template(e).reqLevel) >= 50 &&
+              !e.isAppraisal,
+          );
+        if (eq)
+          add(
+            action(
+              'SMITHY_APPRAISAL',
+              { roleEquipId: num(eq.id) },
+              '鉴定武器「' + template(eq).name + '」',
               'smithy',
-              { requiresTown: true, npc: NPC.smithy },
-            );
-            repair.key = sectionKey;
-            repair.consumedItems = [{ itemId: id, count: 1 }, { itemId: id + 6, count: 1 }];
-            add(repair);
-          }
-        if (materials && p.smithy.forge)
-          for (const id of [...new Set([
-            ...array(s.bagItems).map(materialId),
-            ...(p.smithy.fromWarehouse ? array(s.warehouseItems).map(materialId) : []),
-          ].filter((itemId) => itemId >= 5044 && itemId <= 5049))]) {
-            const section = materialBag(s, id), key = 'SMITHY_FORGE:section=' + id;
-            if (!section) {
-              if (p.smithy.fromWarehouse) {
-                const cachedPreview = s.forgePreviews?.['item:' + id];
-                if (cachedPreview) {
-                  const hasTarget = array(cachedPreview).some((entry) => {
-                    const target = entry.tmpl || entry.equipTmpl || lookup(s.allEquipTemplates, entry.id);
-                    return (!p.smithy.artifactIds.length || p.smithy.artifactIds.map(num).includes(num(entry.id))) &&
-                      target && num(target.id) === num(entry.id) && num(target.reqLevel) > 0 &&
-                      num(target.slotType) >= 1 && num(target.slotType) <= 11;
-                  });
-                  if (!hasTarget) continue;
-                }
-                const withdrawal = withdrawBagShortfall(s, id, 1, {
-                  bagCount: 0, now, sourceFilter: (item) => materialUsable(s, item),
-                  family: 'smithy', key, label: '取出打造神器用「' + id + '」', actionType: 'SMITHY_FORGE',
-                });
-                if (withdrawal) add(withdrawal);
-              }
-              continue;
-            }
-            const preview = s.forgePreviews?.[num(section.id)] ?? s.forgePreviews?.['item:' + id];
-            if (!preview) {
-              const read = action(
-                  'SMITHY_FORGE_PREVIEW',
-                  { sectionBagId: num(section.id) },
-                  '查询可打造神器',
-                  'read',
-                  { readOnly: true, requiresTown: true, npc: NPC.smithy },
-                );
-              read.key = key;
-              read.consumedItems = [{ itemId: id, count: 1 }];
-              add(read);
-            } else {
-              const advice = p.smithy.artifactIds.length ? [] : artifactAdvice(s, p);
-              const gains = new Map((advice || []).map(row => [row.id, row.percent]));
-              const gain = entry => gains.get(num(entry.id)) ?? -Infinity;
-              const choices = array(preview)
-                .map((entry) => ({
-                  entry,
-                  t:
-                    entry.tmpl || entry.equipTmpl || lookup(s.allEquipTemplates, entry.id) || entry,
-                }))
-                .filter(
-                  (v) =>
-                    !p.smithy.artifactIds.length ||
-                    p.smithy.artifactIds.map(num).includes(num(v.entry.id)),
-                )
-                .sort(
-                  (a, b) =>
-                    gain(b.entry) - gain(a.entry) ||
-                    scoreStats(stats(b.entry.extraStats || b.t.baseStats), gearWeights(s, p)) -
-                    scoreStats(stats(a.entry.extraStats || a.t.baseStats), gearWeights(s, p)),
-                );
-              const choice = choices[0];
-              if (choice && num(choice.entry.id) > 0) {
-                const forge = action(
-                    'SMITHY_FORGE',
-                    { sectionBagId: num(section.id), targetArtifactId: num(choice.entry.id) },
-                    '打造神器「' + (choice.t.name || choice.entry.name || choice.entry.id) + '」',
-                    'smithy',
-                    { requiresTown: true, npc: NPC.smithy },
-                  );
-                forge.key = key;
-                forge.consumedItems = [{ itemId: id, count: 1 }];
-                add(forge);
-              }
-            }
-          }
-      }
-      if (materials && p.craft.enabled) {
-        if (p.craft.exchange) {
-          const names = ['御赐精纺套', '御赐熟铜套', '御赐精钢套', '御赐黄金套', '御赐混沌套'];
-          for (let index = 4; index >= 0; index--) {
-            const stone = 5273 + index,
-              needed = 5 + index;
-            if (num(role.level) < 10) continue;
-            const set = array(s.equipSets).find((set) => set.name === names[index]);
-            if (!set) continue;
-            const candidates = array(parse(set.equipTmplIds, []))
-              .map((id) => lookup(s.allEquipTemplates, id))
-              .filter(
-                (t) =>
-                  t &&
-                  num(t.reqLevel) <= num(role.level) &&
-                  (!p.craft.targetIds.length || p.craft.targetIds.map(num).includes(num(t.id))),
-              )
-              .map((t) => ({ t, gain: projectedGain({ equipTmpl: t, tmplId: num(t.id) }, s, p) }))
-              .filter((v) => v.gain.gain > 0 && v.gain.percent >= p.craft.minGainPercent)
-              .sort((a, b) => b.gain.gain - a.gain.gain);
-            const availableStones = materialCount(s, stone);
-            if (candidates[0] && availableStones < needed) {
-              if (p.craft.fromWarehouse) {
-                const key = 'YUCI_EXCHANGE:' + num(candidates[0].t.id) + ':material=' + stone;
-                const withdrawal = withdrawBagShortfall(s, stone, needed, {
-                  bagCount: availableStones, now, sourceFilter: (item) => materialUsable(s, item),
-                  family: 'craft', key, label: '取出兑换材料 ' + stone, actionType: 'YUCI_EXCHANGE',
-                });
-                if (withdrawal) add(withdrawal);
-              }
-              continue;
-            }
-            if (candidates[0])
-              add(
-                action(
-                  'YUCI_EXCHANGE',
-                  { equipTmplId: num(candidates[0].t.id) },
-                  '兑换「' + candidates[0].t.name + '」',
-                  'craft',
-                  { requiresTown: true, npc: NPC.exchange },
-                ),
-              );
-            if (candidates[0] && availableStones >= needed) {
-              const exchange = out.findLast((a) => a.type === 'YUCI_EXCHANGE' &&
-                num(a.payload.equipTmplId) === num(candidates[0].t.id));
-              if (exchange) {
-                exchange.key = 'YUCI_EXCHANGE:' + num(candidates[0].t.id) + ':material=' + stone;
-                exchange.consumedItems = [{ itemId: stone, count: needed }];
-              }
-            }
-          }
-        }
-        if (p.craft.tailor) {
-          const candidates = TAILOR_DEFENSE.concat(TAILOR_JEWELRY)
-            .filter((id) => !p.craft.targetIds.length || p.craft.targetIds.map(num).includes(id))
-            .map((id) => lookup(s.allEquipTemplates, id))
-            .filter((t) => t && num(t.reqLevel) <= num(role.level))
-            .map((t) => ({ t, gain: projectedGain({ equipTmpl: t, tmplId: num(t.id) }, s, p) }))
-            .filter((v) => v.gain.gain > 0 && v.gain.percent >= p.craft.minGainPercent)
-            .sort((a, b) => b.gain.gain - a.gain.gain);
-          tailorTargets: for (const { t } of candidates) {
-            const ids = tailorMaterialIds(t.id),
-              materials = array(s.bagItems)
-                .filter(
-                  (b) =>
-                    materialUsable(s, b) &&
-                    ids.includes(materialId(b)) &&
-                    materialSupports(b, '装备', num(t.reqLevel)),
-                )
-                .sort((a, b) => materialId(b) - materialId(a));
-            if (!materials.length && p.craft.fromWarehouse) {
-              const warehouseMaterial = array(s.warehouseItems).find((b) => materialUsable(s, b) &&
-                ids.includes(materialId(b)) && materialSupports(b, '装备', num(t.reqLevel)));
-              if (warehouseMaterial) {
-                const itemId = materialId(warehouseMaterial), key = 'CRAFT_EQUIP:target=' + num(t.id) + ':material=' + itemId;
-                const withdrawal = withdrawBagShortfall(s, itemId, 1, {
-                  bagCount: 0, now, sourceFilter: (item) => materialUsable(s, item) &&
-                    ids.includes(materialId(item)) && materialSupports(item, '装备', num(t.reqLevel)),
-                  family: 'craft', key, label: '取出裁缝材料「' + warehouseMaterial.itemTmpl.name + '」',
-                  actionType: 'CRAFT_EQUIP', useMoneyCost: 50000,
-                });
-                if (withdrawal) {
-                  add(withdrawal);
-                  break tailorTargets;
-                }
-              }
-            }
-            for (const material of materials)
-              if (
-                add(
-                  action(
-                    'CRAFT_EQUIP',
-                    { targetEquipTmplId: num(t.id), materialItemTmplId: materialId(material) },
-                    '用材料打造「' + t.name + '」',
-                    'craft',
-                    { moneyCost: 50000, requiresTown: true, npc: NPC.tailor },
-                  ),
-                )
-              )
-                break tailorTargets;
-          }
-        }
+              { moneyCost: 10000, requiresTown: true, npc: NPC.smithy },
+            ),
+          );
       }
       if (ring?.payload.action === 'enter' && out.includes(ring) && out.some(gearChange) &&
           gearProfileTarget(farmState, farmPrefs, ledger, now) === 'rings')
@@ -5474,42 +4978,6 @@
       const materialRows = () => [...array(s.bagItems), ...array(s.warehouseItems)]
         .filter((item) => MATERIAL_TYPES.includes(num(item?.itemTmpl?.type, 3)))
         .map((item) => ({ id: materialId(item), name: item?.itemTmpl?.name }));
-      const forgeRows = () => {
-        const sectionIds = new Set([
-          ...array(s.bagItems).map(materialId),
-          ...(p.smithy.fromWarehouse ? array(s.warehouseItems).map(materialId) : []),
-        ].filter((id) => id >= 5044 && id <= 5049));
-        const candidates = [];
-        for (const id of sectionIds) {
-          const section = materialBag(s, id);
-          let preview = section
-            ? s.forgePreviews?.[num(section.id)] ?? s.forgePreviews?.['item:' + id]
-            : null;
-          if (!section && p.smithy.fromWarehouse && array(s.warehouseItems).some((item) =>
-            materialId(item) === id && materialUsable(s, item)))
-            preview = s.forgePreviews?.['item:' + id];
-          for (const entry of array(preview)) {
-            const item = entry?.tmpl || entry?.equipTmpl || lookup(s.allEquipTemplates, entry?.id);
-            if (item && num(item.id) === num(entry?.id) && num(item.reqLevel) > 0 &&
-                num(item.slotType) >= 1 && num(item.slotType) <= 11)
-              candidates.push({ id: item.id, name: item.name });
-          }
-        }
-        return candidates;
-      };
-      const craftRows = () => {
-        const ids = new Set(TAILOR_DEFENSE.concat(TAILOR_JEWELRY));
-        for (const set of array(s.equipSets)) {
-          if (EXCHANGE_SETS.includes(set?.name))
-            for (const id of array(parse(set.equipTmplIds, []))) ids.add(num(id));
-        }
-        return [...ids].map((id) => {
-          const item = lookup(s.allEquipTemplates, id);
-          return item && num(item.id) === id && num(item.reqLevel) > 0 && num(item.reqLevel) <= num(s.role.level)
-            ? { id, name: item.name } : null;
-        }).filter(Boolean);
-      };
-
       if (Array.isArray(s.maps))
         result['battle.mapId'] = mapChoices(s.maps).map(([id, name]) => ({ id: num(id), name }));
       result['gear.profile'] = [
@@ -5537,25 +5005,6 @@
         result['sell.keepTemplateIds'] = rows(equipmentRows());
       if (Array.isArray(s.bagItems) && Array.isArray(s.warehouseItems))
         result['sell.materialIds'] = rows(materialRows());
-      if (Array.isArray(s.bagItems) && Array.isArray(s.warehouseItems) && s.forgePreviews && typeof s.forgePreviews === 'object') {
-        const sections = [...new Set([
-          ...array(s.bagItems).filter((item) => materialId(item) >= 5044 && materialId(item) <= 5049 && materialUsable(s, item))
-            .map(materialId),
-          ...(p.smithy.fromWarehouse ? array(s.warehouseItems)
-            .filter((item) => materialId(item) >= 5044 && materialId(item) <= 5049 && materialUsable(s, item))
-            .map(materialId) : []),
-        ])];
-        const previewsLoaded = sections.every((id) => {
-          const section = materialBag(s, id);
-          return Array.isArray(section
-            ? s.forgePreviews[num(section.id)] ?? s.forgePreviews['item:' + id]
-            : s.forgePreviews['item:' + id]);
-        });
-        if (previewsLoaded) result['smithy.artifactIds'] = rows(forgeRows());
-      }
-      if ((s.allEquipTemplates instanceof Map && s.allEquipTemplates.size > 0 ||
-          Array.isArray(s.allEquipTemplates) && s.allEquipTemplates.length > 0) && Array.isArray(s.equipSets))
-        result['craft.targetIds'] = rows(craftRows());
       return result;
     }
     return {
@@ -5774,7 +5223,7 @@ const SETTING_GROUP_LABELS = Object.freeze({
   battle: '战斗', activities: '日常活动', welfare: '快活叁福彩', pets: '珍兽', arena: '比武天梯', rings: '新三环', invasion: '宵小入侵',
   hidden: '暗器养成', potions: '自动回复', growth: '人物与技能', gear: '装备方案', market: '物品展示', convenience: '便捷操作',
   sell: '自动售卖', warehouse: '装备自动存入仓库', warehouseItems: '道具和材料自动存入仓库',
-  shop: '金币补药', trade: '商会自动交易', gems: '宝石策略', smithy: '铁匠与神器', craft: '裁缝与御赐套装',
+  shop: '金币补药', trade: '商会自动交易', gems: '宝石策略', smithy: '铁匠',
   lock: '自动锁定', reconnect: '恢复与调度', updates: '仅网页版', webOnly: '仅网页版',
 });
 
@@ -5904,26 +5353,7 @@ const settingLabels = {
   'gems.maxLevel': '宝石目标等级',
   'gems.minSynthSuccess': '最低合成成功率',
   'gems.maxPerDay': '每日宝石操作上限',
-  'smithy.enabled': '启用铁匠托管',
-  'smithy.fromWarehouse': '材料不足时从仓库取出',
   'smithy.appraisal': '自动鉴定50级以上武器',
-  'smithy.enhance': '自动强化穿戴装备',
-  'smithy.targetEnhance': '目标强化等级',
-  'smithy.minEnhanceSuccess': '最低强化成功率',
-  'smithy.smelt': '神器冶炼',
-  'smithy.allowSmeltEquipped': '允许投入当前穿戴武器',
-  'smithy.investChunk': '攒够多少经验投入一次',
-  'smithy.repair': '神节与神符匹配修复',
-  'smithy.forge': '完整神节打造神器',
-  'smithy.artifactIds': '目标神器ID',
-  'smithy.maxPerDay': '每日铁匠操作上限',
-  'craft.enabled': '启用装备打造',
-  'craft.fromWarehouse': '材料不足时从仓库取出',
-  'craft.tailor': '棉布/秘银打造',
-  'craft.exchange': '万灵石兑换套装',
-  'craft.targetIds': '目标装备ID',
-  'craft.minGainPercent': '最低装备评分增益',
-  'craft.maxPerDay': '每日打造/兑换上限',
   'sell.enabled': '自动出售普通装备',
   'sell.maxQuality': '出售最高品质',
   'sell.keepSets': '出售时排除套装装备',
@@ -5968,7 +5398,6 @@ const settingLabels = {
   'budget.moneyPerDay': '每日金币支出额度',
   'budget.expReserve': '保留经验',
   'budget.skillExpPerDay': '每日技能经验额度',
-  'budget.smeltExpPerDay': '每日冶炼经验额度',
   resumeAfterReload: '页面刷新后恢复托管',
   keepAwake: '托管时持有 Web Lock',
   'reconnect.enabled': '连接恢复后继续托管',
@@ -6078,12 +5507,6 @@ const settingFieldDetails = {
     help: '可填预览里的模板ID，逗号分隔',
   }),
   'sell.materialIds': Object.freeze({ label: '明确允许出售的材料ID' }),
-  'smithy.artifactIds': Object.freeze({
-    label: '目标神器ID',
-    help: '留空时按神器技能在当前属性下的提升自动选择',
-    dependsOn: 'smithy.forge',
-  }),
-  'craft.targetIds': Object.freeze({ label: '目标装备ID', help: '留空自动评分' }),
   'trade.sell': Object.freeze({ label: '出售规则' }),
   'trade.buy': Object.freeze({ label: '购买规则' }),
   'sell.maxQuality': Object.freeze({ choiceFilter: 'include-zero-only-when-selected' }),
@@ -6123,12 +5546,6 @@ const settingFieldDetails = {
   'gems.maxLevel': Object.freeze({ max: 6, unit: '级' }),
   'gems.minSynthSuccess': Object.freeze({ max: 100, unit: '%', dependsOn: 'gems.synth' }),
   'gems.maxPerDay': Object.freeze({ unit: '次' }),
-  'smithy.targetEnhance': Object.freeze({ max: 9, unit: '级', dependsOn: 'smithy.enhance' }),
-  'smithy.minEnhanceSuccess': Object.freeze({ max: 100, unit: '%', dependsOn: 'smithy.enhance' }),
-  'smithy.investChunk': Object.freeze({ help: '挂机中直接投入，不回城', dependsOn: 'smithy.smelt' }),
-  'smithy.maxPerDay': Object.freeze({ unit: '次' }),
-  'craft.minGainPercent': Object.freeze({ step: 0.1, unit: '%' }),
-  'craft.maxPerDay': Object.freeze({ unit: '次' }),
   'sell.batchMin': Object.freeze({ min: 1, max: 20, unit: '件', help: '1 = 有就卖' }),
   'sell.maxPerDay': Object.freeze({ unit: '次' }),
   'shop.minimumStock': Object.freeze({ unit: '个' }),
@@ -6153,8 +5570,7 @@ for (const [path, details] of Object.entries(settingFieldDetails)) {
   if (!settingFieldValues[path]) settingFieldValues[path] = { ...details };
 }
 const idListSettingPaths = new Set([
-  'potions.hpPriority', 'potions.mpPriority', 'growth.skillPriority', 'sell.keepTemplateIds',
-  'sell.materialIds', 'smithy.artifactIds', 'craft.targetIds',
+  'potions.hpPriority', 'potions.mpPriority', 'growth.skillPriority', 'sell.keepTemplateIds', 'sell.materialIds',
 ]);
 const ruleListSettingPaths = new Set(['trade.sell', 'trade.buy']);
 function settingValueKind(path, details) {
@@ -6243,11 +5659,6 @@ const SETTING_DEPENDENCIES = Object.freeze({
   'gems.synthCharm': 'gems.synth',
   'gems.fromWarehouse': 'gems.synth',
   'gems.minSynthSuccess': 'gems.synth',
-  'smithy.targetEnhance': 'smithy.enhance',
-  'smithy.minEnhanceSuccess': 'smithy.enhance',
-  'smithy.allowSmeltEquipped': 'smithy.smelt',
-  'smithy.investChunk': 'smithy.smelt',
-  'smithy.artifactIds': 'smithy.forge',
   'warehouse.minQuality': 'warehouse.enabled',
   'warehouse.sets': 'warehouse.enabled',
   'warehouse.perfect': 'warehouse.enabled',
@@ -6354,15 +5765,6 @@ function formatSettingPath(path) {
       'WAREHOUSE_WITHDRAW',
       'GEM_SYNTH',
       'SMITHY_APPRAISAL',
-      'SMITHY_ENHANCE',
-      'SMITHY_SMELT_START',
-      'SMITHY_SMELT_INVEST',
-      'SMITHY_SMELT_COMPLETE',
-      'SMITHY_REPAIR_ARTIFACT',
-      'SMITHY_FORGE_PREVIEW',
-      'SMITHY_FORGE',
-      'CRAFT_EQUIP',
-      'YUCI_EXCHANGE',
       'WUSHUANG_STATUS',
       'WUSHUANG_CLAIM',
       'ZL_STATUS',
@@ -6633,7 +6035,7 @@ function formatSettingPath(path) {
       sell: '出售', read: '查询', gear: '换装', lock: '装备锁定操作', warehouse: '仓库操作',
       shop: '购买', trade: '商会操作', growth: '升级', travel: '移动', pet: '珍兽操作',
       activity: '活动操作', arena: '比武操作', party: '组队操作', rings: '新三环操作',
-      invasion: '入侵操作', trial: '试炼操作', gem: '宝石操作', smithy: '铁匠铺操作', craft: '打造操作',
+      invasion: '入侵操作', trial: '试炼操作', gem: '宝石操作', smithy: '铁匠铺操作',
     };
     const responseBusy = (error) => error.code === 'RESERVATION_BUSY' || error.code === 'REQUEST_PENDING';
     const SESSION_GRACE_MS = 60000, GRACE_TIMEOUT_MS = 30000, TIMEOUT_BURST_MS = 2000,
@@ -7327,7 +6729,7 @@ function formatSettingPath(path) {
         this.pendingBattleStarts = new Map();
         this.partyFrameWait = null;
         this.packetTypes = [];
-        this.cache = { potions: [], activityStatus: {}, forgePreviews: {}, market: new Map(), marketVersion: 0, viewedPlayers: new Map(),
+        this.cache = { potions: [], activityStatus: {}, market: new Map(), marketVersion: 0, viewedPlayers: new Map(),
           materialFair: {} };
         const potions = readStorage(PREFIX + ':potions', null);
         if (Number.isFinite(potions?.at) && Array.isArray(potions.list) && potions.list.every((p) => p && typeof p === 'object' && !Array.isArray(p)))
@@ -7488,7 +6890,6 @@ function formatSettingPath(path) {
         this.lastCombatFrame = null;
         this.resetPartyFrameWait(role);
         this.cache.activityStatus = {};
-        this.cache.forgePreviews = {};
         this.resetPets(this.character()?.role?.id);
         this.cache.lottery = null;
         this.cache.welfare = null;
@@ -8312,7 +7713,6 @@ function formatSettingPath(path) {
           ...scoringState(c, this, this.scoringPrefs?.() || P.DEFAULTS),
           maxAttrs: { hp: P.num(c.finalAttributes?.hp), mp: P.num(c.finalAttributes?.mp) },
           activityStatus: this.cache.activityStatus,
-          forgePreviews: this.cache.forgePreviews,
         };
       }
       reconnectVisible() { return host.page.reconnectVisible(this); }
@@ -8347,6 +7747,7 @@ function formatSettingPath(path) {
           'GEM_REMOVE',
           'GEM_POLISH',
           'SMITHY_APPRAISAL',
+          // Native workshop actions can also return a character snapshot.
           'SMITHY_ENHANCE',
           'SMITHY_SMELT_START',
           'SMITHY_SMELT_INVEST',
@@ -9799,10 +9200,7 @@ function formatSettingPath(path) {
           : null;
         const ledger = roleId ? P.normalizeLedger(sourceLedger, today) : null;
         const experienceBudgets = ledger
-          ? {
-              skill: P.experienceBudget(this.prefs, ledger, 'skill'),
-              smelt: P.experienceBudget(this.prefs, ledger, 'smelt'),
-            }
+          ? { skill: P.experienceBudget(this.prefs, ledger) }
           : null;
         const skillUp = P.skillProgress(s, this.prefs, ledger);
         if (skillUp?.ready) {
@@ -11098,13 +10496,6 @@ function formatSettingPath(path) {
             if (P.countItem(after, a.stockItemId) >= this.prefs.shop.targetStock)
               delete this.ledger.restock[a.stockItemId];
           }
-          if (a.type === 'SMITHY_FORGE_PREVIEW' && Array.isArray(result.data)) {
-            const preview = copy(result.data), sectionId = P.num(a.payload.sectionBagId),
-              section = P.array(before.bagItems).find((item) => P.num(item.id) === sectionId),
-              materialId = P.num(section?.itemId ?? section?.itemTmpl?.id);
-            this.bridge.cache.forgePreviews[sectionId] = preview;
-            if (materialId > 0) this.bridge.cache.forgePreviews['item:' + materialId] = copy(preview);
-          }
           if (success && a.activity) {
             this.ledger.activities[a.activity] = P.num(this.ledger.activities[a.activity]) + 1;
             this.activity = {
@@ -11113,14 +10504,6 @@ function formatSettingPath(path) {
               started: Date.now(),
             };
           }
-          if (success && ['CRAFT_EQUIP', 'SMITHY_FORGE', 'YUCI_EXCHANGE'].includes(a.type)) {
-            const oldIds = new Set(before.equipments.map((e) => P.num(e.id)));
-            for (const e of after.equipments)
-              if (!oldIds.has(P.num(e.id))) this.ledger.keptEquipIds.push(P.num(e.id));
-            this.ledger.keptEquipIds = [...new Set(this.ledger.keptEquipIds)].slice(-500);
-          }
-          if (a.type === 'SMITHY_FORGE')
-            delete this.bridge.cache.forgePreviews[a.payload.sectionBagId];
           if (a.noResponse) {
             this.lastSettings = Date.now();
             this.log('自动回复策略已应用');
@@ -11253,7 +10636,7 @@ function formatSettingPath(path) {
             this.saveLedger();
             return;
           }
-          if (['LEVEL_UP', 'UPGRADE_SKILL', 'SMITHY_ENHANCE'].includes(a.type) && e.code === 'SERVER_ERROR') {
+          if (['LEVEL_UP', 'UPGRADE_SKILL'].includes(a.type) && e.code === 'SERVER_ERROR') {
             this.log(safeMessage(e.message), 'warning');
             this.suppress(a, 3600000);
             this.saveLedger();
@@ -12089,9 +11472,7 @@ function formatSettingPath(path) {
         for (const vm of bridge.components()) {
           const candidates = vm.props?.npcs;
           if (!Array.isArray(candidates)) continue;
-          const npc = candidates.find(
-            (n) => n.id === id || (id === P.NPC.tailor && String(n.name).includes('裁缝')),
-          );
+          const npc = candidates.find((n) => n.id === id);
           if (!npc) continue;
           const props = vm.vnode?.props || {};
           const fn = props.onNpcClick || props.onClickNpc || props.onClick;
@@ -14465,7 +13846,6 @@ function formatSettingPath(path) {
       tower: '暂停托管后可手动启动一轮。入塔前在城里换上浮屠方案，结束后换回原方案。停止后可继续本轮，也可手动打完。',
       pets: "孵蛋、出战、喂养、领取、放生都要先停止战斗（不用回城）；鉴定要回苏州找云飘飘。孵蛋筛选只放生脚本自己刚孵出的、1 级、未锁定、未出战、资质均值低于设定值的普通宝宝。珍兽栏满了（含繁殖预留位）时跳过孵蛋和繁殖领取，其他照常托管；栏位空出或过 1 小时后再试。「自动放生」按所选条件放生，出战中和繁殖中的不放。放生不可恢复。",
       fill: "宝石、铁匠、裁缝窗口和云飘飘珍兽面板的标题栏出现“一键放入”：按当前功能页把最合适的装备、宝石、符和材料放进槽位，执行仍需自己点。镶嵌、打孔、合成、摘除、雕琢成功后，自动从背包补回刚用掉的同种符、打孔材料和宝石（合成、雕琢），直到用完。",
-      tailor: "打造按角色已持有材料处理，目标以当前下发的模板与神器预览为准。",
       sellAppraised: "不勾选时，资质不是外攻、内攻双完美（都高于 1500）的已鉴定武器按其余规则出售；品质上限、强化、套装等保护照常生效。",
       sell: "穿戴、强化、镶宝和星级装备始终保留。材料仅按填写的模板ID处理。",
       trade: '查询商会（搜索商品、看自己的交易和可上架物品）不用停止战斗，也不用打开商会窗口。上架、购买、领取、下架要先停止战斗：只在城里或普通野外挂机图上短暂停一下，办完继续打；珍珑棋局、熊林、伪宋军领地、无相浮屠、新三环、宵小入侵和比武时不交易，结束后再办。只在托管运行时工作。卖出的钱和买到的物品自动领取。',
@@ -14477,14 +13857,12 @@ function formatSettingPath(path) {
       warehouseItems: '只存仓库里已有同种（绑定状态也相同）的道具和材料，整组存入，战斗中进行；回血回蓝药和托管要用的物品不存',
       warehouseMaterials: '包括材料页中类型为 3 或 4 的所有物品，例如宝石、棉布、秘银、碎片和箭。每次只存一组，战斗中也执行。材料组含有计划所需数量时会整组保留。其他多余的独立材料组仍可存入仓库。也可打开对应的“材料不足时从仓库取出”，让材料需要时再取回。',
       gemsWarehouse: '合成所需宝石或合成符在背包不足时，从仓库取出缺少数量。取出后会留在背包，直到计划合成完成或取消。',
-      smithyWarehouse: '强化、修复或打造所需材料在背包不足时，从仓库取出缺少数量。取出后会留在背包，直到计划动作完成或取消。',
-      craftWarehouse: '裁缝或兑换所需材料在背包不足时，从仓库取出缺少数量。取出后会留在背包，直到计划动作完成或取消。',
       petsWarehouse: '孵化珍兽蛋时，背包不足才从仓库取出所需数量。取出后会留在背包，直到计划孵化完成或取消。',
       lock: '脚本会锁定符合条件的背包装备和穿戴装备。脚本只会解除自己加的锁；手动锁定的装备会保留。关闭自动锁定本身不会解锁装备。切换装备方案或存入仓库前，脚本会先解除自己加的锁，操作后再按条件锁定。若希望保持解锁，请先关闭自动锁定并保存，再点击“解除脚本加的锁”；否则符合条件的装备可能重新锁定。',
       potions: "回血量长期等于掉血量，阈值高低不改变吃药数量，只决定安全余量。智能顺序按实测的每秒掉血和耗蓝，选回复速度够用、每金币回复最多的药，并改买这种药；血量低于 35% 或阵亡后一段时间内改用最强的药。",
       potionOrder: "游戏自动回复每次只用一颗药且有冷却。智能选择会按“最大值×(100%−阈值)”算出触发时的缺口，优先用刚好补满缺口的最小药，补不满的低级药排在后面兜底。填写指定模板ID时按填写顺序。",
-      budget: "按本机日期统计。人物升级按目标等级和保留经验执行。技能升级、冶炼各有每日额度。",
-      limits: "三项每日额度及各功能的每日操作上限填 0 均表示不限（仍受保留金币、保留经验约束）。保存不会清零已用额度。托管暂停时，保存后需点击“开始托管”。",
+      budget: "按本机日期统计。人物升级按目标等级和保留经验执行。技能升级受每日经验额度限制。",
+      limits: "两项每日额度及各功能的每日操作上限填 0 均表示不限（仍受保留金币、保留经验约束）。保存不会清零已用额度。托管暂停时，保存后需点击“开始托管”。",
       json: "精简配置只含当前角色的设置；全量配置含本站所有角色的设置、数据和日志。导入或重置时会先列出改动，确认后立即生效。",
       scoreLink: "评分方式、权重和计算公式在“评分”页。",
       reset: "清除攻坚群攻记录、怪物属性缓存和浮屠楼层，从现在起统计各方案的生存权重。统计页的收益数据不变。挂机需要 30 分钟战斗数据，三环需要 5 分钟或一次挑战失败。",
@@ -14495,7 +13873,7 @@ function formatSettingPath(path) {
       attributes: "分数按当前属性和参照怪物实时计算，每 100 分约等于整体实战能力的 1%。点数指装备上的点数，已计入被动技能的加成。抗性只在低于怪物对应元素攻击时有用，超出的部分不加分，所以抗性的“+100 点”远小于“+1 点”的 100 倍。",
       stats: "经验按击杀前后的差值统计；“单倍经验”把天灵丹双倍时段折半，方便比较地图。每小时数值按在线时间折算，地图表按战斗时间折算。\n\n棉布碎片、秘银碎片按击杀掉落计数；本功能加入前的时段没有碎片记录，不计入碎片每小时数值。",
       install: "在油猴管理面板打开本脚本的设置，启用“检查更新”。新版本由 Tampermonkey 自动安装；本页的开关控制版本检查和提醒。新版安装后需刷新游戏。",
-      intro: "人物升级按目标等级与保留经验执行；技能升级和冶炼各自使用每日额度。",
+      intro: "人物升级按目标等级与保留经验执行；技能升级受每日经验额度限制。",
       updates: "自动检查：打开或刷新页面时一次，之后每小时一次；手动检查间隔至少 60 秒。",
       updatesDaily: "自动检查：每天一次；手动检查间隔至少 60 秒。",
     };
@@ -16081,29 +15459,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             f('宝石目标等级', 'gems.maxLevel', { max: 6, unit: '级' }) +
             f('最低合成成功率', 'gems.minSynthSuccess', { max: 100, unit: '%', dependsOn: 'gems.synth' }) +
             f('每日宝石操作上限', 'gems.maxPerDay', { unit: '次', help: '0 不限' }), true) +
-            g('铁匠与神器',
-            f('启用铁匠托管', 'smithy.enabled') +
-            f('材料不足时从仓库取出', 'smithy.fromWarehouse', { help: HELP.smithyWarehouse }) +
-            f('自动鉴定50级以上武器', 'smithy.appraisal') +
-            f('自动强化穿戴装备', 'smithy.enhance') +
-            f('目标强化等级', 'smithy.targetEnhance', { max: 9, unit: '级', dependsOn: 'smithy.enhance' }) +
-            f('最低强化成功率', 'smithy.minEnhanceSuccess', { max: 100, unit: '%', dependsOn: 'smithy.enhance' }) +
-            f('神器冶炼', 'smithy.smelt') +
-            f('允许投入当前穿戴武器', 'smithy.allowSmeltEquipped', { dependsOn: 'smithy.smelt' }) +
-            f('攒够多少经验投入一次', 'smithy.investChunk', { help: '挂机中直接投入，不回城', dependsOn: 'smithy.smelt' }) +
-            f('神节与神符匹配修复', 'smithy.repair') +
-            f('完整神节打造神器', 'smithy.forge') +
-            f('目标神器ID', 'smithy.artifactIds', { help: '留空时按神器技能在当前属性下的提升自动选择', dependsOn: 'smithy.forge' }) +
-            f('每日铁匠操作上限', 'smithy.maxPerDay', { unit: '次', help: '0 不限' })) +
-            g('裁缝与御赐套装',
-            f('启用装备打造', 'craft.enabled') +
-            f('材料不足时从仓库取出', 'craft.fromWarehouse', { help: HELP.craftWarehouse }) +
-            f('棉布/秘银打造', 'craft.tailor') +
-            f('万灵石兑换套装', 'craft.exchange') +
-            f('目标装备ID', 'craft.targetIds', { help: '留空自动评分' }) +
-            f('最低装备评分增益', 'craft.minGainPercent', { step: 0.1, unit: '%' }) +
-            f('每日打造/兑换上限', 'craft.maxPerDay', { unit: '次', help: '0 不限' }) +
-            '', false, { help: HELP.tailor });
+            g('铁匠', f('自动鉴定50级以上武器', 'smithy.appraisal'));
         if (this.section === 'economy')
           html =
             g('装备回收',
@@ -16171,7 +15527,6 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             f('每日金币支出额度', 'budget.moneyPerDay', { unit: '铜', help: '1金 = 100银 = 10000铜；0 不限' }) +
             f('保留经验', 'budget.expReserve') +
             f('每日技能经验额度', 'budget.skillExpPerDay') +
-            f('每日冶炼经验额度', 'budget.smeltExpPerDay') +
             '<div class="legacy-experience"></div>', true, { help: [HELP.budget, HELP.limits] });
         if (this.section === 'settings')
           html =
@@ -16346,7 +15701,6 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             ['金币保留', TLPolicy.coins(status.budget.moneyReserve)],
             ['当日金币预算', usage(status.ledger?.money, status.budget.moneyPerDay, TLPolicy.coins)],
             ['当日技能经验预算', usage(status.experienceBudgets?.skill.used, status.budget.skillExpPerDay)],
-            ['当日冶炼经验预算', usage(status.experienceBudgets?.smelt.used, status.budget.smeltExpPerDay)],
           ];
         if (status.ledger) rows.push(['今日经验总投入', fmt(status.ledger.exp)]);
         return rows.map(([label, value]) => this.statRow(label, value)).join('');
@@ -17424,7 +16778,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         if (this.section === 'status') this.paintSummary(s);
         if (this.section === 'budget') this.paintFragment('.legacy-experience', s.ledger?.unclassifiedExp ?
           this.statRow('旧版未分类投入', this.formatAmount(s.ledger.unclassifiedExp), {
-            help: '旧版未分类投入 ' + this.formatAmount(s.ledger.unclassifiedExp) + '，已占用技能和冶炼预算；人物升级继续按等级目标执行。',
+            help: '旧版未分类投入 ' + this.formatAmount(s.ledger.unclassifiedExp) + '，计入技能经验预算；人物升级继续按等级目标执行。',
           }) : '');
         this.paintDirty();
         this.paintLogs();

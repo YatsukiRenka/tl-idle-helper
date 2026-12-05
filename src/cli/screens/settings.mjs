@@ -19,7 +19,7 @@ const RUNTIME_GROUP = 'runtime-settings';
 const RUNTIME_SETTING_ROOTS = ['reconnect', 'tickMs', 'requestTimeoutMs'];
 const GROUP_ORDER = [
   'battle', 'activities', 'welfare', 'arena', 'rings', 'invasion', 'growth', 'gear', 'hidden', 'pets',
-  'market', 'gems', 'smithy', 'craft', 'sell', 'warehouse', 'warehouseItems', 'lock', 'shop', 'potions', 'trade', 'budget',
+  'market', 'gems', 'smithy', 'sell', 'warehouse', 'warehouseItems', 'lock', 'shop', 'potions', 'trade', 'budget',
   RUNTIME_GROUP, 'roleConfig', 'logs', WEB_ONLY_GROUP,
 ];
 const CLI_HINTS = {
@@ -43,17 +43,17 @@ const NORMALIZED_RANGES = {
   'gear.fieldMinutes': [10, 180], 'gear.fieldDropPercent': [1, 50],
   'gear.assault.defenseWeight': [0, 1], 'gear.defenseWeight': [0, 1],
   'sell.batchMin': [1, 20], 'trade.scanSeconds': [20, 600],
-  'gems.maxLevel': [1, 6], 'smithy.targetEnhance': [0, 9], 'smithy.investChunk': [1000000],
+  'gems.maxLevel': [1, 6],
 };
 const EXTRA_UNITS = {
-  'budget.expReserve': '经验', 'budget.skillExpPerDay': '经验', 'budget.smeltExpPerDay': '经验',
+  'budget.expReserve': '经验', 'budget.skillExpPerDay': '经验',
   'welfare.multiplier': '倍', 'welfare.dailyCost': '所选币种',
   'pets.keepMinAverage': '点', 'pets.breedMinAverage': '点', 'pets.feedKeepExp': '经验',
   'gear.defenseWeight': '系数', 'gear.assault.defenseWeight': '系数',
-  'hidden.keepExp': '经验', 'smithy.investChunk': '经验',
+  'hidden.keepExp': '经验',
 };
 const PRIORITIES = new Set(['potions.hpPriority', 'potions.mpPriority', 'growth.skillPriority']);
-const ID_LISTS = new Set([...PRIORITIES, 'sell.keepTemplateIds', 'sell.materialIds', 'smithy.artifactIds', 'craft.targetIds']);
+const ID_LISTS = new Set([...PRIORITIES, 'sell.keepTemplateIds', 'sell.materialIds']);
 const DYNAMIC_CHOICES = new Set(['battle.mapId', 'gear.profile']);
 const DATA_LOADING_TEXT = Object.freeze({
   'battle.mapId': '地图数据未加载，登录后可选择',
@@ -63,8 +63,6 @@ const DATA_LOADING_TEXT = Object.freeze({
   'potions.mpPriority': '药品数据未加载，登录后可选择',
   'sell.keepTemplateIds': '物品数据未加载，登录后可选择',
   'sell.materialIds': '物品数据未加载，登录后可选择',
-  'smithy.artifactIds': '物品数据未加载，登录后可选择',
-  'craft.targetIds': '物品数据未加载，登录后可选择',
 });
 
 export function configGroups(config) {

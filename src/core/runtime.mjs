@@ -65,15 +65,6 @@ import { TLPolicy } from './policy.mjs';
       'WAREHOUSE_WITHDRAW',
       'GEM_SYNTH',
       'SMITHY_APPRAISAL',
-      'SMITHY_ENHANCE',
-      'SMITHY_SMELT_START',
-      'SMITHY_SMELT_INVEST',
-      'SMITHY_SMELT_COMPLETE',
-      'SMITHY_REPAIR_ARTIFACT',
-      'SMITHY_FORGE_PREVIEW',
-      'SMITHY_FORGE',
-      'CRAFT_EQUIP',
-      'YUCI_EXCHANGE',
       'WUSHUANG_STATUS',
       'WUSHUANG_CLAIM',
       'ZL_STATUS',
@@ -344,7 +335,7 @@ import { TLPolicy } from './policy.mjs';
       sell: '出售', read: '查询', gear: '换装', lock: '装备锁定操作', warehouse: '仓库操作',
       shop: '购买', trade: '商会操作', growth: '升级', travel: '移动', pet: '珍兽操作',
       activity: '活动操作', arena: '比武操作', party: '组队操作', rings: '新三环操作',
-      invasion: '入侵操作', trial: '试炼操作', gem: '宝石操作', smithy: '铁匠铺操作', craft: '打造操作',
+      invasion: '入侵操作', trial: '试炼操作', gem: '宝石操作', smithy: '铁匠铺操作',
     };
     const responseBusy = (error) => error.code === 'RESERVATION_BUSY' || error.code === 'REQUEST_PENDING';
     const SESSION_GRACE_MS = 60000, GRACE_TIMEOUT_MS = 30000, TIMEOUT_BURST_MS = 2000,
@@ -1038,7 +1029,7 @@ import { TLPolicy } from './policy.mjs';
         this.pendingBattleStarts = new Map();
         this.partyFrameWait = null;
         this.packetTypes = [];
-        this.cache = { potions: [], activityStatus: {}, forgePreviews: {}, market: new Map(), marketVersion: 0, viewedPlayers: new Map(),
+        this.cache = { potions: [], activityStatus: {}, market: new Map(), marketVersion: 0, viewedPlayers: new Map(),
           materialFair: {} };
         const potions = readStorage(PREFIX + ':potions', null);
         if (Number.isFinite(potions?.at) && Array.isArray(potions.list) && potions.list.every((p) => p && typeof p === 'object' && !Array.isArray(p)))
@@ -1199,7 +1190,6 @@ import { TLPolicy } from './policy.mjs';
         this.lastCombatFrame = null;
         this.resetPartyFrameWait(role);
         this.cache.activityStatus = {};
-        this.cache.forgePreviews = {};
         this.resetPets(this.character()?.role?.id);
         this.cache.lottery = null;
         this.cache.welfare = null;
@@ -2023,7 +2013,6 @@ import { TLPolicy } from './policy.mjs';
           ...scoringState(c, this, this.scoringPrefs?.() || P.DEFAULTS),
           maxAttrs: { hp: P.num(c.finalAttributes?.hp), mp: P.num(c.finalAttributes?.mp) },
           activityStatus: this.cache.activityStatus,
-          forgePreviews: this.cache.forgePreviews,
         };
       }
       reconnectVisible() { return host.page.reconnectVisible(this); }
@@ -2058,6 +2047,7 @@ import { TLPolicy } from './policy.mjs';
           'GEM_REMOVE',
           'GEM_POLISH',
           'SMITHY_APPRAISAL',
+          // Native workshop actions can also return a character snapshot.
           'SMITHY_ENHANCE',
           'SMITHY_SMELT_START',
           'SMITHY_SMELT_INVEST',
@@ -3510,10 +3500,7 @@ import { TLPolicy } from './policy.mjs';
           : null;
         const ledger = roleId ? P.normalizeLedger(sourceLedger, today) : null;
         const experienceBudgets = ledger
-          ? {
-              skill: P.experienceBudget(this.prefs, ledger, 'skill'),
-              smelt: P.experienceBudget(this.prefs, ledger, 'smelt'),
-            }
+          ? { skill: P.experienceBudget(this.prefs, ledger) }
           : null;
         const skillUp = P.skillProgress(s, this.prefs, ledger);
         if (skillUp?.ready) {
@@ -4809,13 +4796,6 @@ import { TLPolicy } from './policy.mjs';
             if (P.countItem(after, a.stockItemId) >= this.prefs.shop.targetStock)
               delete this.ledger.restock[a.stockItemId];
           }
-          if (a.type === 'SMITHY_FORGE_PREVIEW' && Array.isArray(result.data)) {
-            const preview = copy(result.data), sectionId = P.num(a.payload.sectionBagId),
-              section = P.array(before.bagItems).find((item) => P.num(item.id) === sectionId),
-              materialId = P.num(section?.itemId ?? section?.itemTmpl?.id);
-            this.bridge.cache.forgePreviews[sectionId] = preview;
-            if (materialId > 0) this.bridge.cache.forgePreviews['item:' + materialId] = copy(preview);
-          }
           if (success && a.activity) {
             this.ledger.activities[a.activity] = P.num(this.ledger.activities[a.activity]) + 1;
             this.activity = {
@@ -4824,14 +4804,6 @@ import { TLPolicy } from './policy.mjs';
               started: Date.now(),
             };
           }
-          if (success && ['CRAFT_EQUIP', 'SMITHY_FORGE', 'YUCI_EXCHANGE'].includes(a.type)) {
-            const oldIds = new Set(before.equipments.map((e) => P.num(e.id)));
-            for (const e of after.equipments)
-              if (!oldIds.has(P.num(e.id))) this.ledger.keptEquipIds.push(P.num(e.id));
-            this.ledger.keptEquipIds = [...new Set(this.ledger.keptEquipIds)].slice(-500);
-          }
-          if (a.type === 'SMITHY_FORGE')
-            delete this.bridge.cache.forgePreviews[a.payload.sectionBagId];
           if (a.noResponse) {
             this.lastSettings = Date.now();
             this.log('自动回复策略已应用');
@@ -4964,7 +4936,7 @@ import { TLPolicy } from './policy.mjs';
             this.saveLedger();
             return;
           }
-          if (['LEVEL_UP', 'UPGRADE_SKILL', 'SMITHY_ENHANCE'].includes(a.type) && e.code === 'SERVER_ERROR') {
+          if (['LEVEL_UP', 'UPGRADE_SKILL'].includes(a.type) && e.code === 'SERVER_ERROR') {
             this.log(safeMessage(e.message), 'warning');
             this.suppress(a, 3600000);
             this.saveLedger();

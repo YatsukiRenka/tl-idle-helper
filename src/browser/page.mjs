@@ -226,9 +226,7 @@ import { TLRuntime } from '../core/runtime.mjs';
         for (const vm of bridge.components()) {
           const candidates = vm.props?.npcs;
           if (!Array.isArray(candidates)) continue;
-          const npc = candidates.find(
-            (n) => n.id === id || (id === P.NPC.tailor && String(n.name).includes('裁缝')),
-          );
+          const npc = candidates.find((n) => n.id === id);
           if (!npc) continue;
           const props = vm.vnode?.props || {};
           const fn = props.onNpcClick || props.onClickNpc || props.onClick;
