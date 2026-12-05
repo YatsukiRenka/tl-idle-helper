@@ -2720,42 +2720,48 @@
           (s.gearProfile?.worn !== 'rings' || array(s.gearProfile?.pending).length || hasGearAction?.())) return null;
       return next;
     }
-    // 20055 秦皇地宫二层 (client of 2026-12-02) is entered only with a party, which the script does not lead there.
-    const FARM_MAP_EXCLUDED_IDS = [20050, 20051, 20052, 20055, 20060, 20061, 20070, ...RINGS_MAP_IDS];
+    const FARM_MAP_EXCLUDED_IDS = [20050, 20051, 20052, 20060, 20061, 20070, ...RINGS_MAP_IDS];
     // 秦皇地宫 parties (client of 2026-11-30, probed live on 2026-12-01). QINHUANG_COMMAND BROWSE lists the open parties
     // {id, leaderName, memberCount, capacity: 6}. JOIN {partyId} moves a role from any map into the party and its
-    // battle, but only out of battle (「请先退出当前战斗或副本」). CREATE works on the map and starts the party's battle
-    // at once. COMBAT_STOP leaves a party and the next member leads. Every member gets the whole exp of each kill.
+    // battle, but only out of battle (「请先退出当前战斗或副本」). CREATE starts the party's battle at once. On floor two
+    // it can also enter from another map. COMBAT_STOP leaves a party and the next member leads.
     // Since the client of 2026-12-02 the list holds the parties of both floors with `mapId` and `started`: a party made
     // with CREATE {mapId, enterImmediately: false} waits (待命) until its leader sends START.
-    const PARTY_MAP_IDS = [20054];
+    const PARTY_ONLY_MAP_ID = 20055;
+    const PARTY_MAP_IDS = [20054, PARTY_ONLY_MAP_ID];
     const PARTY_BROWSE_IDLE_MS = 5000, PARTY_BROWSE_ALONE_MS = 30000;
     const partyCommand = (name, extra, label, options = {}) => action('QINHUANG_COMMAND', { action: name, ...extra },
       '秦皇地宫：' + label, 'party', { responseType: 'QINHUANG_RESPONSE', ...options });
     const partyText = (x) => '「' + x.leaderName + '」的队伍（' + num(x.memberCount) + '/' + num(x.capacity) + '）';
-    // The next party step on the map with 自动组队: out of battle, join the fullest open party, else open one. In battle
+    // With 自动组队, join the fullest open party out of battle, or open one. In battle
     // without a party, or alone in an own party, leave for an open party; two lone leaders meet in the one with the
     // smaller id. A lone battle also stops to open a party, so that the next role can join. Only fighting parties of
-    // this floor count: a waiting one may never start. `blocked(key)` tells the steps refused lately.
+    // this floor count. Floor two always uses party entry, including when 自动组队 is off. `blocked(key)` tells the steps refused lately.
     function partyPlan(s, p, now, { stage = 'idle', members = 0, blocked = () => false } = {}) {
-      const mapId = num(s.role?.mapId);
-      if (!p.battle.party || !PARTY_MAP_IDS.includes(mapId) || (stage !== 'idle' && members > 1)) return null;
+      const fixed = num(p.battle.mapId), current = num(s.role?.mapId);
+      const mapId = fixed === PARTY_ONLY_MAP_ID ? fixed : current, partyOnly = mapId === PARTY_ONLY_MAP_ID;
+      if (!PARTY_MAP_IDS.includes(mapId) || (partyOnly ? fixed !== mapId : !p.battle.party)) return null;
+      if (stage !== 'idle' && (members > 1 || partyOnly && (current !== mapId || members !== 1))) return null;
+      const entry = partyOnly ? { partyMapId: mapId } : undefined;
+      const create = partyCommand('CREATE', { mapId, enterImmediately: true }, '建立队伍', entry);
+      if (!p.battle.party) return stage === 'idle' && !blocked(create.key) ? create : null;
       const list = s.qinhuang;
       if (!list || !(now - num(list.at) < (stage === 'idle' ? PARTY_BROWSE_IDLE_MS : PARTY_BROWSE_ALONE_MS)))
         return partyCommand('BROWSE', {}, '查看队伍', { readOnly: true, inBattle: true, quiet: true });
-      const nick = s.role.nickname, parties = array(list.parties).filter((x) => x?.id != null &&
+      const sameFloor = (x) => x?.id != null && (partyOnly ? num(x.mapId) === mapId && x.started === true :
         (x.mapId == null || num(x.mapId) === mapId) && x.started !== false);
-      const own = members === 1 ? parties.find((x) => x.leaderName === nick) : null;
-      const join = (x) => partyCommand('JOIN', { partyId: x.id }, '加入' + partyText(x));
+      const nick = s.role.nickname, parties = array(list.parties).filter(sameFloor);
+      const alone = members === 1 && (!partyOnly || stage !== 'idle');
+      const own = alone ? (partyOnly && sameFloor(list.myParty) ? list.myParty : parties.find((x) => x.leaderName === nick)) : null;
+      const join = (x) => partyCommand('JOIN', { partyId: x.id }, '加入' + partyText(x), entry);
       const open = parties.filter((x) => x.leaderName !== nick && num(x.memberCount) > 0 &&
           num(x.memberCount) < num(x.capacity) && !blocked(join(x).key) &&
-          (members !== 1 || num(x.memberCount) > 1 || (own && String(x.id) < String(own.id))))
+          (!alone || num(x.memberCount) > 1 || (own && String(x.id) < String(own.id))))
         .sort((a, b) => num(b.memberCount) - num(a.memberCount) || String(a.id).localeCompare(String(b.id)));
-      const create = partyCommand('CREATE', { mapId, enterImmediately: true }, '建立队伍');
       if (stage === 'idle') return open.length ? join(open[0]) : blocked(create.key) ? null : create;
       const leave = (label) => ({ kind: 'partyLeave', family: 'party', key: 'party:leave', label: '秦皇地宫：' + label });
       if (open.length) return leave('停止战斗，去加入' + partyText(open[0]));
-      return !members && !blocked(create.key) ? leave('停止单人战斗，建立队伍') : null;
+      return !partyOnly && !members && !blocked(create.key) ? leave('停止单人战斗，建立队伍') : null;
     }
     // In a 秦皇地宫 party COMBAT_STATE's player, pet and logs are the leader's; each member's own units are in
     // partyMembers [{roleId, player, pet}] (live on 2026-12-01). One member's view: its own units, the logs only when it
@@ -5611,7 +5617,7 @@
       assaultTargets, assaultWeight, assaultAvailable, profileView, gearProfileTarget,
       combatSignature, profileLabel, profileLocked, profileWearable, gearChange, RING_NAMES, ringStage, ringsStatus, ringsPlan, ringsPrepare,
       invasionPlan, invasionDaily, invasionStatus, petOwnerBuffs,
-      PARTY_MAP_IDS, partyPlan, ownCombat, applyBattleDelta,
+      PARTY_MAP_IDS, PARTY_ONLY_MAP_ID, partyPlan, ownCombat, applyBattleDelta,
       farmMap,
       fieldMap,
       gearCheckStart, gearCheckAfter, gearCheckVerdict, gearCheckRestored, gearCheckRollback, gearRejected, gearCheckText,
@@ -6030,6 +6036,11 @@ const settingFieldDetails = {
     help: '同一站点的多角色可共用设置，也可分别保存。',
   }),
   'battle.mapId': Object.freeze({ label: '挂机地图' }),
+  'battle.party': Object.freeze({
+    help: '开启后加入同层正在战斗、人数最多且未满的队伍，没有就自己建队；关闭后，一层单人挂机，二层自己建队进入，不加入别人的队伍。' +
+      '队伍里每人都拿到每只怪的全部经验。队里只有自己时，每 30 秒查一次队伍，优先转入人数更多的队伍；两支都只有一人时，进入编号较小的队伍。一层单人战斗也会停下来组队。' +
+      '一层全员阵亡后自动离队重新组队；二层按阵亡恢复开关和每小时阵亡上限处理。',
+  }),
   'battle.smartGoal': Object.freeze({
     label: '智能选图目标',
     choices: SETTING_CHOICES['battle.smartGoal'],
@@ -6158,7 +6169,7 @@ const SETTING_FIELDS_BASE = Object.freeze(Object.fromEntries(Object.entries(sett
   .map(([path, details]) => [path, Object.freeze({ ...details, valueKind: settingValueKind(path, details) })])));
 
 const SETTING_DEPENDENCIES = Object.freeze({
-  'battle.party': Object.freeze({ path: 'battle.mapId', value: 20054 }),
+  'battle.party': Object.freeze({ path: 'battle.mapId', value: Object.freeze([...TLPolicy.PARTY_MAP_IDS]) }),
   'battle.levelOffset': Object.freeze({ path: 'battle.mapId', value: 0 }),
   'battle.smart': Object.freeze({ path: 'battle.mapId', value: 0 }),
   'battle.smartGoal': 'battle.smart',
@@ -6250,6 +6261,13 @@ const settingFieldValuesWithDependencies = Object.fromEntries(Object.entries(SET
     ? { ...details, dependsOn: SETTING_DEPENDENCIES[path] } : details]));
 const SETTING_FIELDS = Object.freeze(Object.fromEntries(Object.entries(settingFieldValuesWithDependencies)
   .map(([path, details]) => [path, Object.freeze(details)])));
+
+function settingDependencyMet(config, dependsOn) {
+  if (!dependsOn) return true;
+  const { path, value } = typeof dependsOn === 'string' ? { path: dependsOn, value: true } : dependsOn;
+  const actual = path.split('.').reduce((parent, key) => parent?.[key], config);
+  return Array.isArray(value) ? value.includes(actual) : actual === value;
+}
 
 function settingChoicesFor(path, value) {
   const choices = SETTING_CHOICES[path];
@@ -7533,8 +7551,8 @@ function formatSettingPath(path) {
         this.battleStartReason = '等待进入战斗';
         return true;
       }
-      resetPartyFrameWait(role) {
-        const roleId = P.num(role?.id), mapId = P.num(role?.mapId);
+      resetPartyFrameWait(role, targetMapId = role?.mapId, entering = false) {
+        const roleId = P.num(role?.id), mapId = P.num(targetMapId);
         if (!roleId || !P.PARTY_MAP_IDS.includes(mapId)) {
           this.partyFrameWait = null;
           return;
@@ -7543,6 +7561,7 @@ function formatSettingPath(path) {
           roleId,
           mapId,
           startedAt: Date.now(),
+          entering,
           sawFrame: false,
           baseline: host.page.battleFrame?.(),
         };
@@ -7550,7 +7569,10 @@ function formatSettingPath(path) {
       partyFramePending(roleId, mapId, now = Date.now()) {
         const wait = this.partyFrameWait;
         if (!wait || wait.roleId !== P.num(roleId) || wait.mapId !== P.num(mapId) ||
-            wait.sawFrame || now >= wait.startedAt + 5000) return false;
+            now >= wait.startedAt + 5000) return false;
+        if (wait.mapId === P.PARTY_ONLY_MAP_ID && P.num(this.character()?.role?.mapId) !== wait.mapId) return true;
+        if (wait.sawFrame) return false;
+        if (wait.entering) return true;
         const frame = host.page.battleFrame?.(), baseline = wait.baseline;
         wait.sawFrame = !!frame && (!baseline || frame.sessionId !== baseline.sessionId ||
           frame.sequence !== baseline.sequence || frame.receivedAt > baseline.receivedAt);
@@ -7761,7 +7783,14 @@ function formatSettingPath(path) {
           if (command === 'BROWSE') Object.assign(party, { parties: copy(P.array(packet.data.parties)), at: this.lastMessage });
           if (command === 'LEAVE' || Object.hasOwn(packet.data || {}, 'myParty')) party.myParty = packet.data?.myParty || null;
           else if (command === 'JOIN' || command === 'CREATE') party.myParty ||= true;
-          if (command === 'JOIN' || command === 'CREATE') this.resetPartyFrameWait(this.character()?.role);
+          if (command === 'JOIN' || command === 'CREATE') {
+            // A floor-two entry can be acknowledged before the role moves to the map.
+            const target = this.waiter?.partyCommand === command ? this.waiter.partyMapId : null;
+            const role = this.character()?.role;
+            const floorTwo = P.num(target ?? packet.data?.myParty?.mapId ?? role?.mapId) === P.PARTY_ONLY_MAP_ID;
+            this.resetPartyFrameWait(role, floorTwo ? P.PARTY_ONLY_MAP_ID : undefined,
+              floorTwo && packet.data?.myParty?.started !== false);
+          }
         }
         if (type === 'COMBAT_STATE') {
           const role = this.character()?.role, roleId = P.num(role?.id),
@@ -7773,9 +7802,17 @@ function formatSettingPath(path) {
           const stage = packet.data?.stage, previous = this.lastCombatFrame;
           const mapId = P.num(packet.data?.mapId ?? role?.mapId);
           if (packet.success !== false && ownFrame && typeof stage === 'string') {
-            const wait = this.partyFrameWait;
-            if (wait?.roleId === roleId && wait.mapId === mapId) wait.sawFrame = true;
+            const wait = this.partyFrameWait, player = packet.data?.player;
+            // An old idle frame on the same floor does not confirm a new entry.
+            const entering = wait?.roleId === roleId && wait.mapId === mapId && wait.entering &&
+              !wait.sawFrame && this.lastMessage < wait.startedAt + 5000;
+            if (wait?.roleId === roleId && wait.mapId === mapId && (!entering || stage !== 'idle' || player?.isDead))
+              wait.sawFrame = true;
             if (stage !== 'idle') this.clearBattleStarts(roleId, mapId);
+            // COMBAT_STOP can leave a healthy idle frame even though the started party is gone.
+            const party = this.cache.qinhuang;
+            if (mapId === P.PARTY_ONLY_MAP_ID && !entering && stage === 'idle' && !player?.isDead && player?.currentHp > 0 &&
+                party?.myParty && party.myParty.started !== false) party.myParty = null;
           }
           if (host.page.battleMenuToggle && packet.success !== false && typeof stage === 'string') {
             if (stage === 'idle' || previous?.roleId !== roleId || this.lastMessage - previous.at >= BATTLE_FRAME_FRESH_MS)
@@ -8426,6 +8463,7 @@ function formatSettingPath(path) {
             ...(action.type === 'PET_COMMAND' && { petAction: action.payload.action, petId: action.payload.petId,
               page: action.payload.page, petSession: this.cache.petHall }),
             ...(action.type === 'RINGS_COMMAND' && { ringsAction: action.payload.action }),
+            ...(action.partyMapId && { partyCommand: action.payload.action, partyMapId: action.partyMapId }),
             towerCommand: action.towerCommand,
             strictErrorId: action.strictErrorId,
             key: responseKey(action),
@@ -9327,14 +9365,17 @@ function formatSettingPath(path) {
           refusals: 0, lastRunId: null, lastResult: null, ...ledger?.rings };
       }
       waitingForPartyFrame(s, now) {
-        if (this.prefs.battle?.party && this.bridge.partyFramePending?.(s.role?.id, s.role?.mapId, now)) {
+        const battle = this.prefs.battle;
+        const mapId = P.num(battle?.mapId) === P.PARTY_ONLY_MAP_ID ? P.PARTY_ONLY_MAP_ID : s.role?.mapId;
+        if ((battle?.party || P.num(mapId) === P.PARTY_ONLY_MAP_ID) &&
+            this.bridge.partyFramePending?.(s.role?.id, mapId, now)) {
           this.reason = '等待秦皇地宫战斗状态';
           this.paint();
           return true;
         }
         return false;
       }
-      // 秦皇地宫 with 自动组队 (P.partyPlan): one party step instead of a lone battle. True when the step took this tick.
+      // One 秦皇地宫 party step (P.partyPlan). True when the step took this tick.
       async partyTurn(s, runtime, now) {
         if (this.waitingForPartyFrame(s, now)) return true;
         const a = P.partyPlan(s, this.prefs, now, { stage: runtime.stage, members: P.array(runtime.party).length,
@@ -9351,8 +9392,7 @@ function formatSettingPath(path) {
         if (!this.bridge.responsePending?.(a)) await this.execute(a);
         return true;
       }
-      // A refused join is skipped for a minute (the party may be full or gone); a refused CREATE too, and while it is
-      // refused the role fights alone.
+      // A refused JOIN or CREATE is skipped for a minute. Only floor one can fall back to a lone battle.
       partyResult(a, result) {
         if (result.success ?? result.code === 200) {
           if (!a.readOnly) this.log(a.label + '：完成', 'success');
@@ -9935,8 +9975,11 @@ function formatSettingPath(path) {
         const map = P.num(role.mapId), cache = this.bridge.cache ?? {};
         if (cache.rings?.rings?.run || P.RINGS_MAP_IDS.includes(map)) return '新三环进行中';
         if (cache.arenaMatch?.active || this.arenaPending) return '比武进行中';
-        if (host.page.qinhuang?.()?.myParty || cache.qinhuang?.myParty || role.partyId ||
-            (battle ?? this.bridge.battle())?.party?.length > 1) return '队伍进行中，请先离队';
+        if (host.page.qinhuang?.()?.myParty || cache.qinhuang?.myParty || role.partyId) return '队伍进行中，请先离队';
+        const runtime = battle ?? this.bridge.battle();
+        const inParty = map === P.PARTY_ONLY_MAP_ID
+          ? runtime && (runtime.stage !== 'idle' || runtime.player?.isDead) : runtime?.party?.length > 1;
+        if (inParty) return '队伍进行中，请先离队';
         if (this.invasionVisit || cache.invasionMapId === map) return '宵小入侵进行中';
         if (this.activity || [20050, 20051, 20052].includes(map)) return '活动战斗进行中';
         return '';
@@ -11530,12 +11573,14 @@ function formatSettingPath(path) {
         }
         if (this.handleArenaMatch(now)) return;
         const runtime = sampleBattle ?? this.bridge.battle(),
-          map = P.roleMap(s),
+          map = P.roleMap(s), mapId = P.num(s.role.mapId), partyOnly = mapId === P.PARTY_ONLY_MAP_ID,
           special =
-            [20050, 20051, 20052].includes(P.num(s.role.mapId)) ||
-            (this.activity && P.num(s.role.mapId) === this.activity.mapId);
-        // 「队伍全员阵亡，战斗已停止。点击“战斗”离开队伍。」: 战斗 then only leaves the party (live on 2026-12-01).
-        if (runtime.stage === 'idle' && P.array(runtime.party).length) {
+            [20050, 20051, 20052].includes(mapId) || (this.activity && mapId === this.activity.mapId);
+        const floorTwoTarget = P.num(this.prefs.battle.mapId) === P.PARTY_ONLY_MAP_ID;
+        if ((partyOnly || floorTwoTarget) && this.waitingForPartyFrame(s, now)) return;
+        // On floor one, clicking 战斗 after the whole party dies leaves the party (live on 2026-12-01).
+        if (!partyOnly && (!floorTwoTarget || P.PARTY_MAP_IDS.includes(mapId) && runtime.player?.isDead) &&
+            runtime.stage === 'idle' && P.array(runtime.party).length) {
           if (actionBlocked || this.waitingForPartyFrame(s, now)) return;
           this.bridge.setBattle(true);
           if (this.bridge.battleStartReason) this.reason = this.bridge.battleStartReason;
@@ -11563,7 +11608,7 @@ function formatSettingPath(path) {
             this.deaths.push(now);
             if (P.fieldMap(map)) this.mapRates?.died(now, P.num(map.id), this.prefs.battle);
             if (this.prefs.battle.deathDowngrade) this.penalty += 5;
-            this.log('检测到阵亡，准备按游戏入口返城', 'warning');
+            this.log(partyOnly ? '检测到阵亡，准备退出秦皇地宫二层队伍' : '检测到阵亡，准备按游戏入口返城', 'warning');
           }
           // A limit of 0 means no limit.
           if (
@@ -11571,6 +11616,12 @@ function formatSettingPath(path) {
             (this.prefs.battle.maxDeathsPerHour > 0 && this.deaths.length >= this.prefs.battle.maxDeathsPerHour)
           ) {
             this.pause('阵亡次数达到策略限制');
+            return;
+          }
+          if (partyOnly) {
+            // Floor two stays idle and dead with no revive timer until COMBAT_STOP leaves the party.
+            this.bridge.sendManual('COMBAT_STOP', {}, true);
+            this.lastLocal = now;
             return;
           }
           this.bridge.setBattle(false);
@@ -11720,27 +11771,35 @@ function formatSettingPath(path) {
           this.paint();
           return;
         }
-        if (P.num(target.id) !== P.num(s.role.mapId)) {
+        const partyEntry = P.num(target.id) === P.PARTY_ONLY_MAP_ID;
+        if (P.num(target.id) !== mapId) {
           if (runtime.stage !== 'idle') {
             this.bridge.setBattle(false);
             this.lastLocal = now;
             return;
           }
-          await this.execute({
-            kind: 'request',
-            type: 'ENTER_MAP',
-            payload: { mapId: P.num(target.id) },
-            label: '进入挂机地图「' + target.name + '」',
-            family: 'travel',
-            moneyCost: 0,
-            expCost: 0,
-            key: 'map:' + target.id,
-          });
-          return;
+          if (!partyEntry) {
+            await this.execute({
+              kind: 'request',
+              type: 'ENTER_MAP',
+              payload: { mapId: P.num(target.id) },
+              label: '进入挂机地图「' + target.name + '」',
+              family: 'travel',
+              moneyCost: 0,
+              expCost: 0,
+              key: 'map:' + target.id,
+            });
+            return;
+          }
         }
         if (!special && await this.partyTurn(s, runtime, now)) return;
         const party = P.array(runtime.party).length;
         if (runtime.stage === 'idle') {
+          if (partyEntry) {
+            this.reason = '等待重试进入秦皇地宫二层';
+            this.paint();
+            return;
+          }
           this.bridge.closeOwnedWindows();
           const started = this.bridge.setBattle(true);
           if (this.bridge.battleStartReason) this.reason = this.bridge.battleStartReason;
@@ -15380,7 +15439,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         if (sharedField) options.dependsOn = sharedField.dependsOn;
         const value = pathGet(this.pending, path), id = 'tl-field-' + path.replaceAll('.', '-'),
           dependency = typeof options.dependsOn === 'string' ? { path: options.dependsOn, value: true } : options.dependsOn,
-          disabled = dependency && pathGet(this.pending, dependency.path) !== dependency.value,
+          disabled = !settingDependencyMet(this.pending, dependency),
           message = disabled ? '' : this.validationMessage(path, value, options),
           described = id + '-error',
           attrs = `data-path="${path}" id="${id}"${disabled ? ' disabled' : ''}${dependency ? ` data-depends-on="${dependency.path}" data-depends-value="${esc(JSON.stringify(dependency.value))}"` : ''}`;
@@ -15531,9 +15590,10 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             if (state.textContent !== text) state.textContent = text;
           }
           section.querySelectorAll('[data-path]').forEach((control) => {
-            const dependency = control.dataset.dependsOn,
+            const dependency = control.dataset.dependsOn
+              ? { path: control.dataset.dependsOn, value: JSON.parse(control.dataset.dependsValue) } : null,
               disabled = !!((parent && !pathGet(this.pending, parent)) || (master && control !== master && !master.checked) ||
-                (dependency && pathGet(this.pending, dependency) !== JSON.parse(control.dataset.dependsValue)));
+                !settingDependencyMet(this.pending, dependency));
             if (control.disabled !== disabled) control.disabled = disabled;
             const field = control.closest('.field');
             if (field && field.classList.contains('disabled') !== disabled) field.classList.toggle('disabled', disabled);
@@ -15843,7 +15903,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             g('挂机与恢复',
             f('自动开始战斗', 'battle.enabled') +
             f('挂机地图', 'battle.mapId', { choices: TLPolicy.mapChoices(s?.maps) }) +
-            f('秦皇地宫自动组队', 'battle.party', { dependsOn: { path: 'battle.mapId', value: 20054 }, help: '挂机地图选“秦皇地宫一层”时生效：先查看队伍列表，加入一层正在战斗、人数最多、还没满的队伍（队伍里每人都拿到每只怪的全部经验；二层和待命的预组队不加入）；没有就自己建队，让别的角色来加入。队里只有自己时每 30 秒查看一次，有人数更多的队伍（或另一支也只有一人的队伍）就停战并过去；单人战斗也会停下来组队。全员阵亡后自动离队重新组队。关闭后不建队，单人挂机' }) +
+            f('秦皇地宫自动组队', 'battle.party') +
             f('选图等级差', 'battle.levelOffset', { unit: '级', help: '比角色低多少级选图', dependsOn: { path: 'battle.mapId', value: 0 } }) +
             f('智能选图', 'battle.smart', { dependsOn: { path: 'battle.mapId', value: 0 }, help: '在能进入的最高几张野外挂机地图中各试打一段时间，按实测收益选图，并定时复查。只在“挂机地图”为自动时生效；没有可用候选时按选图等级差选图' }) +
             f('智能选图目标', 'battle.smartGoal', { dependsOn: 'battle.smart' }) +

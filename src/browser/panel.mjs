@@ -1,5 +1,5 @@
 import { TLPolicy } from '../core/policy.mjs';
-import { SETTING_CHOICES, SETTING_FIELDS, TRADE_RULE_CHOICES, qualityChoices, settingChoicesFor, tradeCategoryChoices, warehouseKeyChoices } from '../core/settings.mjs';
+import { SETTING_CHOICES, SETTING_FIELDS, TRADE_RULE_CHOICES, qualityChoices, settingChoicesFor, settingDependencyMet, tradeCategoryChoices, warehouseKeyChoices } from '../core/settings.mjs';
 import { TLRuntime } from '../core/runtime.mjs';
 import { TLUpdates } from './updates.mjs';
 
@@ -1014,7 +1014,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         if (sharedField) options.dependsOn = sharedField.dependsOn;
         const value = pathGet(this.pending, path), id = 'tl-field-' + path.replaceAll('.', '-'),
           dependency = typeof options.dependsOn === 'string' ? { path: options.dependsOn, value: true } : options.dependsOn,
-          disabled = dependency && pathGet(this.pending, dependency.path) !== dependency.value,
+          disabled = !settingDependencyMet(this.pending, dependency),
           message = disabled ? '' : this.validationMessage(path, value, options),
           described = id + '-error',
           attrs = `data-path="${path}" id="${id}"${disabled ? ' disabled' : ''}${dependency ? ` data-depends-on="${dependency.path}" data-depends-value="${esc(JSON.stringify(dependency.value))}"` : ''}`;
@@ -1165,9 +1165,10 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             if (state.textContent !== text) state.textContent = text;
           }
           section.querySelectorAll('[data-path]').forEach((control) => {
-            const dependency = control.dataset.dependsOn,
+            const dependency = control.dataset.dependsOn
+              ? { path: control.dataset.dependsOn, value: JSON.parse(control.dataset.dependsValue) } : null,
               disabled = !!((parent && !pathGet(this.pending, parent)) || (master && control !== master && !master.checked) ||
-                (dependency && pathGet(this.pending, dependency) !== JSON.parse(control.dataset.dependsValue)));
+                !settingDependencyMet(this.pending, dependency));
             if (control.disabled !== disabled) control.disabled = disabled;
             const field = control.closest('.field');
             if (field && field.classList.contains('disabled') !== disabled) field.classList.toggle('disabled', disabled);
@@ -1477,7 +1478,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             g('挂机与恢复',
             f('自动开始战斗', 'battle.enabled') +
             f('挂机地图', 'battle.mapId', { choices: TLPolicy.mapChoices(s?.maps) }) +
-            f('秦皇地宫自动组队', 'battle.party', { dependsOn: { path: 'battle.mapId', value: 20054 }, help: '挂机地图选“秦皇地宫一层”时生效：先查看队伍列表，加入一层正在战斗、人数最多、还没满的队伍（队伍里每人都拿到每只怪的全部经验；二层和待命的预组队不加入）；没有就自己建队，让别的角色来加入。队里只有自己时每 30 秒查看一次，有人数更多的队伍（或另一支也只有一人的队伍）就停战并过去；单人战斗也会停下来组队。全员阵亡后自动离队重新组队。关闭后不建队，单人挂机' }) +
+            f('秦皇地宫自动组队', 'battle.party') +
             f('选图等级差', 'battle.levelOffset', { unit: '级', help: '比角色低多少级选图', dependsOn: { path: 'battle.mapId', value: 0 } }) +
             f('智能选图', 'battle.smart', { dependsOn: { path: 'battle.mapId', value: 0 }, help: '在能进入的最高几张野外挂机地图中各试打一段时间，按实测收益选图，并定时复查。只在“挂机地图”为自动时生效；没有可用候选时按选图等级差选图' }) +
             f('智能选图目标', 'battle.smartGoal', { dependsOn: 'battle.smart' }) +

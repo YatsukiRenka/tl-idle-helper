@@ -2698,42 +2698,48 @@
           (s.gearProfile?.worn !== 'rings' || array(s.gearProfile?.pending).length || hasGearAction?.())) return null;
       return next;
     }
-    // 20055 秦皇地宫二层 (client of 2026-12-02) is entered only with a party, which the script does not lead there.
-    const FARM_MAP_EXCLUDED_IDS = [20050, 20051, 20052, 20055, 20060, 20061, 20070, ...RINGS_MAP_IDS];
+    const FARM_MAP_EXCLUDED_IDS = [20050, 20051, 20052, 20060, 20061, 20070, ...RINGS_MAP_IDS];
     // 秦皇地宫 parties (client of 2026-11-30, probed live on 2026-12-01). QINHUANG_COMMAND BROWSE lists the open parties
     // {id, leaderName, memberCount, capacity: 6}. JOIN {partyId} moves a role from any map into the party and its
-    // battle, but only out of battle (「请先退出当前战斗或副本」). CREATE works on the map and starts the party's battle
-    // at once. COMBAT_STOP leaves a party and the next member leads. Every member gets the whole exp of each kill.
+    // battle, but only out of battle (「请先退出当前战斗或副本」). CREATE starts the party's battle at once. On floor two
+    // it can also enter from another map. COMBAT_STOP leaves a party and the next member leads.
     // Since the client of 2026-12-02 the list holds the parties of both floors with `mapId` and `started`: a party made
     // with CREATE {mapId, enterImmediately: false} waits (待命) until its leader sends START.
-    const PARTY_MAP_IDS = [20054];
+    const PARTY_ONLY_MAP_ID = 20055;
+    const PARTY_MAP_IDS = [20054, PARTY_ONLY_MAP_ID];
     const PARTY_BROWSE_IDLE_MS = 5000, PARTY_BROWSE_ALONE_MS = 30000;
     const partyCommand = (name, extra, label, options = {}) => action('QINHUANG_COMMAND', { action: name, ...extra },
       '秦皇地宫：' + label, 'party', { responseType: 'QINHUANG_RESPONSE', ...options });
     const partyText = (x) => '「' + x.leaderName + '」的队伍（' + num(x.memberCount) + '/' + num(x.capacity) + '）';
-    // The next party step on the map with 自动组队: out of battle, join the fullest open party, else open one. In battle
+    // With 自动组队, join the fullest open party out of battle, or open one. In battle
     // without a party, or alone in an own party, leave for an open party; two lone leaders meet in the one with the
     // smaller id. A lone battle also stops to open a party, so that the next role can join. Only fighting parties of
-    // this floor count: a waiting one may never start. `blocked(key)` tells the steps refused lately.
+    // this floor count. Floor two always uses party entry, including when 自动组队 is off. `blocked(key)` tells the steps refused lately.
     function partyPlan(s, p, now, { stage = 'idle', members = 0, blocked = () => false } = {}) {
-      const mapId = num(s.role?.mapId);
-      if (!p.battle.party || !PARTY_MAP_IDS.includes(mapId) || (stage !== 'idle' && members > 1)) return null;
+      const fixed = num(p.battle.mapId), current = num(s.role?.mapId);
+      const mapId = fixed === PARTY_ONLY_MAP_ID ? fixed : current, partyOnly = mapId === PARTY_ONLY_MAP_ID;
+      if (!PARTY_MAP_IDS.includes(mapId) || (partyOnly ? fixed !== mapId : !p.battle.party)) return null;
+      if (stage !== 'idle' && (members > 1 || partyOnly && (current !== mapId || members !== 1))) return null;
+      const entry = partyOnly ? { partyMapId: mapId } : undefined;
+      const create = partyCommand('CREATE', { mapId, enterImmediately: true }, '建立队伍', entry);
+      if (!p.battle.party) return stage === 'idle' && !blocked(create.key) ? create : null;
       const list = s.qinhuang;
       if (!list || !(now - num(list.at) < (stage === 'idle' ? PARTY_BROWSE_IDLE_MS : PARTY_BROWSE_ALONE_MS)))
         return partyCommand('BROWSE', {}, '查看队伍', { readOnly: true, inBattle: true, quiet: true });
-      const nick = s.role.nickname, parties = array(list.parties).filter((x) => x?.id != null &&
+      const sameFloor = (x) => x?.id != null && (partyOnly ? num(x.mapId) === mapId && x.started === true :
         (x.mapId == null || num(x.mapId) === mapId) && x.started !== false);
-      const own = members === 1 ? parties.find((x) => x.leaderName === nick) : null;
-      const join = (x) => partyCommand('JOIN', { partyId: x.id }, '加入' + partyText(x));
+      const nick = s.role.nickname, parties = array(list.parties).filter(sameFloor);
+      const alone = members === 1 && (!partyOnly || stage !== 'idle');
+      const own = alone ? (partyOnly && sameFloor(list.myParty) ? list.myParty : parties.find((x) => x.leaderName === nick)) : null;
+      const join = (x) => partyCommand('JOIN', { partyId: x.id }, '加入' + partyText(x), entry);
       const open = parties.filter((x) => x.leaderName !== nick && num(x.memberCount) > 0 &&
           num(x.memberCount) < num(x.capacity) && !blocked(join(x).key) &&
-          (members !== 1 || num(x.memberCount) > 1 || (own && String(x.id) < String(own.id))))
+          (!alone || num(x.memberCount) > 1 || (own && String(x.id) < String(own.id))))
         .sort((a, b) => num(b.memberCount) - num(a.memberCount) || String(a.id).localeCompare(String(b.id)));
-      const create = partyCommand('CREATE', { mapId, enterImmediately: true }, '建立队伍');
       if (stage === 'idle') return open.length ? join(open[0]) : blocked(create.key) ? null : create;
       const leave = (label) => ({ kind: 'partyLeave', family: 'party', key: 'party:leave', label: '秦皇地宫：' + label });
       if (open.length) return leave('停止战斗，去加入' + partyText(open[0]));
-      return !members && !blocked(create.key) ? leave('停止单人战斗，建立队伍') : null;
+      return !partyOnly && !members && !blocked(create.key) ? leave('停止单人战斗，建立队伍') : null;
     }
     // In a 秦皇地宫 party COMBAT_STATE's player, pet and logs are the leader's; each member's own units are in
     // partyMembers [{roleId, player, pet}] (live on 2026-12-01). One member's view: its own units, the logs only when it
@@ -5589,7 +5595,7 @@
       assaultTargets, assaultWeight, assaultAvailable, profileView, gearProfileTarget,
       combatSignature, profileLabel, profileLocked, profileWearable, gearChange, RING_NAMES, ringStage, ringsStatus, ringsPlan, ringsPrepare,
       invasionPlan, invasionDaily, invasionStatus, petOwnerBuffs,
-      PARTY_MAP_IDS, partyPlan, ownCombat, applyBattleDelta,
+      PARTY_MAP_IDS, PARTY_ONLY_MAP_ID, partyPlan, ownCombat, applyBattleDelta,
       farmMap,
       fieldMap,
       gearCheckStart, gearCheckAfter, gearCheckVerdict, gearCheckRestored, gearCheckRollback, gearRejected, gearCheckText,

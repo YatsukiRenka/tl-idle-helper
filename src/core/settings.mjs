@@ -379,6 +379,11 @@ const settingFieldDetails = {
     help: '同一站点的多角色可共用设置，也可分别保存。',
   }),
   'battle.mapId': Object.freeze({ label: '挂机地图' }),
+  'battle.party': Object.freeze({
+    help: '开启后加入同层正在战斗、人数最多且未满的队伍，没有就自己建队；关闭后，一层单人挂机，二层自己建队进入，不加入别人的队伍。' +
+      '队伍里每人都拿到每只怪的全部经验。队里只有自己时，每 30 秒查一次队伍，优先转入人数更多的队伍；两支都只有一人时，进入编号较小的队伍。一层单人战斗也会停下来组队。' +
+      '一层全员阵亡后自动离队重新组队；二层按阵亡恢复开关和每小时阵亡上限处理。',
+  }),
   'battle.smartGoal': Object.freeze({
     label: '智能选图目标',
     choices: SETTING_CHOICES['battle.smartGoal'],
@@ -507,7 +512,7 @@ const SETTING_FIELDS_BASE = Object.freeze(Object.fromEntries(Object.entries(sett
   .map(([path, details]) => [path, Object.freeze({ ...details, valueKind: settingValueKind(path, details) })])));
 
 const SETTING_DEPENDENCIES = Object.freeze({
-  'battle.party': Object.freeze({ path: 'battle.mapId', value: 20054 }),
+  'battle.party': Object.freeze({ path: 'battle.mapId', value: Object.freeze([...TLPolicy.PARTY_MAP_IDS]) }),
   'battle.levelOffset': Object.freeze({ path: 'battle.mapId', value: 0 }),
   'battle.smart': Object.freeze({ path: 'battle.mapId', value: 0 }),
   'battle.smartGoal': 'battle.smart',
@@ -600,6 +605,13 @@ const settingFieldValuesWithDependencies = Object.fromEntries(Object.entries(SET
 const SETTING_FIELDS = Object.freeze(Object.fromEntries(Object.entries(settingFieldValuesWithDependencies)
   .map(([path, details]) => [path, Object.freeze(details)])));
 
+function settingDependencyMet(config, dependsOn) {
+  if (!dependsOn) return true;
+  const { path, value } = typeof dependsOn === 'string' ? { path: dependsOn, value: true } : dependsOn;
+  const actual = path.split('.').reduce((parent, key) => parent?.[key], config);
+  return Array.isArray(value) ? value.includes(actual) : actual === value;
+}
+
 function settingChoicesFor(path, value) {
   const choices = SETTING_CHOICES[path];
   if (SETTING_FIELDS[path]?.choiceFilter === 'include-zero-only-when-selected' && Number(value) !== 0)
@@ -619,4 +631,4 @@ function formatSettingPath(path) {
   return `${group} · ${label}`;
 }
 
-export { SETTING_CHOICES, SETTING_FIELDS, SETTING_GROUP_LABELS, TRADE_RULE_CHOICES, formatSettingPath, settingGroupKey, settingChoicesFor, qualityChoices, tradeCategoryChoices, warehouseKeyChoices };
+export { SETTING_CHOICES, SETTING_FIELDS, SETTING_GROUP_LABELS, TRADE_RULE_CHOICES, formatSettingPath, settingGroupKey, settingChoicesFor, settingDependencyMet, qualityChoices, tradeCategoryChoices, warehouseKeyChoices };
