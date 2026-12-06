@@ -15,10 +15,10 @@ import { configImportChoices, configImportIsIdentical, configImportReport } from
 import { spawnAccountWorker } from './worker-entry.mjs';
 import { runClient } from './client.mjs';
 import { configImportDisclosure } from './ui-overlays.mjs';
+import { createUpdater, latestRelease, downloadUpdate, newerBundle, UPDATE_RESTART } from './update.mjs';
+import { cliVersion } from './version.mjs';
 
-const cliVersion = typeof __TL_CLI_VERSION__ === 'undefined'
-  ? JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')).version || '0.0.0'
-  : __TL_CLI_VERSION__;
+export { cliVersion as version };
 const sites = new Set(['tl', 'tl2', 'tl3']);
 const optionNames = ['help', 'version', 'site', 'username', 'name', 'yes', 'purge', 'autostart', 'relogin-after', 'linuxdo',
   'no-browser', 'preview', 'keep-settings', 'overwrite-settings', 'overwrite-records'];
@@ -35,10 +35,12 @@ export function helpText() {
   tl accounts set <名称|id> [--name 显示名] [--autostart on|off] [--relogin-after 分钟]
   tl accounts remove <名称|id> [--yes] [--purge]
   tl run [名称|id ...]
+  tl update
   tl --version
   tl --help
 
-密码登录通过隐藏输入或标准输入读取密码，linux.do 登录通过油猴脚本获取登录码。没有浏览器时可粘贴登录码。账号密码以明文保存在本机配置目录。`;
+密码登录通过隐藏输入或标准输入读取密码，linux.do 登录通过油猴脚本获取登录码。没有浏览器时可粘贴登录码。账号密码以明文保存在本机配置目录。
+界面版会检查新版本，确认后下载并重新启动；tl update 下载新版本，下次启动生效。设置环境变量 TL_NO_UPDATE=1 可关闭更新。`;
 }
 
 function parseCommandLine(args) {
@@ -530,6 +532,33 @@ async function runWorkers(accounts, home, io, spawnWorker) {
   }
 }
 
+async function updateCommand(home, positionals, values, io, fetch) {
+  rejectUnexpectedOptions(values, new Set());
+  if (positionals.length) throw new Error('用法：tl update');
+  const release = await latestRelease(cliVersion, { fetch });
+  if (!release) {
+    io.stdout.write(`已是最新版本 ${cliVersion}\n`);
+    return;
+  }
+  io.stdout.write(`正在下载 CLI ${release.version}……\n`);
+  await downloadUpdate(home, release, { fetch });
+  io.stdout.write(`已下载 CLI ${release.version}，下次启动生效\n`);
+}
+
+// The TUI restarts in this process after a downloaded update; a bundle that does not load leaves this version.
+async function runInteractive(args, home, io, options, linuxDoLogin) {
+  while (true) {
+    const accounts = await readAccounts(home);
+    assertUniqueAccounts(accounts);
+    const updater = options.updater !== undefined ? options.updater
+      : io.process === process && !io.env.TL_NO_UPDATE ? createUpdater(home, cliVersion) : null;
+    const code = await runClient(accounts, home, io, { ...options, linuxDoLogin, updater });
+    if (code !== UPDATE_RESTART) return code;
+    const next = await newerBundle(home, cliVersion, { onError: (text) => io.stderr.write(`${text}\n`) });
+    if (next) return next.main(args, io, options);
+  }
+}
+
 async function runCommand(home, selectors, values, io, spawnWorker) {
   rejectUnexpectedOptions(values, new Set());
   const accounts = await readAccounts(home);
@@ -545,9 +574,15 @@ export async function main(args = process.argv.slice(2), io = {
   stderr: process.stderr,
   process,
   env: process.env,
-}, { linuxDoLogin = receiveLinuxDoLogin, spawnWorker,
-  spawnImportWorker = spawnAccountWorker, renderClient } = {}) {
+}, options = {}) {
+  const { linuxDoLogin = receiveLinuxDoLogin, spawnWorker, spawnImportWorker = spawnAccountWorker, fetch } = options;
   try {
+    if (!io.env?.TL_NO_UPDATE) {
+      const next = await newerBundle(resolveHome(io.env), cliVersion, {
+        onError: (text) => io.stderr.write(`${text}\n`),
+      }).catch(() => null);
+      if (next) return next.main(args, io, options);
+    }
     const { values, positionals } = parseCommandLine(args);
     if (values.help) {
       io.stdout.write(`${helpText()}\n`);
@@ -563,10 +598,7 @@ export async function main(args = process.argv.slice(2), io = {
         io.stdout.write(`${helpText()}\n`);
         return 2;
       }
-      const home = resolveHome(io.env);
-      const accounts = await readAccounts(home);
-      assertUniqueAccounts(accounts);
-      return await runClient(accounts, home, io, { linuxDoLogin, spawnWorker, renderClient });
+      return await runInteractive(args, resolveHome(io.env), io, options, linuxDoLogin);
     }
 
     const [command, ...argsAfterCommand] = positionals;
@@ -577,6 +609,10 @@ export async function main(args = process.argv.slice(2), io = {
     }
     if (command === 'run') {
       return await runCommand(home, argsAfterCommand, values, io, spawnWorker);
+    }
+    if (command === 'update') {
+      await updateCommand(home, argsAfterCommand, values, io, fetch);
+      return 0;
     }
     throw new Error(`未知命令：${command}`);
   } catch (error) {
