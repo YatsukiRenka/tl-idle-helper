@@ -3,7 +3,9 @@
 // Every start hands over to the newest kept bundle; the TUI hands over in the same process after a download.
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import https from 'node:https';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 
 export const RELEASES_URL = 'https://api.github.com/repos/YatsukiRenka/tl-idle-helper/releases?per_page=30';
@@ -27,15 +29,58 @@ export function updatesDirectory(home) {
   return path.join(home, 'updates');
 }
 
+const NULL_BODY = new Set([101, 204, 205, 304]);
+
+// A fetch-shaped GET over node:https that follows redirects. Its agent takes HTTPS_PROXY / NO_PROXY from the
+// environment (Node 22.21 and later), which fetch ignores; direct GitHub downloads often reset in China. Only update
+// requests use it: the game connection stays direct.
+export function httpsFetch(url, { headers = {}, signal } = {}, redirects = 5) {
+  const agent = new https.Agent({ proxyEnv: process.env });
+  return new Promise((resolve, reject) => {
+    const request = https.get(url, { agent, headers, signal }, (response) => {
+      const { statusCode, headers: received } = response;
+      if (statusCode >= 300 && statusCode < 400 && received.location && redirects > 0) {
+        response.resume();
+        resolve(httpsFetch(new URL(received.location, url).href, { headers, signal }, redirects - 1));
+        return;
+      }
+      const chunks = [];
+      response.on('data', (chunk) => chunks.push(chunk));
+      response.on('error', reject);
+      response.on('end', () => resolve(new Response(NULL_BODY.has(statusCode) ? null : Buffer.concat(chunks),
+        { status: statusCode })));
+    });
+    request.on('error', reject);
+  });
+}
+
+// Network failures are tried three times; an HTTP answer is final.
+async function request(fetch, url, headers, timeout, attempts = 3) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await fetch(url, { headers, signal: AbortSignal.timeout(timeout) });
+    } catch (error) {
+      if (attempt >= attempts) {
+        const detail = error?.cause?.code || error?.code || (error?.name === 'TimeoutError' ? '超时' : error?.message);
+        throw new Error(`网络错误（${detail || error}）`, { cause: error });
+      }
+      await delay(1000 * attempt);
+    }
+  }
+}
+
 function releaseNotes(body) {
   return String(body || '').replace(/\r\n/g, '\n').split(/\n## 下载/)[0].trim();
 }
 
 // The newest CLI release above `currentVersion`, or null.
-export async function latestRelease(currentVersion, { fetch = globalThis.fetch } = {}) {
-  const response = await fetch(RELEASES_URL, {
-    headers: { ...HEADERS, accept: 'application/vnd.github+json' }, signal: AbortSignal.timeout(CHECK_TIMEOUT_MS),
-  });
+export async function latestRelease(currentVersion, { fetch = httpsFetch } = {}) {
+  let response;
+  try {
+    response = await request(fetch, RELEASES_URL, { ...HEADERS, accept: 'application/vnd.github+json' }, CHECK_TIMEOUT_MS);
+  } catch (error) {
+    throw new Error(`检查更新失败：${error.message}`, { cause: error });
+  }
   if (!response.ok) throw new Error(`检查更新失败：HTTP ${response.status}`);
   const releases = await response.json();
   let best = null;
@@ -75,9 +120,14 @@ async function removeBundles(bundles) {
   for (const bundle of bundles) await rm(bundle.file, { force: true });
 }
 
-export async function downloadUpdate(home, release, { fetch = globalThis.fetch, load = loadBundle } = {}) {
+export async function downloadUpdate(home, release, { fetch = httpsFetch, load = loadBundle } = {}) {
   const get = async (url) => {
-    const response = await fetch(url, { headers: HEADERS, signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) });
+    let response;
+    try {
+      response = await request(fetch, url, HEADERS, DOWNLOAD_TIMEOUT_MS);
+    } catch (error) {
+      throw new Error(`下载更新失败：${error.message}`, { cause: error });
+    }
     if (!response.ok) throw new Error(`下载更新失败：HTTP ${response.status}`);
     return Buffer.from(await response.arrayBuffer());
   };
@@ -124,7 +174,7 @@ export async function newerBundle(home, currentVersion, { load = loadBundle, onE
   }
 }
 
-export function createUpdater(home, currentVersion, { fetch = globalThis.fetch } = {}) {
+export function createUpdater(home, currentVersion, { fetch = httpsFetch } = {}) {
   return {
     currentVersion,
     check: () => latestRelease(currentVersion, { fetch }),
