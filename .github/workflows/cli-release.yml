@@ -156,6 +156,11 @@ jobs:
             exit 1
           fi
 
+      # npm shows the package's README.md. The repository's README leads with the userscript; the package gets the
+      # CLI readme instead.
+      - name: Use the CLI readme
+        run: cp docs/npm-readme.md README.md
+
       # The package trusts this workflow on npmjs.com (trusted publisher), so no token and no 2FA prompt;
       # provenance is attached automatically.
       - name: Publish package
