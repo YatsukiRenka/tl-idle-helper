@@ -10,6 +10,10 @@ Node 22 runs the injected SEA entry point as CommonJS with built-in-only `requir
 
 The repository's local `test/` directory is gitignored. If supplied `.js` tests are present and use CommonJS, a local `test/package.json` containing `{"type":"commonjs"}` restores their package scope under the root ESM package.
 
+## Updates
+
+All three install forms run the same `tl.mjs`, so an update is only that file. The TUI looks for the newest `cli-v*` release at start and every six hours; `tl update` does the same on demand. A download is checked against the release's `SHA256SUMS`, imported once to confirm that it exports `main` and the expected `version`, and kept as `<home>/updates/tl-<version>.mjs`. Every start imports the newest kept bundle above its own version from a file URL and hands its arguments over; a bundle that fails to import is renamed to `*.bad` and the running version carries on. After a confirmed download the TUI stops its workers, unmounts, and hands over in the same process. `TL_NO_UPDATE=1` turns all of this off. The smoke test sets it and checks the hand-over separately.
+
 ## Releasing
 
 1. Set the version with `npm version <x.y.z> --no-git-tag-version` and write the notes to `docs/cli-release-notes/<x.y.z>.md`.

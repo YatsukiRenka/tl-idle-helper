@@ -119,6 +119,20 @@ function connectionLabel(connection, seconds) {
   return connection?.retryKind === 'rateLimit' ? `服务器限制登录频率，${wait}` : `${label}，${wait}`;
 }
 
+export function updateText(update) {
+  const notes = String(update.notes || '').replace(/^#+\s*(.+)$/gm, '【$1】').replace(/\n{3,}/g, '\n\n').trim();
+  return [
+    `当前 ${update.from}，新版本 ${update.version}。`,
+    '确认后下载新版本并重新启动：各账号会断线并重新登录，和重新打开 CLI 一样。',
+    ...(notes ? ['', notes] : []),
+  ].join('\n');
+}
+
+function updateBadge(update) {
+  if (!update) return '';
+  return update.state === 'downloading' ? `正在下载 ${update.version}` : `可更新 ${update.version}`;
+}
+
 function topBarText(role, now, width) {
   if (!role) return 'TL挂机助手 · 按 + 添加账号';
   const status = role.status || {};
@@ -403,6 +417,8 @@ export function ClientApp({
   onAddAccount = async () => { throw new Error('添加账号不可用'); },
   onRemoveAccount = async () => { throw new Error('删除账号不可用'); },
   onQuit = () => {},
+  update = null,
+  onUpdate = async () => {},
   mouse,
 }) {
   const terminalSize = useWindowSize();
@@ -617,6 +633,15 @@ export function ClientApp({
 
   const sendAction = React.useCallback(async (action) => {
     if (!action.keepOverlay) closeOverlay();
+    if (action.kind === 'update') {
+      try {
+        await onUpdate();
+        return { ok: true };
+      } catch (error) {
+        toast(sanitizeError(error), 'warning');
+        return { ok: false, message: sanitizeError(error) };
+      }
+    }
     const targetRoleId = action.roleId ?? roleIdRef.current;
     const args = action.args || {};
     try {
@@ -636,7 +661,7 @@ export function ClientApp({
       if (!action.silent) toast(sanitizeError(error), 'warning');
       return { ok: false, message: sanitizeError(error) };
     }
-  }, [closeOverlay, onAction, onCommand, toast]);
+  }, [closeOverlay, onAction, onCommand, onUpdate, toast]);
 
   const confirmOrSend = React.useCallback((action) => {
     const confirmation = actionConfirmation(action);
@@ -716,13 +741,28 @@ export function ClientApp({
     });
     return [
       { id: 'toggle-log', kind: 'button', label: logVisible ? '隐藏日志' : '显示日志', key: 'Ctrl+L' },
+      ...(update?.state === 'available' ? [{ id: 'update-cli', kind: 'button', label: `更新 CLI 到 ${update.version}`, key: '' }] : []),
       ...pageEntries, ...entries,
       ...(roleId == null ? [] : [{ id: 'import-config', kind: 'button', label: '导入配置', key: '' }]),
       ...(roleId == null ? [] : [{
         id: 'remove-account', kind: 'button', label: `删除账号 ${roleLabel(selectedRole)}`, key: '',
       }]),
     ];
-  }, [buttons, logVisible, roleId, selectedRole]);
+  }, [buttons, logVisible, roleId, selectedRole, update]);
+
+  const openUpdate = React.useCallback(() => {
+    if (update?.state !== 'available') return;
+    closeOverlay();
+    setOverlay({ type: 'confirm', title: `更新 CLI ${update.version}`, scrollable: true, text: updateText(update),
+      action: { kind: 'update' } });
+  }, [closeOverlay, setOverlay, update]);
+  // A new version opens its dialog once, as soon as no other dialog is open.
+  const shownUpdate = React.useRef(null);
+  React.useEffect(() => {
+    if (update?.state !== 'available' || overlay || shownUpdate.current === update.version) return;
+    shownUpdate.current = update.version;
+    openUpdate();
+  }, [openUpdate, overlay, update]);
 
   const openPalette = React.useCallback(() => {
     const allEntries = allPaletteEntries();
@@ -866,6 +906,8 @@ export function ClientApp({
         closeOverlay();
         if (active.logVisible === logVisible) toggleLog();
         else toast('目标已变化，请重新选择', 'warning');
+      } else if (selected.id === 'update-cli') {
+        openUpdate();
       } else if (selected.id === 'import-config') {
         beginConfigImport(active.roleId);
       } else if (selected.id === 'remove-account') {
@@ -1361,7 +1403,8 @@ export function ClientApp({
     }
   };
   const clock = formatClock(now);
-  const topWidth = Math.max(1, columns - displayWidth(clock) - 2);
+  const badge = updateBadge(update);
+  const topWidth = Math.max(1, columns - displayWidth(clock) - 2 - (badge ? displayWidth(badge) + 2 : 0));
   const refusal = rowMenu ? overlay.buttons[overlay.selected]?.reason
     : !overlay && focus.context.focused === 'actions' && buttons[Math.min(buttonIndex, buttons.length - 1)]?.reason;
   const actionHint = !overlay && focus.context.focused === 'actions' && buttons.length
@@ -1370,7 +1413,8 @@ export function ClientApp({
     Math.max(1, topWidth - 12));
   const roleWidth = Math.max(1, topWidth - (status ? displayWidth(status) + 2 : 0));
   const topLeft = truncateDisplay(topBarText(selectedRole, now, roleWidth), roleWidth);
-  const topPadding = Math.max(1, columns - displayWidth(topLeft) - displayWidth(clock) - displayWidth(status));
+  const topPadding = Math.max(1, columns - displayWidth(topLeft) - displayWidth(clock) - displayWidth(status) -
+    (badge ? displayWidth(badge) + 2 : 0));
   const footer = truncateDisplay(displayWidth(GLOBAL_KEYS) <= columns ? GLOBAL_KEYS : COMPACT_KEYS, columns);
 
   return html`<${ScreenInputContext.Provider} value=${registerScreenHandler}>
@@ -1380,7 +1424,7 @@ export function ClientApp({
     <${ScreenActionsContext.Provider} value=${registerActions}>
     <${Box} flexDirection="column" width=${columns} height=${rows}>
       <${Box}>
-        <${Text}>${topLeft}${status ? html`<${Text} dimColor>${' '.repeat(topPadding - 1)}${status} </${Text}>` : ' '.repeat(topPadding)}${clock}</${Text}>
+        <${Text}>${topLeft}${status ? html`<${Text} dimColor>${' '.repeat(topPadding - 1)}${status} </${Text}>` : ' '.repeat(topPadding)}${badge ? html`<${Text} color="green">${badge}</${Text}>  ` : ''}${clock}</${Text}>
       </${Box}>
       <${ToastLine} toast=${toasts.at(-1)} columns=${columns} />
       <${Box} flexDirection=${wide ? 'row' : 'column'} height=${bodyRows} flexShrink=${0}>

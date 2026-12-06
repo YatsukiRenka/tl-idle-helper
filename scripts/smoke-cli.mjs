@@ -261,7 +261,7 @@ async function createTargetWorkspace(target, scratchDirectory) {
     reloginAfterRevokeMinutes: 0,
   };
   await writeFile(path.join(home, 'accounts.json'), `${JSON.stringify([account])}\n`, 'utf8');
-  const env = { ...process.env, TL_HOME: home };
+  const env = { ...process.env, TL_HOME: home, TL_NO_UPDATE: '1' };
   delete env.TL_SERVER_URL;
   return { runDirectory, home, env, account };
 }
@@ -278,6 +278,17 @@ async function checkCli(target, scratchDirectory) {
     env,
   });
   assert.match(version.stdout, /脚本\s+\d+(?:\.\d+){1,2}/, `${target.label} did not print core script version`);
+
+  // A downloaded update in <home>/updates takes over at start (the executables import it from a file URL).
+  const handoverHome = path.join(scratchDirectory, 'handover-home');
+  await mkdir(path.join(handoverHome, 'updates'), { recursive: true });
+  const bundle = await readFile(bundleSource, 'utf8');
+  const versionDefine = /cliVersion = "[\d.]+"/;
+  assert.match(bundle, versionDefine, 'bundle has no cliVersion');
+  await writeFile(path.join(handoverHome, 'updates', 'tl-99.0.0.mjs'), bundle.replace(versionDefine, 'cliVersion = "99.0.0"'));
+  const handoverEnv = { ...env, TL_HOME: handoverHome };
+  delete handoverEnv.TL_NO_UPDATE;
+  assertCommand(target, ['--version'], 'CLI 99.0.0 · 脚本 ', { cwd: runDirectory, env: handoverEnv });
 
   const list = assertCommand(target, ['accounts', 'list'], /CLI smoke account.*tl3.*smoke-user.*smoke-account/, {
     cwd: runDirectory,

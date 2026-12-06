@@ -11,6 +11,7 @@ import { createSupervisor, workerError } from './supervisor.mjs';
 import { createTerminalMouse } from './terminal-mouse.mjs';
 import { ClientApp, orderedRoles } from './ui.mjs';
 import { normalizeConfigImportPath } from './config-import.mjs';
+import { CHECK_INTERVAL_MS, UPDATE_RESTART } from './update.mjs';
 
 const html = htm.bind(React.createElement);
 
@@ -117,7 +118,8 @@ export function createConfigImportCommand(sendRequest) {
   };
 }
 
-export async function runClient(accounts, home, io, { linuxDoLogin, spawnWorker, renderClient = render } = {}) {
+export async function runClient(accounts, home, io, { linuxDoLogin, spawnWorker, renderClient = render, updater = null,
+  updateDelay = 3000 } = {}) {
   const preferencesFile = path.join(home, 'cli.json');
   const preferences = readPreferences(preferencesFile);
   let showLog = preferences.showLog !== false;
@@ -132,10 +134,12 @@ export async function runClient(accounts, home, io, { linuxDoLogin, spawnWorker,
   ]));
   const pending = new Map(), subscribers = new Set();
   const abort = new AbortController();
+  // A newer release: { version, notes, from, state: 'available' | 'downloading' }.
+  let availableUpdate = null, release = null, restartForUpdate = false, updateTimer = null;
   let current = snapshot();
 
   function snapshot() {
-    return { roles: [...roles.values()], selectedRoleId, screen, screenParams, showLog };
+    return { roles: [...roles.values()], selectedRoleId, screen, screenParams, showLog, update: availableUpdate };
   }
 
   function publish() {
@@ -329,9 +333,50 @@ export async function runClient(accounts, home, io, { linuxDoLogin, spawnWorker,
     publish();
   }
 
+  async function checkUpdate() {
+    try {
+      const found = await updater.check();
+      if (!found || stopping || availableUpdate?.state === 'downloading') return;
+      release = found;
+      availableUpdate = { version: found.version, notes: found.notes, from: updater.currentVersion, state: 'available' };
+      publish();
+    } catch {
+      // Offline or rate limited: the next check tries again.
+    }
+  }
+
+  function scheduleUpdateCheck(delay) {
+    if (!updater || stopping) return;
+    updateTimer = setTimeout(async () => {
+      await checkUpdate();
+      scheduleUpdateCheck(CHECK_INTERVAL_MS);
+    }, delay);
+    updateTimer.unref?.();
+  }
+
+  // Downloads the release, then stops every worker and the UI; runClient returns UPDATE_RESTART.
+  async function onUpdate() {
+    if (!release || stopping || availableUpdate?.state === 'downloading') return;
+    availableUpdate = { ...availableUpdate, state: 'downloading' };
+    publish();
+    try {
+      await updater.download(release);
+    } catch (error) {
+      if (!stopping) {
+        availableUpdate = { ...availableUpdate, state: 'available' };
+        publish();
+      }
+      throw error;
+    }
+    if (stopping) return;
+    restartForUpdate = true;
+    await stop(0);
+  }
+
   function stop(code = 0) {
     if (stopping) return supervisor.done;
     stopping = true;
+    clearTimeout(updateTimer);
     terminal.disable();
     abort.abort();
     return supervisor.stop(code);
@@ -343,7 +388,7 @@ export async function runClient(accounts, home, io, { linuxDoLogin, spawnWorker,
   };
   const getSnapshot = () => current;
   const callbacks = {
-    onSelectRole, onNavigate, onAddAccount, onRemoveAccount, onToggleLog,
+    onSelectRole, onNavigate, onAddAccount, onRemoveAccount, onToggleLog, onUpdate,
     mouse: terminal.mouse,
     onPreparing: (id, active) => supervisor.send(id, { type: 'preparing', active }),
     onAction: (id, { name, args }) => sendRequest(id, { type: 'action', name, args }),
@@ -373,6 +418,7 @@ export async function runClient(accounts, home, io, { linuxDoLogin, spawnWorker,
     });
     terminalExit = instance.waitUntilExit();
     for (const account of accounts) supervisor.add(account);
+    scheduleUpdateCheck(updateDelay);
     const uiExit = terminalExit.then(() => stop(), (error) => {
       void stop(1);
       throw error;
@@ -382,7 +428,7 @@ export async function runClient(accounts, home, io, { linuxDoLogin, spawnWorker,
     if (selectedRoleId !== null && selectedRoleId !== preferences.lastRoleId) {
       atomicWriteSync(preferencesFile, JSON.stringify({ ...preferences, lastRoleId: selectedRoleId }) + '\n');
     }
-    return code;
+    return restartForUpdate ? UPDATE_RESTART : code;
   } finally {
     io.process.off('exit', processExit);
     io.process.off('SIGINT', interrupt);
