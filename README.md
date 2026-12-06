@@ -1,14 +1,19 @@
+<div align="center">
+
 # TL挂机助手
 
-网页游戏「天龙八部挂机版」（`jayczee.top` 的 tl、tl2、tl3 站点）的 Tampermonkey 托管脚本。它在游戏页面里加一个面板，按你勾选的策略自动处理日常、挂机、成长、装备、宝石、珍兽、商会等操作，受金币和经验预算约束。
+[![油猴脚本](https://img.shields.io/github/v/release/YatsukiRenka/tl-idle-helper?label=%E6%B2%B9%E7%8C%B4%E8%84%9A%E6%9C%AC&logo=tampermonkey)](https://github.com/YatsukiRenka/tl-idle-helper/releases/latest) [![Greasy Fork](https://img.shields.io/greasyfork/v/606230?label=Greasy%20Fork)](https://greasyfork.org/zh-CN/scripts/606230) [![命令行版](https://img.shields.io/npm/v/tl-idle-helper?label=%E5%91%BD%E4%BB%A4%E8%A1%8C%E7%89%88&logo=npm)](https://www.npmjs.com/package/tl-idle-helper) [![Node.js](https://img.shields.io/node/v/tl-idle-helper?label=Node.js&logo=nodedotjs)](https://nodejs.org/) [![构建](https://img.shields.io/github/actions/workflow/status/YatsukiRenka/tl-idle-helper/cli-release.yml?label=%E6%9E%84%E5%BB%BA)](https://github.com/YatsukiRenka/tl-idle-helper/actions/workflows/cli-release.yml) [![许可证](https://img.shields.io/github/license/YatsukiRenka/tl-idle-helper?label=%E8%AE%B8%E5%8F%AF%E8%AF%81)](https://github.com/YatsukiRenka/tl-idle-helper/blob/main/LICENSE)
 
-**安装：[从 GitHub 安装](https://raw.githubusercontent.com/YatsukiRenka/tl-idle-helper/main/tl-autopilot.user.js) · [从 Greasy Fork 安装](https://greasyfork.org/zh-CN/scripts/606230)**
+**[从 GitHub 安装脚本](https://raw.githubusercontent.com/YatsukiRenka/tl-idle-helper/main/tl-autopilot.user.js) · [从 Greasy Fork 安装脚本](https://greasyfork.org/zh-CN/scripts/606230) · [命令行版](#命令行版) · [使用文档](https://github.com/YatsukiRenka/tl-idle-helper/wiki) · [更新日志](https://github.com/YatsukiRenka/tl-idle-helper/releases)**
 
-两处发布的是同一份脚本，之后的更新跟随安装来源。配置保存在浏览器本地，重装或更新脚本不会丢失。
+</div>
 
-不想开浏览器？[命令行版](https://github.com/YatsukiRenka/tl-idle-helper/wiki/命令行版)在终端里运行同一套托管逻辑，可以多账号同时挂机，也能放在 VPS 上。
+网页游戏「天龙八部挂机版」（`jayczee.top` 的 tl、tl2、tl3 站点）的托管助手，有两种用法：
 
-## 三步上手
+- **油猴脚本**：在游戏页面里加一个面板，按你勾选的策略自动处理日常、挂机、成长、装备、宝石、珍兽、商会等操作，受金币和经验预算约束。
+- **命令行版**：不开浏览器，在终端里运行同一套托管逻辑，可以多账号同时挂机，也能放在 VPS 上。见下文[命令行版](#命令行版)。
+
+## 脚本三步上手
 
 1. 安装浏览器扩展 [Tampermonkey](https://www.tampermonkey.net/)。Chrome 和 Edge 还需要在扩展管理页打开“开发者模式”，否则 Tampermonkey 不能运行脚本。
 2. 点上面任一安装链接。GitHub 链接会打开 Tampermonkey 的安装页面，点“安装”；Greasy Fork 在脚本页面点“安装此脚本”。
@@ -28,8 +33,21 @@
 
 ## 注意
 
+- GitHub 和 Greasy Fork 发布的是同一份脚本，之后的更新跟随安装来源。配置保存在浏览器本地，重装或更新脚本不会丢失。
 - 每个页面只能运行一个托管脚本。已有其他托管脚本运行时，TL挂机助手会显示红色提示并保持不启动，请在 Tampermonkey 里只保留一个。
 - 支持 `tl.jayczee.top:1212`、`tl2.jayczee.top:11212`、`tl3.jayczee.top:11212`，配置按站点分别保存。
+
+## 命令行版
+
+在终端里运行的游戏客户端，内置和脚本相同的托管逻辑。不用开浏览器就能同时挂多个账号，也可以手动战斗、整理背包、逛商店，适合常开的电脑和 VPS。
+
+```sh
+npm i -g tl-idle-helper   # 需要 Node.js 22 及以上
+tl accounts add           # 添加账号
+tl                        # 打开终端界面；服务器上用 tl run 无界面运行
+```
+
+没装 Node.js 时，到 [Releases](https://github.com/YatsukiRenka/tl-idle-helper/releases) 里标题为“命令行版”的版本下载对应系统的单文件程序（Windows、Linux、macOS）。0.5.3 起，命令行版会自己检查更新，确认后下载并重新启动。完整说明见 wiki [命令行版](https://github.com/YatsukiRenka/tl-idle-helper/wiki/命令行版)。
 
 ## 文档
 
