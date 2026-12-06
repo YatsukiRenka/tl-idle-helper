@@ -3064,7 +3064,7 @@ import { TLPolicy } from './policy.mjs';
         const ledger = this.ledger?.day === r.day && this.roleId === roleId ? this.ledger :
           readStorage(PREFIX + ':ledger:' + roleId + ':' + r.day, null);
         return { day: r.day, rounds: 0, retries: 0, roundOpen: false, cleared: 0, runs: 0, failures: 0,
-          refusals: 0, lastRunId: null, lastResult: null, ...ledger?.rings };
+          refusals: 0, lastRunId: null, lastResult: null, ...(ledger?.rings?.day === r.day ? ledger.rings : null) };
       }
       waitingForPartyFrame(s, now) {
         const battle = this.prefs.battle;
@@ -3239,7 +3239,8 @@ import { TLPolicy } from './policy.mjs';
         this.saveRingsDaily(d);
       }
       saveLedger() {
-        if (this.ledger) writeStorage(this.ledgerKey(), this.ledger);
+        // Under the ledger's own day: a write after game midnight, before setRole rolls over, must not land on today.
+        if (this.ledger) writeStorage(this.ledgerKey(this.ledger.day), this.ledger);
       }
       setRole(id) {
         this.ensureAutoLockState(id);

@@ -3272,7 +3272,9 @@
       };
     }
     function normalizeLedger(value, day) {
-      const source = value && typeof value === 'object' ? clone(value) : freshLedger(day),
+      // A ledger of another day under this day's key (a write across game midnight) holds nothing of this day.
+      const own = value && typeof value === 'object' && (value.day == null || value.day === day);
+      const source = own ? clone(value) : freshLedger(day),
         out = { ...freshLedger(day), ...source };
       if (source.expAccountingVersion !== 2) {
         out.levelExp = 0;
