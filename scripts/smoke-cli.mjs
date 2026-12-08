@@ -11,6 +11,8 @@ import path from 'node:path';
 import { PassThrough, Writable } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { WebSocketServer } from 'ws';
+import { TLPolicy } from '../src/core/policy.mjs';
+import { buildGameView } from '../src/node/views.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const packageInfo = JSON.parse(await readFile(path.join(root, 'package.json'), 'utf8'));
@@ -467,8 +469,62 @@ async function checkCliInProcess(scratchDirectory) {
   console.log('detached tl.mjs in process: help, version, accounts list, Ink TUI render, terminal mouse modes, login, online, and graceful quit passed');
 }
 
+// A locked worn item leaves its slot with nothing to compare; the bag still renders and the scores follow the lock.
+function checkBagWithLockedEquipment() {
+  const worn = {
+    id: 1, isEquipped: true, isLocked: true,
+    equipTmpl: { id: 1, name: '已穿戴的衣服', slotType: 2, baseStats: { extAtk: 40, extDef: 40 } },
+  };
+  const candidate = {
+    id: 2,
+    equipTmpl: { id: 2, name: '背包中的衣服', slotType: 2, baseStats: { extAtk: 60, extDef: 60 } },
+  };
+  const character = { role: { id: 1, level: 50 }, equipments: [worn, candidate] };
+  const state = {
+    ...character,
+    finalAttributes: { hp: 10000, extAtk: 1200, extDef: 100, precision: 100 },
+    monsters: [{ category: 'MONSTER', level: 50, base: { hp: 8000, extAtk: 500, extDef: 100, avoidance: 20 } }],
+  };
+  const prefs = TLPolicy.config({ market: { bagScoreType: 'combat' } });
+  const bag = (scoringState = state) => {
+    const [item] = buildGameView('bag', { state: { character }, scoring: { state: scoringState, prefs } }).lists.equipment;
+    assert.equal(item.name, candidate.equipTmpl.name);
+    return item;
+  };
+  const score = (item) => Number(item.combatScoreText.match(/^实战评分: ([\d,]+)$/)?.[1].replaceAll(',', ''));
+  const assertUpgrade = (item) => {
+    assert.match(item.scoreLabel, /^▲/);
+    assert.match(item.combatScoreTooltip, /^换上后实战评分 \+(\d+\.\d)%/);
+    assert.ok(Number(item.combatScoreTooltip.match(/\+(\d+\.\d)%/)[1]) > 0, item.combatScoreTooltip);
+  };
+  const assertUnreplaceable = (item) => {
+    assert.match(item.scoreLabelTitle, /\n同部位装备不可替换，无法比较$/);
+    assert.equal(item.combatScoreTooltip, TLPolicy.UNREPLACEABLE_GEAR_TITLE);
+  };
+
+  // The script's own lock does not keep it from changing the item, so the slot compares as if unlocked.
+  const autoLocked = bag({ ...state, autoLockedIds: [worn.id] });
+  assertUpgrade(autoLocked);
+  assert.ok(score(autoLocked) > 0);
+
+  // A player's lock leaves nothing to compare against, and the score is not the one memoized for a free slot.
+  const locked = bag();
+  assertUnreplaceable(locked);
+  assert.ok(score(locked) > 0);
+  assert.notEqual(score(locked), score(autoLocked), 'locked score reused the score of a replaceable slot');
+
+  // Without combat data, the label and the item detail agree that the slot cannot be compared.
+  assertUnreplaceable(bag({ ...state, monsters: [] }));
+
+  worn.isLocked = false;
+  const unlocked = bag();
+  assertUpgrade(unlocked);
+  assert.equal(score(unlocked), score(autoLocked));
+}
+
 async function main() {
   const { mode } = parseOptions(process.argv.slice(2));
+  checkBagWithLockedEquipment();
   if (mode !== 'sea') {
     await access(bundleSource).catch(() => {
       throw new Error(`Build bundle first with npm run bundle:cli (${bundleSource} is missing)`);

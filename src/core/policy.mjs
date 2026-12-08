@@ -856,6 +856,10 @@
     function autoLockedByScript(eq, s) {
       return !!eq && array(s?.autoLockedIds).some(id => num(id) === num(eq.id));
     }
+    // Worn gear the scoring may take off: unlocked, or locked by the script itself.
+    function wornReplaceable(eq, s) {
+      return !eq?.isLocked || autoLockedByScript(eq, s);
+    }
     function equipMoveItems(a, s) {
       const equipments = array(s?.equipments);
       const candidate = equipments.find(e => num(e.id) === num(a.payload?.roleEquipId));
@@ -1140,6 +1144,7 @@
       if (scoringPass?.state === state && scoringPass.worn !== null) return scoringPass.worn;
       const items = array(state.equipments).filter((e) => !!e.isEquipped);
       // Set grouping also depends on template slots and the first matching bag-item fallback.
+      // A lock decides which worn item a candidate can take the place of (gearOptions), so it is part of the key.
       const key = scoringKey([items.map((e) => equipmentInputs(e, state)), array(state.equipSets).map((set) =>
         [set.equipTmplIds, set.memberGroups, set.bonusTiers, set.effects,
           array(parse(set.equipTmplIds, [])).map((id) => {
@@ -1147,7 +1152,7 @@
             if (known) return [id, true, known.slotType];
             const item = array(state.equipments).find((e) => num(e.tmplId || template(e).id) === num(id));
             return [id, !!item, template(item).slotType];
-          })])]);
+          })]), items.map((e) => wornReplaceable(e, state))]);
       if (scoringPass?.state === state) scoringPass.worn = key;
       return key;
     }
@@ -1189,7 +1194,7 @@
         // The score is against the gear without the item it would take the place of (none for a free slot).
         const worn = wornBaseline(state, ctx);
         let best = null;
-        for (const { rest } of gearOptions(eq, worn.items)) {
+        for (const { rest } of gearOptions(eq, worn.items, state)) {
           const out = num(worn.items.find((e) => !rest.includes(e))?.id);
           if (!worn.bases.has(out)) worn.bases.set(out, { value: combatValue(equipmentValues(rest, state, ctx), ctx) });
           const after = combatValue(equipmentValues(rest.concat(eq), state, ctx), ctx);
@@ -1214,7 +1219,7 @@
       const same = others.filter((e) => num(template(e).slotType) === slot);
       const capacity = slotCapacity(slot);
       if (same.length < capacity) return [{ replaced: null, rest: others }];
-      const replaceable = same.filter((e) => !e.isLocked || autoLockedByScript(e, state));
+      const replaceable = same.filter((e) => wornReplaceable(e, state));
       if (!replaceable.length) return [];
       // A one-slot type replaces everything worn of its type, as before.
       if (capacity === 1) return [{ replaced: replaceable[0], rest: others.filter((v) => !replaceable.includes(v)) }];
@@ -1845,7 +1850,7 @@
       // A ring or amulet takes the place that leaves the best gear; replaceId names the item it takes off.
       const options = gearOptions(candidate, equipped, state)
         .map(({ replaced, rest }) => ({ replaceId: replaced ? num(replaced.id) : null, next: rest.concat(candidate) }));
-      if (!options.length) return { current: 0, after: 0, gain: 0, percent: 0 };
+      if (!options.length) return { current: 0, after: 0, gain: 0, percent: 0, unreplaceable: true };
       const multiSlot = slotCapacity(template(candidate).slotType) > 1;
       if (prefs.gear.scoring === 'combat') {
         const ctx = combatContext(state, prefs);
@@ -1901,6 +1906,7 @@
       }
       return cached[type];
     }
+    const UNREPLACEABLE_GEAR_TITLE = '同部位装备不可替换，无法比较';
     function bagScoreLabel(eq, state, prefs, scored = {}) {
       const type = prefs.market.bagScoreType;
       const scoringPrefs = scorePrefs(prefs, type);
@@ -1910,6 +1916,9 @@
       const sign = pct > 0 ? '+' : '';
       const up = pct >= num(prefs.gear?.minGainPercent, 1);
       const short = score >= 10000 ? (score / 10000).toFixed(score >= 100000 ? 0 : 1) + '万' : String(score);
+      if (gain.unreplaceable) {
+        return { text: short, color: '#e0e0e0', title: '战力 ' + score + '\n' + UNREPLACEABLE_GEAR_TITLE };
+      }
       if (gain.pending || scoringPrefs.gear.scoring === 'combat') {
         const signed = (value) => (value >= 0 ? '+' : '') + value.toFixed(1);
         return {
@@ -1932,16 +1941,21 @@
       const combatPrefs = scorePrefs(prefs, 'combat');
       const pending = combatWeights(state, combatPrefs) === null;
       const compare = context?.compare !== false && !item.isEquipped;
-      const gain = compare && !pending ? projectedGain(item, state, combatPrefs) : null;
+      // Whether the item can take a worn item's place does not depend on combat data, so it is known while pending,
+      // and it comes first, as in bagScoreLabel.
+      const powerGain = compare ? projectedGain(item, state, scorePrefs(prefs, 'power')) : null;
+      const unreplaceable = !!powerGain?.unreplaceable;
+      const gain = compare && !pending && !unreplaceable ? projectedGain(item, state, combatPrefs) : null;
       const signed = (value) => (value >= 0 ? '+' : '') + value.toFixed(1);
       return {
         power: Math.round(equipmentScore(item, state, scorePrefs(prefs, 'power'))),
         score: Math.round(equipmentScore(item, state, combatPrefs)),
         pending,
         compare,
-        powerUp: compare && projectedGain(item, state, scorePrefs(prefs, 'power')).gain > 0,
+        powerUp: !!powerGain && powerGain.gain > 0,
         combatUp: !!gain && gain.gain > 0,
-        title: context?.title ?? (pending ? '实战评分等待战斗数据' : gain ?
+        title: context?.title ?? (unreplaceable ? UNREPLACEABLE_GEAR_TITLE :
+          pending ? '实战评分等待战斗数据' : gain ?
           '换上后实战评分 ' + signed(gain.percent) + '%（输出 ' +
           signed(gain.outputPercent) + '%，生存 ' + signed(gain.survivalPercent) + '%）' : ''),
       };
@@ -5033,7 +5047,7 @@
       equipmentScore, equipmentValues, characterScore, SCORE_UNIT, CRIT_CHANCE_OFFSET, scoringDetail, SCORE_ATTRIBUTES,
       scorePrefs, bagScoreLabel, equipmentTooltipInfo, equipmentTooltipScoreText, profileScoreInfo,
       artifactUptime, artifactEffects, artifactAdvice, gearAdvice, PET_LEVEL_HELP,
-      projectedGain, slotCapacity, gearOptions, takeOffFirst, action,
+      projectedGain, slotCapacity, gearOptions, wornReplaceable, UNREPLACEABLE_GEAR_TITLE, takeOffFirst, action,
       countItem,
       bagItem,
       byFunction,
