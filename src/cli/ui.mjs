@@ -85,6 +85,7 @@ function roleLabel(role) {
 }
 
 function shortState(role) {
+  if (role.account?.offline === true) return '已下线';
   if (role.error || role.status?.persistenceError) return '需要处理';
   const connection = role.status?.connection?.state;
   if (connection && connection !== 'online') return CONNECTION_LABELS[connection] || '连接中';
@@ -145,6 +146,7 @@ function topBarText(role, now, width) {
     sectName(activeRole.sect),
     account.site || '',
   ].filter(Boolean);
+  if (account.offline === true) return truncateDisplay([...identity, '已下线'].join(' · '), width);
   const place = activeRole.mapName || '';
   const copper = activeRole.moneyCopper ?? profile?.moneyCopper ?? profile?.money;
   const yuanbao = activeRole.yuanbao ?? profile?.yuanbao ?? profile?.yuanbaoAmount;
@@ -288,7 +290,7 @@ function ScreenContent({ screen, model, status, params, roleId, overlayOpen, col
       <${Text} wrap="truncate-end">下一版本提供</${Text}>
     </${Panel}>`;
   }
-  return html`<${Component} model=${model ?? {}} status=${status} params=${params} roleId=${roleId} overlayOpen=${overlayOpen} columns=${columns} rows=${rows}
+  return html`<${Component} model=${model ?? {}} status=${status ?? undefined} params=${params} roleId=${roleId} overlayOpen=${overlayOpen} columns=${columns} rows=${rows}
     onAction=${onAction} onPreview=${onPreview} onCommand=${onCommand} onNavigate=${onNavigate} onToast=${onToast}
     onRequestImport=${onRequestImport} />`;
 }
@@ -416,6 +418,7 @@ export function ClientApp({
   onCommand = async () => ({ ok: false, message: '指令不可用' }),
   onAddAccount = async () => { throw new Error('添加账号不可用'); },
   onRemoveAccount = async () => { throw new Error('删除账号不可用'); },
+  onSetAccountOffline = async () => { throw new Error('下线或上线账号不可用'); },
   onQuit = () => {},
   update = null,
   onUpdate = async () => {},
@@ -607,9 +610,26 @@ export function ClientApp({
     });
   }, [setOverlay]);
 
+  const setAccountOfflineForRole = React.useCallback(async (account, offline) => {
+    if (account?.id == null) return;
+    closeOverlay();
+    try {
+      await onSetAccountOffline(account.id, offline);
+      const name = account.name || account.username || account.id;
+      toast((offline ? '已下线 ' : '正在上线 ') + name);
+    } catch (error) {
+      toast(sanitizeError(error), 'warning');
+    }
+  }, [closeOverlay, onSetAccountOffline, toast]);
+
   const openRosterMenu = React.useCallback((account) => {
-    openRowMenu([{ key: 'd', label: '删除账号', run: () => openRemoveAccount(account) }]);
-  }, [openRemoveAccount, openRowMenu]);
+    const offline = account?.offline === true;
+    openRowMenu([
+      { key: offline ? 'u' : 'o', label: offline ? '上线' : '下线',
+        run: () => setAccountOfflineForRole(account, !offline) },
+      { key: 'd', label: '删除账号', run: () => openRemoveAccount(account) },
+    ]);
+  }, [openRemoveAccount, openRowMenu, setAccountOfflineForRole]);
 
   const submitRemoveAccount = React.useCallback(async () => {
     const active = overlayRef.current;
@@ -723,9 +743,13 @@ export function ClientApp({
 
   const connection = selectedRole?.status?.connection?.state;
   const buttons = React.useMemo(() => {
+    if (selectedRole?.account?.offline === true) {
+      return [{ key: 'r', label: '上线', binding: 'account-online',
+        run: () => setAccountOfflineForRole(selectedRole.account, false) }, ...screenButtons];
+    }
     if (!['revoked', 'failed'].includes(connection)) return screenButtons;
     return [{ key: 'r', label: '重新登录', binding: 'relogin', run: () => requestCommand('relogin') }, ...screenButtons];
-  }, [connection, requestCommand, screenButtons]);
+  }, [connection, requestCommand, screenButtons, selectedRole, setAccountOfflineForRole]);
   const screenHints = React.useMemo(() => buttons.map(({ key, label }) => [key, label]), [buttons]);
 
   const allPaletteEntries = React.useCallback(() => {
@@ -734,7 +758,7 @@ export function ClientApp({
     }));
     const entries = buttons.flatMap((button) => {
       const captured = button.resolve ? button.resolve() : button;
-      if (!captured) return [];
+      if (!captured || captured.binding === 'account-online') return [];
       return [{
         id: captured.binding, kind: 'button', label: captured.label, key: captured.key || '', reason: captured.reason,
       }];
@@ -744,6 +768,11 @@ export function ClientApp({
       ...(update?.state === 'available' ? [{ id: 'update-cli', kind: 'button', label: `更新 CLI 到 ${update.version}`, key: '' }] : []),
       ...pageEntries, ...entries,
       ...(roleId == null ? [] : [{ id: 'import-config', kind: 'button', label: '导入配置', key: '' }]),
+      ...(roleId == null ? [] : [{
+        id: 'account-offline', kind: 'button', goOffline: selectedRole?.account?.offline !== true,
+        label: (selectedRole?.account?.offline === true ? '上线 ' : '下线 ') + roleLabel(selectedRole),
+        key: selectedRole?.account?.offline === true ? 'r' : '',
+      }]),
       ...(roleId == null ? [] : [{
         id: 'remove-account', kind: 'button', label: `删除账号 ${roleLabel(selectedRole)}`, key: '',
       }]),
@@ -910,6 +939,8 @@ export function ClientApp({
         openUpdate();
       } else if (selected.id === 'import-config') {
         beginConfigImport(active.roleId);
+      } else if (selected.id === 'account-offline') {
+        setAccountOfflineForRole(selectedRole?.account, selected.goOffline);
       } else if (selected.id === 'remove-account') {
         openRemoveAccount(selectedRole?.account);
       } else {
@@ -1212,6 +1243,7 @@ export function ClientApp({
     }
     if (control === 't') {
       if (!selectedRole) return toast('没有可切换托管的角色', 'warning');
+      if (selectedRole.account?.offline === true) return toast('账号已下线');
       const command = selectedRole.status?.enabled ? 'pause' : 'start';
       requestCommand(command, command === 'pause' ? { reason: '手动暂停' } : {});
       return;
