@@ -696,8 +696,11 @@ import { TLRuntime } from '../core/runtime.mjs';
         state.equipments = P.array(state.equipments).map(raw);
         const combat = MarketScore.scorePrefs(prefs, 'combat'),
           weights = P.combatWeights(state, combat), ctx = P.combatContext(state, combat),
+          worn = state.equipments.filter((e) => e.isEquipped),
           structural = JSON.stringify([mode, prefs.gear.scoring, prefs.gear.weights, state.role?.id, state.role?.level,
-            state.equipments.filter((e) => e.isEquipped).map(MarketScore.equipmentSignature), !!ctx, weights !== null,
+            worn.map(MarketScore.equipmentSignature), !!ctx, weights !== null,
+            // A locked worn item cannot be replaced, which changes every gain of its slot.
+            worn.map((e) => P.wornReplaceable(e, state)),
             // The fixed-weight gain prices the blood jade bonus from the attributes once they are there.
             P.num(state.finalAttributes?.hp) > 0]),
           numeric = JSON.stringify([weights, ctx?.defenseWeight]), now = Date.now();
@@ -908,15 +911,23 @@ import { TLRuntime } from '../core/runtime.mjs';
         if (!scored.length) return null;
         const scores = scored.map((v) => Math.round(v.score)),
           min = Math.min(...scores),
-          max = Math.max(...scores);
+          max = Math.max(...scores),
+          // Listings of one name and price share a slot, so they share whether a worn item of it can be replaced.
+          unreplaceable = !!scored[0].gain.unreplaceable;
         if (min !== max)
           return {
             text: (prefs.market.scoreType === 'power' ? '战力 ' : '评分 ') + min + '~' + max + (scored[0].gain.pending ? ' · 待数据' : ''),
             color: scored[0].gain.pending ? '#9e9e9e' : '#ffd54f',
             title: (prefs.market.scoreType === 'power' ? '战力 ' : '') + '同名同价有多件不同属性的商品，评分范围 ' + min + '~' + max +
-              (scored[0].gain.pending ? '\n实战评分等待战斗数据' : ''),
+              (unreplaceable ? '\n' + P.UNREPLACEABLE_GEAR_TITLE : scored[0].gain.pending ? '\n实战评分等待战斗数据' : ''),
           };
         const gain = scored[0].gain;
+        if (unreplaceable)
+          return {
+            text: (prefs.market.scoreType === 'power' ? '战力 ' : '评分 ') + min,
+            color: '#9e9e9e',
+            title: (prefs.market.scoreType === 'power' ? '战力 ' : '装备评分 ') + min + '\n' + P.UNREPLACEABLE_GEAR_TITLE,
+          };
         if (gain.pending || scoringPrefs.gear.scoring === 'combat') {
           const signed = (v) => (v >= 0 ? '+' : '') + v.toFixed(1);
           return { text: '评分 ' + min + (gain.pending ? ' · 待数据' :
