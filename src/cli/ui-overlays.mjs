@@ -14,7 +14,7 @@ export function helpRows(overlay) {
   const lastImport = overlay.configImport;
   const importedAt = lastImport?.at ?? lastImport?.exportedAt;
   return [
-    ...(overlay.rosterFocused ? ['角色栏焦点：右键 / M / Shift+F10 删除账号'] : []),
+    ...(overlay.rosterFocused ? ['角色栏焦点：右键 / M / Shift+F10 下线、上线或删除账号'] : []),
     'Tab / Shift+Tab 切焦点　[ / ] 切屏　, / . 切角色',
     'Ctrl+T 托管　Ctrl+P 命令　Ctrl+L 日志　? 帮助　Esc 返回',
     'Ctrl+C 关闭窗口或双按退出　Ctrl+Q 双按退出',

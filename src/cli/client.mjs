@@ -1,10 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import path from 'node:path';
 import React, { useSyncExternalStore } from 'react';
 import { render } from 'ink';
 import htm from 'htm';
-import { addAccount, removeAccount } from '../node/accounts.mjs';
+import { accountPaths, addAccount, isAccountOffline, removeAccount, setAccountOffline } from '../node/accounts.mjs';
 import { atomicWriteSync } from '../node/host.mjs';
 import { VIEW_SCREENS } from '../node/view-publisher.mjs';
 import { createSupervisor, workerError } from './supervisor.mjs';
@@ -20,6 +21,7 @@ function publicAccount(account) {
     id: account.id, site: account.site,
     username: workerError(account, account.username),
     name: account.name && workerError(account, account.name),
+    ...(isAccountOffline(account) ? { offline: true } : {}),
   };
 }
 
@@ -127,7 +129,7 @@ export async function runClient(accounts, home, io, { linuxDoLogin, spawnWorker,
   const terminal = createTerminalMouse(io.stdin, io.stdout);
   let screen = 'battle', screenParams = {}, selectedRoleId = lastRole?.id ?? null;
   let stopping = false;
-  let removal = null;
+  const accountOperations = new Map();
   const accountRecords = new Map(accounts.map((account) => [account.id, account]));
   const roles = new Map(accounts.map((account) => [
     account.id, { account: publicAccount(account), status: null, models: {}, logs: [], error: null },
@@ -266,12 +268,14 @@ export async function runClient(accounts, home, io, { linuxDoLogin, spawnWorker,
       throw new Error(workerError(values, error.message));
     }
     const accountView = publicAccount(account);
+    // Re-adding an offline account only updates its credentials: offline accounts never get a worker.
+    if (isAccountOffline(account)) message = `${message || '已更新账号'}，账号已下线，按 r 上线`;
     if (!stopping) {
       accountRecords.set(account.id, account);
       update(account.id, { account: accountView });
-      supervisor.add(account);
+      if (!isAccountOffline(account)) supervisor.add(account);
       onSelectRole(account.id);
-      if (roles.get(account.id).status?.connection.state === 'failed') {
+      if (!isAccountOffline(account) && roles.get(account.id).status?.connection.state === 'failed') {
         void sendRequest(account.id, { type: 'command', name: 'relogin', args: {} }).catch(() => {});
       }
     }
@@ -316,13 +320,54 @@ export async function runClient(accounts, home, io, { linuxDoLogin, spawnWorker,
 
   async function onRemoveAccount(id, { purge }) {
     if (stopping) throw new Error('正在退出');
-    if (removal) throw new Error('正在删除账号');
-    removal = removeRole(id, purge);
+    return withAccountOperation(id, () => removeRole(id, purge));
+  }
+
+  function withAccountOperation(id, operation) {
+    if (accountOperations.has(id)) return Promise.reject(new Error('账号正在处理中'));
+    const running = Promise.resolve().then(operation);
+    accountOperations.set(id, running);
+    return running.finally(() => {
+      if (accountOperations.get(id) === running) accountOperations.delete(id);
+    });
+  }
+
+  async function onSetAccountOffline(id, offline) {
+    if (stopping) throw new Error('正在退出');
+    const account = accountRecords.get(id);
+    if (!account) throw new Error('找不到账号');
+    if (isAccountOffline(account) === offline)
+      throw new Error(offline ? '账号已下线' : '账号当前已上线');
+    return withAccountOperation(id, () => offline ? takeOffline(id, account) : bringOnline(id));
+  }
+
+  async function takeOffline(id, account) {
+    // Once the worker has stopped, keep the flag even when the TUI is quitting: the user asked for 下线.
+    await supervisor.stopAccount(id);
+    let updated, failure;
     try {
-      return await removal;
-    } finally {
-      removal = null;
+      updated = await setAccountOffline(home, id, true);
+      if (!updated) throw new Error('找不到账号');
+    } catch (error) {
+      // The worker is already stopped: show the role offline for this session and report the unsaved flag.
+      updated = { ...account, offline: true };
+      failure = new Error(workerError(account, `已下线，但保存下线状态失败：${error.message}`), { cause: error });
     }
+    accountRecords.set(id, updated);
+    update(id, { account: publicAccount(updated), error: null, status: null, models: {} });
+    if (failure) throw failure;
+    return updated;
+  }
+
+  // 上线 is an explicit login like 重新登录: drop a stored 被挤下线 state so the worker logs in as at launch.
+  async function bringOnline(id) {
+    await rm(accountPaths(home, id).revocation, { force: true });
+    const updated = await setAccountOffline(home, id, false);
+    if (!updated) throw new Error('找不到账号');
+    accountRecords.set(id, updated);
+    update(id, { account: publicAccount(updated), error: null });
+    if (!stopping) supervisor.add(updated);
+    return updated;
   }
 
   function onToggleLog(nextValue) {
@@ -388,7 +433,7 @@ export async function runClient(accounts, home, io, { linuxDoLogin, spawnWorker,
   };
   const getSnapshot = () => current;
   const callbacks = {
-    onSelectRole, onNavigate, onAddAccount, onRemoveAccount, onToggleLog, onUpdate,
+    onSelectRole, onNavigate, onAddAccount, onRemoveAccount, onSetAccountOffline, onToggleLog, onUpdate,
     mouse: terminal.mouse,
     onPreparing: (id, active) => supervisor.send(id, { type: 'preparing', active }),
     onAction: (id, { name, args }) => sendRequest(id, { type: 'action', name, args }),
@@ -417,14 +462,14 @@ export async function runClient(accounts, home, io, { linuxDoLogin, spawnWorker,
       maxFps: 30,
     });
     terminalExit = instance.waitUntilExit();
-    for (const account of accounts) supervisor.add(account);
+    for (const account of accounts) if (!isAccountOffline(account)) supervisor.add(account);
     scheduleUpdateCheck(updateDelay);
     const uiExit = terminalExit.then(() => stop(), (error) => {
       void stop(1);
       throw error;
     });
     const code = await Promise.race([supervisor.done, uiExit]);
-    await removal?.catch(() => {});
+    await Promise.allSettled(accountOperations.values());
     if (selectedRoleId !== null && selectedRoleId !== preferences.lastRoleId) {
       atomicWriteSync(preferencesFile, JSON.stringify({ ...preferences, lastRoleId: selectedRoleId }) + '\n');
     }

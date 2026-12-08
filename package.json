@@ -1,6 +1,6 @@
 {
   "name": "tl-idle-helper",
-  "version": "0.5.4",
+  "version": "0.5.5",
   "description": "TL挂机助手：油猴脚本与命令行版",
   "license": "MIT",
   "engines": {

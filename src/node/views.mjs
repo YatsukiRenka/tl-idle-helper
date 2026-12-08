@@ -302,6 +302,7 @@ function itemModel(item, kind, character, scoring = null) {
     gemmedOrEnhanced: hasGems || number(equipment?.enhanceLevel) > 0,
     description: item.description || item.descTpl || itemTemplate.description || itemTemplate.descTpl || equipmentTemplate.description || equipmentTemplate.descTpl || '',
     useEffect: parseJson(itemTemplate.useEffect, itemTemplate.useEffect || []),
+    extraData: item.extraData ?? null,
     attributes: {
       base: attributeRows(baseStats),
       random: attributeRows(randomStats),

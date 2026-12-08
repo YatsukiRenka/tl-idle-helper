@@ -6,7 +6,7 @@ import { StringDecoder } from 'node:string_decoder';
 import { parseArgs } from 'node:util';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { addAccount, assertUniqueAccounts, findAccount, readAccounts, removeAccount, selectAccount, setAccount } from '../node/accounts.mjs';
+import { addAccount, assertUniqueAccounts, findAccount, isAccountOffline, readAccounts, removeAccount, selectAccount, setAccount } from '../node/accounts.mjs';
 import { resolveHome } from '../node/home.mjs';
 import { LINUXDO_USERSCRIPT_URL, receiveLinuxDoLogin } from './linuxdo.mjs';
 import { createSupervisor, workerError } from './supervisor.mjs';
@@ -223,7 +223,7 @@ function writeImportHint(io) {
 }
 
 function accountLine(account) {
-  return `${accountLabel(account)}  ${singleLine(account.site)}  ${singleLine(account.username)}  ${singleLine(account.id)}`;
+  return `${accountLabel(account)}  ${singleLine(account.site)}  ${singleLine(account.username)}  ${singleLine(account.id)}${isAccountOffline(account) ? '  已下线' : ''}`;
 }
 
 async function listAccounts(home, stdout) {
@@ -563,7 +563,16 @@ async function runCommand(home, selectors, values, io, spawnWorker) {
   rejectUnexpectedOptions(values, new Set());
   const accounts = await readAccounts(home);
   assertUniqueAccounts(accounts);
-  const selected = resolveRunAccounts(accounts, selectors);
+  let selected;
+  if (selectors.length) selected = resolveRunAccounts(accounts, selectors);
+  else {
+    const offline = accounts.filter(isAccountOffline);
+    for (const account of offline)
+      io.stdout.write(`${accountLabel(account)} 已下线，跳过（tl run ${accountLabel(account)} 可单独运行）\n`);
+    selected = accounts.filter((account) => !isAccountOffline(account));
+    if (accounts.length && !selected.length && offline.length)
+      throw new Error('没有可运行的账号：所有账号都已下线');
+  }
   if (!selected.length) throw new Error('没有可运行的账号，请先使用 tl accounts add 添加账号');
   return runWorkers(selected, home, io, spawnWorker);
 }

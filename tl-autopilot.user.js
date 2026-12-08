@@ -2479,10 +2479,10 @@
           (off.unequipName ? '（换下「' + off.unequipName + '」）' : ''),
         'gear', { inBattle: true, profileSwitch: profile, ...off });
     }
-    function ringPotion(s, attr, missing, prefix) {
+    function ringPotion(s, attr, missing, prefix, maximum) {
       if (!(missing > 0)) return null;
       const choices = array(s.bagItems).filter(b => bagUsable(s, b))
-        .map(bag => ({ bag, heal: potionEffect(bag.itemTmpl, attr) })).filter(c => c.heal > 0);
+        .map(bag => ({ bag, heal: potionEffect(bag.itemTmpl, attr, maximum) })).filter(c => c.heal > 0);
       // Prefer covering the deficit, then the closest heal on either side of it.
       choices.sort((a, b) => Number(b.heal >= missing) - Number(a.heal >= missing) ||
         Math.abs(a.heal - missing) - Math.abs(b.heal - missing) || b.bag.count - a.bag.count);
@@ -2506,7 +2506,7 @@
         .filter(c => c.kind === attr.toLowerCase()).map(c => num(c.readyAt) - now));
       let potionWait = 0;
       for (const [attr, value, max] of [['HP', state.hp, state.maxHp], ['MP', state.mp, state.maxMp]]) {
-        const drink = open(attr) && value != null && max > 0 && ringPotion(s, attr, max - value, prefix);
+        const drink = open(attr) && value != null && max > 0 && ringPotion(s, attr, max - value, prefix, max);
         if (!drink) continue;
         const wait = cooling(attr);
         if (!wait) return { action: drink };
@@ -3021,8 +3021,12 @@
       return { weight: failed ? 1 : Math.round(Math.max(0.5, danger) * 100) / 100,
         ratio, low, sustain, burst, danger, failed, hours: battle / 3600000, safe: !failed && !danger };
     }
+    // The game lists some potions at price 0 (金丹葫芦): no shop sells them, so they count only when owned.
+    const unsoldPotion = (t) => t?.price != null && !(num(t.price) > 0);
+    // Heal capacity counts what the role can actually drink.
     function healPerSecond(s) {
-      return potionEffect(potionChoices(s, 'HP')[0], 'HP') / 3;
+      const usable = potionChoices(s, 'HP').find((t) => !unsoldPotion(t) || countItem(s, t.id) > 0);
+      return potionEffect(usable, 'HP', s.maxAttrs?.hp) / 3;
     }
     function scoringStatus(s, p) {
       const survival = s?.survival || null;
@@ -3148,10 +3152,14 @@
       return result(chosen, 'best', prefix + '「' + chosen.name + '」' +
         (chosen === best ? '实测最高 ' : '收益接近，继续挂机 ') + (battle.smartGoal === 'gold' ? statsCoins : statsNumber)(chosen.rate) + '/时');
     }
-    function potionEffect(item, attr) {
+    function isPotionEffect(effect, attr) {
+      return ['HEAL', 'HEAL_PERCENT'].includes(String(effect?.type || '').toUpperCase()) &&
+        (attr == null || String(effect?.attr || '').toUpperCase() === String(attr).toUpperCase());
+    }
+    function potionEffect(item, attr, maximum = 0) {
       return array(parse(item?.useEffect || item?.use_effect, []))
-        .filter((e) => e.type === 'HEAL' && e.attr === attr)
-        .reduce((n, e) => n + num(e.value), 0);
+        .filter((e) => isPotionEffect(e, attr))
+        .reduce((n, e) => n + num(e.value) * (String(e.type).toUpperCase() === 'HEAL_PERCENT' ? Math.max(0, num(maximum)) / 100 : 1), 0);
     }
     // A bound and an unbound stack of one item are different kinds: an unbound stack stays tradeable in the bag.
     const stackKind = item => item.itemId + ':' + (item.isBound ? 1 : 0);
@@ -3159,7 +3167,8 @@
       const known = new Set(array(warehouseItems).filter(item => item?.count >= 1 && item.itemId != null)
         .map(stackKind));
       return array(bagItems).filter(item => item?.id != null && item.count >= 1 && known.has(stackKind(item)) &&
-        MATERIAL_TYPES.includes(item.itemTmpl?.type) && !['HP', 'MP', 'hp', 'mp'].some(attr => potionEffect(item.itemTmpl, attr) > 0) &&
+        MATERIAL_TYPES.includes(item.itemTmpl?.type) && !array(parse(item.itemTmpl?.useEffect || item.itemTmpl?.use_effect, []))
+          .some(effect => ['HP', 'MP'].some(attr => isPotionEffect(effect, attr))) &&
         !keep(item))
         .map(({ id, itemId, count, itemTmpl }) => ({ bagItemId: id, itemId, count, name: itemTmpl.name }));
     }
@@ -3187,19 +3196,23 @@
       for (const b of array(s.bagItems)) if (b.itemTmpl) templates.set(num(b.itemId), b.itemTmpl);
       return [...templates.values()]
         .filter((t) => num(t.reqLevel) <= num(s.role.level))
-        .map((t) => ({ template: t, heal: potionEffect(t, attr) }))
-        .filter((entry) => entry.heal > 0)
+        .filter((t) => array(parse(t.useEffect || t.use_effect, [])).some(effect => isPotionEffect(effect, attr)))
+        .map((t) => ({ template: t, heal: potionEffect(t, attr, s.maxAttrs?.[attr === 'HP' ? 'hp' : 'mp']) }))
         .sort((a, b) => b.heal - a.heal).map((entry) => entry.template);
     }
+    function goldOffer(s, template) {
+      return array(s.shopItems).find((i) => num(i.itemId) === num(template.id) &&
+        (i.currencyType == null || num(i.currencyType) === 1) && num(i.price) > 0);
+    }
     function potionOrder(list, attr, s, p) {
-      const scores = new Map(list.map((t) => [t, potionEffect(t, attr)])), heal = (t) => scores.get(t),
+      const max = num(s.maxAttrs?.[attr === 'HP' ? 'hp' : 'mp']),
+        scores = new Map(list.map((t) => [t, potionEffect(t, attr, max)])), heal = (t) => scores.get(t),
         strong = list.toSorted((a, b) => heal(b) - heal(a));
       if (p.potions.order === 'strong') return strong;
       if (p.potions.order === 'weak') return strong.reverse();
       // fit: smallest potion that refills the gap at the trigger threshold first,
       // then the weaker ones strongest-first as fallback when stock runs out.
-      const max = num(s.maxAttrs?.[attr === 'HP' ? 'hp' : 'mp']),
-        threshold = attr === 'HP' ? p.potions.hpThreshold : p.potions.mpThreshold,
+      const threshold = attr === 'HP' ? p.potions.hpThreshold : p.potions.mpThreshold,
         gap = (max * (100 - threshold)) / 100;
       if (!(gap > 0)) return strong;
       const enough = strong.filter((t) => heal(t) >= gap).reverse(),
@@ -3209,11 +3222,12 @@
     function potionPick(s, p, attr, now = Date.now()) {
       const key = attr === 'HP' ? 'hp' : 'mp';
       if (p.potions.order !== 'smart' || !p.potions.autoChoose || p.potions[key + 'Priority'].length) return null;
+      // An owned potion the game prices at 0 (金丹葫芦) is free; flat potions keep needing a gold offer.
       const candidates = potionChoices(s, attr).flatMap((template) => {
-        const offer = array(s.shopItems).find((i) => num(i.itemId) === num(template.id) &&
-          (i.currencyType == null || num(i.currencyType) === 1) && num(i.price) > 0);
-        const heal = potionEffect(template, attr);
-        return offer ? [{ template, perSecond: heal / 3, efficiency: heal / num(offer.price) }] : [];
+        const offer = goldOffer(s, template);
+        const heal = potionEffect(template, attr, s.maxAttrs?.[key]);
+        return offer || (unsoldPotion(template) && countItem(s, template.id) > 0)
+          ? [{ template, perSecond: heal / 3, efficiency: offer ? heal / num(offer.price) : Infinity }] : [];
       });
       if (!candidates.length) return null;
       const rates = s.combat, strongest = candidates[0], need = num(rates?.[attr === 'HP' ? 'hpLossPerSec' : 'mpUsePerSec']);
@@ -3231,7 +3245,7 @@
       if (!p.potions.autoThreshold || !rates || rates.mapId !== s.role.mapId || rates.seconds < 120) return configured;
       const hp = parse(s.role.settings, {}).hp || {}, pick = potionPick(s, p, 'HP', now);
       const template = pick?.template || array(hp.priority).map((id) => potionChoices(s, 'HP').find((t) => num(t.id) === num(id) && countItem(s, id) > 0)).find(Boolean);
-      const healPct = rates.maxHp > 0 ? potionEffect(template, 'HP') / rates.maxHp * 100 : 0;
+      const healPct = rates.maxHp > 0 ? potionEffect(template, 'HP', rates.maxHp) / rates.maxHp * 100 : 0;
       const needed = rates.lastDeathAt > 0 && now - rates.lastDeathAt < 1800000 ? 80 : Math.ceil((2 * rates.worstLoss10Pct - 3 * healPct + 10) / 5) * 5;
       const target = Math.min(80, Math.max(10, configured, needed));
       return hp.threshold >= target && hp.threshold <= target + 10 && hp.threshold >= configured ? hp.threshold : target;
@@ -4121,25 +4135,14 @@
       }
       if (p.shop.enabled) {
         for (const attr of ['HP', 'MP']) {
-          const t = potionPick(s, p, attr, now)?.template || potionChoices(s, attr).find((t) =>
-            array(s.shopItems).some(
-              (i) =>
-                num(i.itemId) === num(t.id) &&
-                (!i.currencyType || num(i.currencyType) === 1) &&
-                num(i.price) > 0,
-            ),
-          );
+          const pick = potionPick(s, p, attr, now)?.template,
+            t = pick && goldOffer(s, pick) ? pick : potionChoices(s, attr).find((t) => goldOffer(s, t));
           if (!t) continue;
           const owned = countItem(s, t.id),
             restocking = ledger.restock?.[num(t.id)];
           if (owned >= p.shop.targetStock || (owned >= p.shop.minimumStock && !restocking))
             continue;
-          const offer = array(s.shopItems).find(
-            (i) =>
-              num(i.itemId) === num(t.id) &&
-              (!i.currencyType || num(i.currencyType) === 1) &&
-              num(i.price) > 0,
-          );
+          const offer = goldOffer(s, t);
           const quantity = Math.min(
             p.shop.targetStock - countItem(s, t.id),
             p.shop.maxBatch,
@@ -4988,7 +4991,8 @@
           .map((id) => ({ id, name: profileLabel(id) })),
       ];
       if (Array.isArray(s.bagItems) && (array(s.potionTemplates).length || array(s.bagItems).some((item) =>
-        item?.itemTmpl && ['HP', 'MP'].some((attr) => potionEffect(item.itemTmpl, attr) > 0)))) {
+        array(parse(item?.itemTmpl?.useEffect || item?.itemTmpl?.use_effect, []))
+          .some(effect => ['HP', 'MP'].some(attr => isPotionEffect(effect, attr)))))) {
         result['potions.hpPriority'] = rows(potionChoices(s, 'HP'));
         result['potions.mpPriority'] = rows(potionChoices(s, 'MP'));
       }
@@ -5077,7 +5081,7 @@
       smartMap,
       statsNumber, coins, statsCoins,
       doubleExpUntil,
-      potionEffect,
+      isPotionEffect, potionEffect,
       sortDepositPlan, warehouseItemPlans, withdrawBagShortfall, bagCellItem, bagTabItems, warehouseTabItems, warehouseKeys, keysMatch, shortcutConflicts,
       loadoutProtection, filterUnsavedGear,
       potionChoices,
@@ -6129,7 +6133,8 @@ function formatSettingPath(path) {
       bridge.syncTargetRole?.(P.num(role?.id));
       const s = { role, maps: field('maps'), bagItems: field('bagItems'),
         potionTemplates: bridge.cache.potions, monsterTemplates: bridge.cache.monsterTemplates,
-        lastMapId: bridge.cache.targets.mapId, aoeTargets: bridge.cache.targets.alive };
+        lastMapId: bridge.cache.targets.mapId, aoeTargets: bridge.cache.targets.alive,
+        maxAttrs: { hp: P.num(field('finalAttributes')?.hp), mp: P.num(field('finalAttributes')?.mp) } };
       const selected = P.scoreTargets(s, prefs, farmTargets(bridge.cache.targets, s.maps));
       const pressure = bridge.pressure?.(s.maps), heal = P.healPerSecond(s),
         survival = P.survivalWeight(pressure, heal), held = bridge.scoringHold;
@@ -6509,14 +6514,15 @@ function formatSettingPath(path) {
         this.save();
       }
       potions(d, context, b) {
-        const effects = (d.effects || []).filter((v) => v.type === 'HEAL');
+        const effects = P.array(d.effects).filter((effect) => P.isPotionEffect(effect));
         for (const effect of effects) {
-          if (effect.attr === 'HP') {
+          if (P.isPotionEffect(effect, 'HP')) {
             b.hpPotions++;
             // Buckets from before this figure existed stay without it: their potion heal is unknown.
-            if (b.potionHp !== undefined) b.potionHp += Math.max(0, Number(effect.value) || 0);
+            if (b.potionHp !== undefined) b.potionHp += Math.max(0,
+              P.potionEffect({ useEffect: [effect] }, 'HP', context.maxAttrs?.hp));
           }
-          if (effect.attr === 'MP') b.mpPotions++;
+          if (P.isPotionEffect(effect, 'MP')) b.mpPotions++;
         }
         if (effects.length) b.potion += context.potionPrice((d.message || '').replace(/^使用了 /, ''));
       }
@@ -8075,6 +8081,7 @@ function formatSettingPath(path) {
           const settings = packet.type === 'COMBAT_REWARD'
             ? this.bridge.marketPages?.readRewardSettings?.(packet, character) ?? P.parse(role.settings, {}) ?? {} : {};
           this.stats.record(packet, { roleId: role.id, mapId: role.mapId, saleBalance, viewVersion: character?.viewVersion,
+            maxAttrs: character?.finalAttributes,
             doubleExp: settings.doubleExp?.buffExpireTime > Date.now(),
             potionPrice: (name) => Number(arraySafe(this.bridge.cache.potions).find((p) => p.name === name)?.price) || 0 });
         };
@@ -13862,7 +13869,7 @@ function formatSettingPath(path) {
       gemsWarehouse: '合成所需宝石或合成符在背包不足时，从仓库取出缺少数量。取出后会留在背包，直到计划合成完成或取消。',
       petsWarehouse: '孵化珍兽蛋时，背包不足才从仓库取出所需数量。取出后会留在背包，直到计划孵化完成或取消。',
       lock: '脚本会锁定符合条件的背包装备和穿戴装备。脚本只会解除自己加的锁；手动锁定的装备会保留。关闭自动锁定本身不会解锁装备。切换装备方案或存入仓库前，脚本会先解除自己加的锁，操作后再按条件锁定。若希望保持解锁，请先关闭自动锁定并保存，再点击“解除脚本加的锁”；否则符合条件的装备可能重新锁定。',
-      potions: "回血量长期等于掉血量，阈值高低不改变吃药数量，只决定安全余量。智能顺序按实测的每秒掉血和耗蓝，选回复速度够用、每金币回复最多的药，并改买这种药；血量低于 35% 或阵亡后一段时间内改用最强的药。",
+      potions: "回血量长期等于掉血量，阈值高低不改变吃药数量，只决定安全余量。智能顺序按实测的每秒掉血和耗蓝，选回复速度够用、每金币回复最多的药，并改买这种药；背包里有商店不卖的药（如金丹葫芦）时算作免费、够用就优先吃，补货仍买金币药；血量低于 35% 或阵亡后一段时间内改用最强的药。",
       potionOrder: "游戏自动回复每次只用一颗药且有冷却。智能选择会按“最大值×(100%−阈值)”算出触发时的缺口，优先用刚好补满缺口的最小药，补不满的低级药排在后面兜底。填写指定模板ID时按填写顺序。",
       budget: "按本机日期统计。人物升级按目标等级和保留经验执行。技能升级受每日经验额度限制。",
       limits: "两项每日额度及各功能的每日操作上限填 0 均表示不限（仍受保留金币、保留经验约束）。保存不会清零已用额度。托管暂停时，保存后需点击“开始托管”。",

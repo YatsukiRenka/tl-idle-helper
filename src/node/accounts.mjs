@@ -64,7 +64,18 @@ export async function readAccounts(home) {
     throw new Error('accounts.json 格式无效', { cause: error });
   }
   if (!Array.isArray(accounts)) throw new Error('accounts.json 格式无效：预期为账号数组');
-  return accounts;
+  return accounts.map(normalizeAccount);
+}
+
+function normalizeAccount(account) {
+  if (!account || typeof account !== 'object' || Array.isArray(account) ||
+      account.offline === true || !Object.hasOwn(account, 'offline')) return account;
+  const { offline: _offline, ...normalized } = account;
+  return normalized;
+}
+
+export function isAccountOffline(account) {
+  return account?.offline === true;
 }
 
 export async function writeAccounts(home, accounts) {
@@ -74,7 +85,7 @@ export async function writeAccounts(home, accounts) {
   try {
     const handle = await open(temp, 'wx', 0o600);
     try {
-      await handle.writeFile(`${JSON.stringify(accounts, null, 2)}\n`, 'utf8');
+      await handle.writeFile(`${JSON.stringify(accounts.map(normalizeAccount), null, 2)}\n`, 'utf8');
       if (process.platform !== 'win32') await handle.chmod(0o600);
       await handle.sync();
     } finally {
@@ -215,6 +226,18 @@ export function setAccount(home, selector, options) {
     if (!selected) return { accounts, value: null };
     const updated = { ...selected };
     applyAccountOptions(updated, options);
+    return { accounts: accounts.map((entry) => entry === selected ? updated : entry), value: updated };
+  });
+}
+
+export function setAccountOffline(home, selector, offline) {
+  if (typeof offline !== 'boolean') throw new TypeError('offline must be a boolean');
+  return updateAccounts(home, (accounts) => {
+    const selected = selectAccount(accounts, selector);
+    if (!selected) return { accounts, value: null };
+    const updated = { ...selected };
+    if (offline) updated.offline = true;
+    else delete updated.offline;
     return { accounts: accounts.map((entry) => entry === selected ? updated : entry), value: updated };
   });
 }

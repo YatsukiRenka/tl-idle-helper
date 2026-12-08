@@ -331,7 +331,7 @@ function actionPlan(name, args, state, connection, now, storage) {
       if (!item) return { error: '道具不存在' };
       if (item.directUsable !== true) return { error: item.useHint || '该道具无法直接使用，请在对应功能中使用' };
       const effects = parseEffects(item.itemTmpl?.useEffect);
-      const potionKinds = new Set(effects.filter((effect) => effect.type === 'HEAL')
+      const potionKinds = new Set(effects.filter((effect) => TLPolicy.isPotionEffect(effect))
         .map((effect) => String(effect.attr).toLowerCase()).filter((kind) => kind === 'hp' || kind === 'mp'));
       for (const kind of potionKinds) {
         const cooldown = state.character.potionCooldowns.find((entry) => entry.kind === kind);
@@ -611,8 +611,7 @@ function validatePotionPriorities(state, hp, mp, previous = {}) {
         Number(potion.id ?? potion.itemId ?? potion.itemTmpl?.id) === id);
       if (!template) return '药品列表已更新，请重新选择';
       const effects = parseEffects(template.useEffect ?? template.itemTmpl?.useEffect);
-      const supportsKind = effects.some((effect) => effect.type === 'HEAL' &&
-        String(effect.attr).toLowerCase() === kind);
+      const supportsKind = effects.some((effect) => TLPolicy.isPotionEffect(effect, kind));
       if (!supportsKind) return kind === 'hp' ? '该药品无法恢复气血' : '该药品无法恢复内力';
     }
   }

@@ -427,7 +427,8 @@ import { TLPolicy } from './policy.mjs';
       bridge.syncTargetRole?.(P.num(role?.id));
       const s = { role, maps: field('maps'), bagItems: field('bagItems'),
         potionTemplates: bridge.cache.potions, monsterTemplates: bridge.cache.monsterTemplates,
-        lastMapId: bridge.cache.targets.mapId, aoeTargets: bridge.cache.targets.alive };
+        lastMapId: bridge.cache.targets.mapId, aoeTargets: bridge.cache.targets.alive,
+        maxAttrs: { hp: P.num(field('finalAttributes')?.hp), mp: P.num(field('finalAttributes')?.mp) } };
       const selected = P.scoreTargets(s, prefs, farmTargets(bridge.cache.targets, s.maps));
       const pressure = bridge.pressure?.(s.maps), heal = P.healPerSecond(s),
         survival = P.survivalWeight(pressure, heal), held = bridge.scoringHold;
@@ -807,14 +808,15 @@ import { TLPolicy } from './policy.mjs';
         this.save();
       }
       potions(d, context, b) {
-        const effects = (d.effects || []).filter((v) => v.type === 'HEAL');
+        const effects = P.array(d.effects).filter((effect) => P.isPotionEffect(effect));
         for (const effect of effects) {
-          if (effect.attr === 'HP') {
+          if (P.isPotionEffect(effect, 'HP')) {
             b.hpPotions++;
             // Buckets from before this figure existed stay without it: their potion heal is unknown.
-            if (b.potionHp !== undefined) b.potionHp += Math.max(0, Number(effect.value) || 0);
+            if (b.potionHp !== undefined) b.potionHp += Math.max(0,
+              P.potionEffect({ useEffect: [effect] }, 'HP', context.maxAttrs?.hp));
           }
-          if (effect.attr === 'MP') b.mpPotions++;
+          if (P.isPotionEffect(effect, 'MP')) b.mpPotions++;
         }
         if (effects.length) b.potion += context.potionPrice((d.message || '').replace(/^使用了 /, ''));
       }
@@ -2373,6 +2375,7 @@ import { TLPolicy } from './policy.mjs';
           const settings = packet.type === 'COMBAT_REWARD'
             ? this.bridge.marketPages?.readRewardSettings?.(packet, character) ?? P.parse(role.settings, {}) ?? {} : {};
           this.stats.record(packet, { roleId: role.id, mapId: role.mapId, saleBalance, viewVersion: character?.viewVersion,
+            maxAttrs: character?.finalAttributes,
             doubleExp: settings.doubleExp?.buffExpireTime > Date.now(),
             potionPrice: (name) => Number(arraySafe(this.bridge.cache.potions).find((p) => p.name === name)?.price) || 0 });
         };
