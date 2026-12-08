@@ -163,8 +163,7 @@ function actionForItem(item, tab) {
 function potionCatalog(potions, resource) {
   return potions.filter((potion) => {
     const effects = Array.isArray(potion.effect) ? potion.effect : [potion.effect];
-    return effects.some((effect) => String(effect?.type || '').toUpperCase() === 'HEAL' &&
-      String(effect?.attr ?? effect?.resource ?? '').toUpperCase() === resource);
+    return effects.some((effect) => TLPolicy.isPotionEffect(effect, resource));
   });
 }
 

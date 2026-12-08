@@ -2,6 +2,8 @@ import { TLPolicy } from '../core/policy.mjs';
 import { displayWidth, qualityName, wrapDisplay } from './ui-format.mjs';
 
 const ENHANCE_PERCENT = [0, 10, 20, 30, 45, 65, 90, 120, 155, 195];
+const JIN_DAN_GOURD_TEMPLATE_ID = 31000000;
+const JIN_DAN_GOURD_USES = 50;
 const ATTRIBUTE_LABELS = Object.freeze({
   1: '气血', 2: '内力', 3: '外攻', 4: '内攻', 5: '外防', 6: '内防', 7: '命中', 8: '闪避',
   9: '会心攻击', 10: '会心防御', 11: '冰攻', 12: '火攻', 13: '毒攻', 14: '玄攻',
@@ -36,6 +38,18 @@ function parseObject(value) {
     return parsed && typeof parsed === 'object' ? parsed : {};
   } catch {
     return {};
+  }
+}
+
+function gourdRemainingUses(extraData) {
+  try {
+    const data = typeof extraData === 'string' ? JSON.parse(extraData) : extraData || {};
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return 0;
+    const uses = data.jinDanUses === undefined ? 0 : data.jinDanUses;
+    return Number.isInteger(uses) && uses >= 0 && uses < JIN_DAN_GOURD_USES
+      ? JIN_DAN_GOURD_USES - uses : 0;
+  } catch {
+    return 0;
   }
 }
 
@@ -168,8 +182,12 @@ function effectLines(value, width) {
   const effects = Array.isArray(value) ? value : Object.values(parseObject(value));
   return effects.flatMap((effect) => {
     if (!effect || typeof effect !== 'object') return [];
-    if (effect.type === 'HEAL') {
-      const resource = effect.attr === 'HP' ? '血量' : '内力';
+    if (TLPolicy.isPotionEffect(effect)) {
+      if (String(effect.type).toUpperCase() === 'HEAL_PERCENT') {
+        const resource = String(effect.attr).toUpperCase() === 'HP' ? '生命值' : '内力值';
+        return wrapDisplay(`每次回复最大${resource}的 ${effect.value}%`, width);
+      }
+      const resource = String(effect.attr).toUpperCase() === 'HP' ? '血量' : '内力';
       return wrapDisplay(`回复${resource} +${effect.value}`, width);
     }
     if (effect.type === 'DOUBLE_EXP_BUFF') {
@@ -301,6 +319,10 @@ export function itemDetailLines(item, { width = 80 } = {}) {
       if (label) lines.push(...wrapDisplay(`${label} +${template.value}`, lineWidth));
     }
     lines.push(...effectLines(item.useEffect, lineWidth));
+    if (Number(item.itemId ?? item.templateId ?? template.id) === JIN_DAN_GOURD_TEMPLATE_ID && item.kind !== 'shop') {
+      const remaining = gourdRemainingUses(item.extraData);
+      lines.push(...wrapDisplay(`当前葫芦剩余 ${remaining}/${JIN_DAN_GOURD_USES} 次`, lineWidth));
+    }
   }
 
   const price = priceText(item);
