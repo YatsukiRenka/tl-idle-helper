@@ -1845,7 +1845,7 @@
       // A ring or amulet takes the place that leaves the best gear; replaceId names the item it takes off.
       const options = gearOptions(candidate, equipped, state)
         .map(({ replaced, rest }) => ({ replaceId: replaced ? num(replaced.id) : null, next: rest.concat(candidate) }));
-      if (!options.length) return { current: 0, after: 0, gain: 0, percent: 0 };
+      if (!options.length) return { current: 0, after: 0, gain: 0, percent: 0, unreplaceable: true };
       const multiSlot = slotCapacity(template(candidate).slotType) > 1;
       if (prefs.gear.scoring === 'combat') {
         const ctx = combatContext(state, prefs);
@@ -1901,6 +1901,7 @@
       }
       return cached[type];
     }
+    const unreplaceableGearTitle = '同部位装备不可替换，无法比较';
     function bagScoreLabel(eq, state, prefs, scored = {}) {
       const type = prefs.market.bagScoreType;
       const scoringPrefs = scorePrefs(prefs, type);
@@ -1910,6 +1911,9 @@
       const sign = pct > 0 ? '+' : '';
       const up = pct >= num(prefs.gear?.minGainPercent, 1);
       const short = score >= 10000 ? (score / 10000).toFixed(score >= 100000 ? 0 : 1) + '万' : String(score);
+      if (gain.unreplaceable) {
+        return { text: short, color: '#e0e0e0', title: '战力 ' + score + '\n' + unreplaceableGearTitle };
+      }
       if (gain.pending || scoringPrefs.gear.scoring === 'combat') {
         const signed = (value) => (value >= 0 ? '+' : '') + value.toFixed(1);
         return {
@@ -1941,7 +1945,8 @@
         compare,
         powerUp: compare && projectedGain(item, state, scorePrefs(prefs, 'power')).gain > 0,
         combatUp: !!gain && gain.gain > 0,
-        title: context?.title ?? (pending ? '实战评分等待战斗数据' : gain ?
+        title: context?.title ?? (gain?.unreplaceable ? unreplaceableGearTitle :
+          pending ? '实战评分等待战斗数据' : gain ?
           '换上后实战评分 ' + signed(gain.percent) + '%（输出 ' +
           signed(gain.outputPercent) + '%，生存 ' + signed(gain.survivalPercent) + '%）' : ''),
       };

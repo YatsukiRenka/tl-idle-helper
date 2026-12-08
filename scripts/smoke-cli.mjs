@@ -11,6 +11,8 @@ import path from 'node:path';
 import { PassThrough, Writable } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { WebSocketServer } from 'ws';
+import { TLPolicy } from '../src/core/policy.mjs';
+import { buildGameView } from '../src/node/views.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const packageInfo = JSON.parse(await readFile(path.join(root, 'package.json'), 'utf8'));
@@ -467,8 +469,35 @@ async function checkCliInProcess(scratchDirectory) {
   console.log('detached tl.mjs in process: help, version, accounts list, Ink TUI render, terminal mouse modes, login, online, and graceful quit passed');
 }
 
+function checkBagWithLockedEquipment() {
+  const worn = {
+    id: 1, isEquipped: true, isLocked: true,
+    equipTmpl: { id: 1, name: '已穿戴的衣服', slotType: 2, baseStats: { extDef: 40 } },
+  };
+  const candidate = {
+    id: 2,
+    equipTmpl: { id: 2, name: '背包中的衣服', slotType: 2, baseStats: { extDef: 60 } },
+  };
+  const character = { role: { id: 1, level: 50 }, equipments: [worn, candidate] };
+  const state = {
+    ...character,
+    finalAttributes: { hp: 10000, extAtk: 1200, extDef: 100, precision: 100 },
+    monsters: [{ category: 'MONSTER', level: 50, base: { hp: 8000, extAtk: 500, extDef: 100, avoidance: 20 } }],
+  };
+  const prefs = TLPolicy.config({ market: { bagScoreType: 'combat' } });
+  const bag = () => buildGameView('bag', { state: { character }, scoring: { state, prefs } });
+  const [item] = bag().lists.equipment;
+  assert.equal(item.name, candidate.equipTmpl.name);
+  assert.match(item.scoreLabelTitle, /同部位装备不可替换，无法比较/);
+  assert.equal(item.combatScoreTooltip, '同部位装备不可替换，无法比较');
+
+  worn.isLocked = false;
+  assert.match(bag().lists.equipment[0].combatScoreTooltip, /换上后实战评分/);
+}
+
 async function main() {
   const { mode } = parseOptions(process.argv.slice(2));
+  checkBagWithLockedEquipment();
   if (mode !== 'sea') {
     await access(bundleSource).catch(() => {
       throw new Error(`Build bundle first with npm run bundle:cli (${bundleSource} is missing)`);
