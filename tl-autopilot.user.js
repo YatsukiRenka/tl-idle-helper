@@ -137,7 +137,7 @@
         bear: true,
         bearRuns: 1,
         tianlingClaim: true,
-        lotteryDraw: true,
+        lotteryDraw: false,
         lotteryBatch: 12,
         tianlingUse: false,
         materialFair: true,
@@ -348,8 +348,11 @@
       if (Object.keys(data).some(transferRoleKey)) return 'per-role';
       return 'shared';
     }
+    // Former default values: settings saved before a default changed are still untouched defaults.
+    const FORMER_DEFAULTS = { 'activities.lotteryDraw': true };
     function pristineSettings(settings) {
-      return !settings || configChanges(DEFAULTS, config(settings)).length === 0;
+      return !settings || configChanges(DEFAULTS, config(settings))
+        .every(({ path, after }) => Object.hasOwn(FORMER_DEFAULTS, path) && FORMER_DEFAULTS[path] === after);
     }
     function transferSourceSettingsEntry(file, role) {
       if (file.kind !== 'full') return null;
