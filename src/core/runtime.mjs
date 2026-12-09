@@ -74,7 +74,6 @@ import { TLPolicy } from './policy.mjs';
       'CAMP_ENTER',
       'BEAR_ENTER',
       'ONLINE_LOTTERY_COMMAND',
-      'WELFARE_LOTTERY_COMMAND',
       'MATERIAL_FAIR_COMMAND',
     ]);
     const readStorage = (key, fallback) => {
@@ -496,7 +495,7 @@ import { TLPolicy } from './policy.mjs';
       return ALLOWED.has(action?.type) || (action?.type === 'USE_ITEM' &&
         (action.petHatch === true || action.doubleExp === true || action.ringsPotion === true));
     }
-    const responseHasId = (action) => ['ARENA_COMMAND', 'PET_COMMAND', 'RINGS_COMMAND', 'XIAOXIAO_COMMAND', 'ONLINE_LOTTERY_COMMAND', 'WELFARE_LOTTERY_COMMAND', 'MARKET_COMMAND', 'MATERIAL_FAIR_COMMAND'].includes(action.type) || action.petHatch ||
+    const responseHasId = (action) => ['ARENA_COMMAND', 'PET_COMMAND', 'RINGS_COMMAND', 'XIAOXIAO_COMMAND', 'ONLINE_LOTTERY_COMMAND', 'MARKET_COMMAND', 'MATERIAL_FAIR_COMMAND'].includes(action.type) || action.petHatch ||
       (['SHOP_SELL', 'SHOP_SELL_BATCH'].includes(action.type) && action.payload?.requestId != null);
     const responseType = (action) => action.responseType || action.type + '_RESPONSE';
     const responseKey = (action) => JSON.stringify([responseType(action),
@@ -1194,9 +1193,6 @@ import { TLPolicy } from './policy.mjs';
         this.cache.activityStatus = {};
         this.resetPets(this.character()?.role?.id);
         this.cache.lottery = null;
-        this.cache.welfare = null;
-        this.cache.welfareHistory = null;
-        this.welfareRequests.clear();
         this.cache.materialFair = {};
         this.fairRequests.clear();
         this.cache.arena = null;
@@ -1376,12 +1372,7 @@ import { TLPolicy } from './policy.mjs';
               this.fairRequests.set(packet.payload.requestId, packet.payload.kind);
               if (this.fairRequests.size > 20) this.fairRequests.delete(this.fairRequests.keys().next().value);
             }
-            if (packet.type === 'WELFARE_LOTTERY_COMMAND' && packet.payload?.requestId) {
-              this.welfareRequests.set(packet.payload.requestId, { action: packet.payload.action, page: packet.payload.page });
-              if (this.welfareRequests.size > 100)
-                this.welfareRequests.delete(this.welfareRequests.keys().next().value);
-            }
-            if (!this.sending && this.waiter && !this.waiter.petHatch && !this.waiter.towerCommand && packet.type === this.waiter.type && !['ARENA_COMMAND', 'PET_COMMAND', 'RINGS_COMMAND', 'XIAOXIAO_COMMAND', 'WELFARE_LOTTERY_COMMAND', 'MARKET_COMMAND', 'MATERIAL_FAIR_COMMAND'].includes(packet.type))
+            if (!this.sending && this.waiter && !this.waiter.petHatch && !this.waiter.towerCommand && packet.type === this.waiter.type && !['ARENA_COMMAND', 'PET_COMMAND', 'RINGS_COMMAND', 'XIAOXIAO_COMMAND', 'MARKET_COMMAND', 'MATERIAL_FAIR_COMMAND'].includes(packet.type))
               this.waiter.interference = true;
           } catch {}
         }
@@ -1398,7 +1389,6 @@ import { TLPolicy } from './policy.mjs';
         this.adopted = adopted;
         this.sessionReady = false;
         this.authFailed = false;
-        this.welfareRequests = new Map();
         // MATERIAL_FAIR_RESPONSE does not name its kind: the request id of the command does (the 苏州 panel's too).
         this.fairRequests = new Map();
         this.ringsRequests = new Map();
@@ -1656,17 +1646,6 @@ import { TLPolicy } from './policy.mjs';
           this.fairRequests.delete(data?.requestId);
           if (packet.success && kind && Number.isFinite(data?.state?.endAt))
             (this.cache.materialFair ||= {})[kind] = { ...copy(data.state), at: Date.now() };
-        }
-        if (type === 'WELFARE_LOTTERY_RESPONSE') {
-          const request = this.welfareRequests.get(data?.requestId);
-          this.welfareRequests.delete(data?.requestId);
-          if (packet.success) {
-            const at = Date.now();
-            if (Number.isFinite(data?.state?.drawAt)) this.cache.welfare = { ...copy(data.state), at };
-            if (Array.isArray(data?.history) && (data.action === 'open' && (!request || request.page === 0) || data.action === 'bet' ||
-                data.action === 'history' && request?.action === 'history' && request.page === 0))
-              this.cache.welfareHistory = { list: copy(data.history), at };
-          }
         }
         if (type === 'ARENA_RESPONSE' && data) {
           const arena = this.cache.arena || (this.cache.arena = {});
@@ -1980,8 +1959,6 @@ import { TLPolicy } from './policy.mjs';
           arena: this.cache.arena || null,
           lottery: this.cache.lottery || null,
           materialFair: copy(this.cache.materialFair || {}),
-          welfare: this.cache.welfare || null,
-          welfareHistory: this.cache.welfareHistory || null,
           combat: this.statsRates?.() || null,
           arenaMatch: this.cache.arenaMatch || null,
           arenaLosses: this.arenaLosses(r.id),
@@ -2031,9 +2008,6 @@ import { TLPolicy } from './policy.mjs';
         if (!c) return;
         const t = packet.type,
           d = packet.data;
-        if (t === 'WELFARE_LOTTERY_RESPONSE' &&
-            (!packet.success || d?.action !== 'bet' || this.waiter?.type !== 'WELFARE_LOTTERY_COMMAND' ||
-              !matchesResponse(this.waiter, packet))) return;
         const direct = [
           'ENTER_GAME',
           'SET_EQUIPMENT_LOCK',
@@ -2065,7 +2039,7 @@ import { TLPolicy } from './policy.mjs';
           'BEAR_ENTER',
         ];
         const nested = [
-          'ARENA_RESPONSE', 'PET_RESPONSE', 'TRIAL_RESPONSE', 'RINGS_RESPONSE', 'XIAOXIAO_RESPONSE', 'XIAOXIAO_STATE', 'ONLINE_LOTTERY_RESPONSE', 'WELFARE_LOTTERY_RESPONSE',
+          'ARENA_RESPONSE', 'PET_RESPONSE', 'TRIAL_RESPONSE', 'RINGS_RESPONSE', 'XIAOXIAO_RESPONSE', 'XIAOXIAO_STATE', 'ONLINE_LOTTERY_RESPONSE',
           'MATERIAL_FAIR_RESPONSE',
           'USE_ITEM_RESPONSE',
           'CALC_MONSTER_DROP_RESPONSE',
@@ -3427,11 +3401,36 @@ import { TLPolicy } from './policy.mjs';
         if (timeout !== previous)
           this.log('服务器回应变慢，等待时间暂时放宽到 ' + timeout / 1000 + ' 秒', 'info');
         this.log(waiter.label + '：服务器迟到的回应已收到（' + Math.round(elapsedMs / 1000) + ' 秒）', 'info');
+        // A late draw reply still carries its prizes and settles the kept request id, as on the game page.
+        if (waiter.type === 'ONLINE_LOTTERY_COMMAND' && waiter.requestId)
+          for (const [key, id] of this.lotteryRequests || []) {
+            if (id !== waiter.requestId) continue;
+            const success = packet.success ?? packet.code === 200;
+            if (success || !packet.data?.retryable) this.lotteryRequests.delete(key);
+            if (success) this.logLotteryPrizes(packet.data);
+          }
         if (this.timeoutPause && this.lastPause === this.timeoutPause && !this.enabled &&
             !this.lastPause.byUser && now - this.lastPause.at <= 15000 && this.responseTimeoutEvents() < 3) {
           this.timeoutResume = this.timeoutPause;
           this.resumeAfterLateResponse();
         }
+      }
+      // Prizes of a draw or ten-draw reply, in the game page's wording.
+      logLotteryPrizes(data) {
+        const receipts = Array.isArray(data?.batch) ? data.batch : [data?.receipt].filter(Boolean);
+        for (const receipt of receipts) {
+          const reward = receipt.reward;
+          if (!reward) continue;
+          const text = reward.kind === 'GOLD' ? P.coins(reward.amount)
+            : reward.kind === 'GIFT' ? P.num(reward.amount).toLocaleString() + ' ' + reward.name
+            : reward.kind === 'REDEEM' ? reward.name
+            : (P.array(reward.items).map(item => item.name + ' ×' + item.count).join('、') ||
+              reward.name + ' ×' + reward.count) + (reward.bound ? '（绑定）' : '（不绑定）');
+          this.log('抽奖获得：' + text, 'success');
+          if (receipt.pending) this.log('已中奖，整理背包后可领取：' + text + '（在快活肆「待领取」中领取）', 'warning');
+          if (receipt.redemptionCode) this.log('抽中 ' + reward.name + '，兑奖编号 ' + receipt.redemptionCode + '，请联系服主兑换', 'warning');
+        }
+        if (Array.isArray(data?.batch)) this.log('十连抽获得 ' + data.batch.length + ' 项奖品', 'success');
       }
       resumeAfterLateResponse() {
         if (!this.timeoutResume || this.timeoutResume !== this.lastPause || this.enabled || this.busy ||
@@ -4443,33 +4442,6 @@ import { TLPolicy } from './policy.mjs';
         this.log('批量出售没有得到确认，本次运行改为逐件出售', 'warning');
         this.saveLedger();
       }
-      welfareResult(a, before, result, error) {
-        const success = !!(result && (result.success ?? result.code === 200)),
-          unknown = !result || !success && !!result.data?.retryable,
-          receipt = result?.data?.receipt,
-          period = receipt?.period ?? a.welfarePeriod ?? before.welfare?.period ?? String(a.payload.drawAt),
-          cost = (a.payload.currency === 'GOLD' ? 100000 : 100) * a.payload.multiplier;
-        if (success || unknown) {
-          const ledger = this.ledger.welfare || (this.ledger.welfare = P.freshLedger(this.ledger.day).welfare),
-            currency = a.payload.currency === 'GOLD' ? 'gold' : 'yuanbao';
-          ledger[currency] += cost;
-          ledger.bets++;
-          ledger.periods[period] = P.num(ledger.periods[period]) + 1;
-        }
-        if (success)
-          this.log('福彩投注成功：第 ' + period + ' 期 · ' +
-            (receipt?.numbers || a.payload.numbers).join('、') + ' · ' +
-            (receipt?.multiplier ?? a.payload.multiplier) + '倍', 'success');
-        else {
-          this.log('福彩投注' + (unknown ? '结果未确认，已按投注计入额度，本期不再尝试' : '失败') +
-            '：' + safeMessage(error?.message || result?.message || '未收到确认'), 'warning');
-          const state = before.welfare,
-            serverNow = state ? P.num(state.serverTime) + Date.now() - P.num(state.at) : Date.now();
-          this.suppress(a, Math.max(60000, Math.min(1800000, P.num(a.payload.drawAt) - serverNow)));
-          delete this.bridge.cache.welfare;
-        }
-        this.saveLedger();
-      }
       queryPending(a) {
         return this.pendingQueries?.has(responseKey(a)) ||
           [...(this.pendingQueries?.values() || [])].some((pending) => a.key && pending.key === a.key) ||
@@ -4522,8 +4494,7 @@ import { TLPolicy } from './policy.mjs';
         }
         const arenaClaim = a.type === 'ARENA_COMMAND' && a.payload.action === 'claim';
         const trialClaim = a.type === 'TRIAL_COMMAND' && a.payload.action === 'claim';
-        const lotteryDraw = a.type === 'ONLINE_LOTTERY_COMMAND' && a.payload.action === 'draw';
-        const welfareBet = a.type === 'WELFARE_LOTTERY_COMMAND' && a.payload.action === 'bet';
+        const lotteryDraw = a.type === 'ONLINE_LOTTERY_COMMAND' && ['draw', 'drawTen'].includes(a.payload.action);
         // A failed or unanswered 苏州 claim drops the cached state of its kind: the claim count is read again first.
         const fairClaim = a.type === 'MATERIAL_FAIR_COMMAND' && a.payload.action !== 'state',
           fairForget = () => { if (this.bridge.cache.materialFair) delete this.bridge.cache.materialFair[a.payload.kind]; };
@@ -4537,6 +4508,7 @@ import { TLPolicy } from './policy.mjs';
         const snapshot = this.bridge.state(), before = snapshot && { ...this.autoLockContext(snapshot), gearProfile: this.gearProfile };
         const petSession = this.bridge.cache.petHall;
         if (!before) return;
+        const lotteryRequestKey = lotteryDraw ? JSON.stringify([before.role.id, a.payload.action]) : null;
         const market = a.type === 'MARKET_COMMAND', trade = market && !a.readOnly;
         if (market && (!this.enabled || !this.prefs.trade?.enabled)) return;
         if (trade && (!P.tradeSafe(this.tradeContext(before), this.prefs, Date.now()) ||
@@ -4641,7 +4613,7 @@ import { TLPolicy } from './policy.mjs';
               this.invasionAwaitPush = false;
               this.invasionVisit.joinPush = false;
             }
-          } else if (!welfareBet && !trade && !a.autoLock && !a.withdrawalFor) this.charge(a);
+          } else if (!trade && !a.autoLock && !a.withdrawalFor) this.charge(a);
           // Stamped before sending: an unanswered request must not lead to a second pill.
           if (a.doubleExp) {
             this.ledger.tianlingUsedAt = Date.now();
@@ -4677,7 +4649,16 @@ import { TLPolicy } from './policy.mjs';
               return;
             }
           }
+          if (lotteryDraw) {
+            this.lotteryRequests ||= new Map();
+            // Only this role and draw mode own the pending id, even when an action object is reused.
+            a.payload = { ...a.payload, requestId: this.lotteryRequests.get(lotteryRequestKey) };
+            ensureRequestId(a);
+            this.lotteryRequests.set(lotteryRequestKey, a.payload.requestId);
+          }
           const result = await this.requestAction(a, beforeSend);
+          if (lotteryDraw && ((result.success ?? result.code === 200) || !result.data?.retryable))
+            this.lotteryRequests.delete(lotteryRequestKey);
           if (a.autoLock) {
             this.autoLockResult(a, P.num(before.role?.id), result.success ?? result.code === 200,
               result.data?.message || result.message);
@@ -4730,7 +4711,6 @@ import { TLPolicy } from './policy.mjs';
             } else this.ringsRefused(a, before.rings, result.message || '操作未成功');
             return;
           }
-          if (welfareBet) { this.welfareResult(a, before, result); return; }
           if (a.petHatch && (result.success ?? result.code === 200)) {
             const read = P.action('PET_COMMAND', { action: 'list', petId: '' }, '珍兽：list', 'pet',
               { responseType: 'PET_RESPONSE', readOnly: true });
@@ -4822,10 +4802,7 @@ import { TLPolicy } from './policy.mjs';
           } else {
             if (queryBatch?.multiple) queryBatch.completed.add(a);
             else if (!a.quiet) this.log(a.label + '：完成', 'success');
-            const reward = lotteryDraw && result.data?.receipt?.reward;
-            if (reward) this.log('抽奖获得：' + (reward.kind === 'GOLD' ? P.coins(reward.amount)
-              : reward.kind === 'GIFT' ? P.num(reward.amount).toLocaleString() + ' ' + reward.name
-              : reward.name + ' ×' + reward.count + (reward.bound ? '（绑定）' : '（不绑定）')), 'success');
+            if (lotteryDraw) this.logLotteryPrizes(result.data);
             if (fairClaim && result.data?.notice) this.log(safeMessage(result.data.notice), 'success');
             if (!lotteryDraw && !fairClaim && !a.readOnly && !a.activity &&
                 !(a.family === 'arena' && ['open', 'list', 'challenge'].includes(a.payload.action)) &&
@@ -4917,12 +4894,6 @@ import { TLPolicy } from './policy.mjs';
             return;
           }
           // Action-specific recoveries below cover timeouts too and never pause.
-          if (welfareBet) { this.welfareResult(a, before, null, e); return; }
-          if (a.type === 'WELFARE_LOTTERY_COMMAND') {
-            this.log(safeMessage(e.message), 'warning');
-            this.suppress(a, 60000);
-            return;
-          }
           if (a.profileSwitch && e.code === 'SERVER_ERROR') { this.profileFailure(a); return; }
           if (a.type === 'SHOP_SELL_BATCH') { this.batchFallback(); return; }
           if (a.family === 'pet' && String(e.message).includes('请先结束战斗')) {
@@ -4931,7 +4902,7 @@ import { TLPolicy } from './policy.mjs';
             this.saveLedger();
             return;
           }
-          // A lottery request costs at most one chance; an unanswered arena claim costs nothing and must not stop the autopilot.
+          // Retrying a lottery request uses the same id; an unanswered arena claim costs nothing and must not stop the autopilot.
           if (a.type === 'ONLINE_LOTTERY_COMMAND' || a.type === 'GET_MONSTER_TMPL' || fairClaim || arenaClaim) {
             this.log(safeMessage(e.message), 'warning');
             if (fairClaim) fairForget();

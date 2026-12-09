@@ -18,7 +18,7 @@ const WEB_ONLY_GROUP = 'web-only';
 const RUNTIME_GROUP = 'runtime-settings';
 const RUNTIME_SETTING_ROOTS = ['reconnect', 'tickMs', 'requestTimeoutMs'];
 const GROUP_ORDER = [
-  'battle', 'activities', 'welfare', 'arena', 'rings', 'invasion', 'growth', 'gear', 'hidden', 'pets',
+  'battle', 'activities', 'arena', 'rings', 'invasion', 'growth', 'gear', 'hidden', 'pets',
   'market', 'gems', 'smithy', 'sell', 'warehouse', 'warehouseItems', 'lock', 'shop', 'potions', 'trade', 'budget',
   RUNTIME_GROUP, 'roleConfig', 'logs', WEB_ONLY_GROUP,
 ];
@@ -35,7 +35,6 @@ const NORMALIZED_RANGES = {
   'battle.smartMaps': [2, 8], 'battle.smartMinutes': [5, 60], 'battle.smartHours': [1, 48],
   'arena.maxPowerRatio': [0.5, 3], 'arena.refreshMinutes': [5, 240], 'arena.rushMinutes': [0, 120],
   'activities.lotteryBatch': [1, 100], 'hidden.maxLevel': [1, 100], 'hidden.refreshMinutes': [5, 240],
-  'welfare.multiplier': [1, 5], 'welfare.betsPerDraw': [1, 10],
   'pets.keepMinAverage': [0, 200], 'pets.breedMinAverage': [80, 120], 'pets.refreshMinutes': [2, 240],
   'rings.roundsPerDay': [1, 10], 'rings.maxRetries': [0, 20], 'rings.refreshMinutes': [1, 120],
   'invasion.intervalMinutes': [1, 120], 'invasion.waitSeconds': [0, 1800], 'invasion.maxRunsPerDay': [0, 200],
@@ -47,7 +46,6 @@ const NORMALIZED_RANGES = {
 };
 const EXTRA_UNITS = {
   'budget.expReserve': '经验', 'budget.skillExpPerDay': '经验',
-  'welfare.multiplier': '倍', 'welfare.dailyCost': '所选币种',
   'pets.keepMinAverage': '点', 'pets.breedMinAverage': '点', 'pets.feedKeepExp': '经验',
   'gear.defenseWeight': '系数', 'gear.assault.defenseWeight': '系数',
   'hidden.keepExp': '经验',
@@ -123,6 +121,7 @@ function settingLeaves(config, path, candidates) {
     return Object.keys(value).flatMap((key) => settingLeaves(config, `${path}.${key}`, candidates));
   }
   const meta = { ...SETTING_FIELDS[path], ...CLI_HINTS[path] };
+  if (!settingDependencyMet(config, meta.showWhen)) return [];
   const label = meta.label || GROUP_LABELS[path] || path;
   const choices = settingChoices(path, candidates, config);
   const kind = path === 'trade.sell' || path === 'trade.buy' ? 'trade'
@@ -260,13 +259,6 @@ function numberInput(field) {
   };
 }
 
-function textInput(field) {
-  return {
-    kind: 'text', title: field.label, label: field.help, initial: field.value, replaceInitial: true,
-    validate: (value) => TLPolicy.welfareNumbers(value) ? '' : '需要 3 个 1～25 的不同数字',
-  };
-}
-
 export function SettingsContent({ config, editorModel, columns, rows, selectedGroup, setSelectedGroup,
   editorPath, setEditorPath, onCommand, onAction, onToast }) {
   const candidates = editorModel?.candidates || {};
@@ -309,9 +301,8 @@ export function SettingsContent({ config, editorModel, columns, rows, selectedGr
       return;
     }
     if (entry.kind === 'toggle') void change(entry.path, !entry.value);
-    else if (entry.kind === 'number' || entry.kind === 'text') onAction({
-      kind: 'command', name: 'setConfigPath', args: { path: entry.path },
-      input: entry.kind === 'number' ? numberInput(entry) : textInput(entry),
+    else if (entry.kind === 'number') onAction({
+      kind: 'command', name: 'setConfigPath', args: { path: entry.path }, input: numberInput(entry),
     });
     else { ++editorSession.current; setEditorPath(entry.path); }
   };
