@@ -82,7 +82,7 @@
       zl: 'npc_zenlong',
       camp: 'npc_xiaowei',
       wushuang: 'npc_wushuang',
-      lottery: 'npc_kuaihuosan',
+      lottery: 'npc_kuaihuosi',
       cottonFair: 'npc_cotton_immortal',
       mithrilFair: 'npc_mithril_immortal',
     };
@@ -116,6 +116,7 @@
         bearRuns: 1,
         tianlingClaim: true,
         lotteryDraw: false,
+        lotteryTen: true,
         lotteryBatch: 12,
         tianlingUse: false,
         materialFair: true,
@@ -2341,7 +2342,8 @@
           num(m.mapType) === 1 &&
           m.show !== false &&
           num(m.reqLevel) <= num(s.role.level) &&
-          (!npc || npcs(m).some((n) => n.id === npc)),
+          (!npc || npcs(m).some((n) => n.id === npc ||
+            [NPC.lottery, 'npc_kuaihuosan'].includes(npc) && [NPC.lottery, 'npc_kuaihuosan'].includes(n.id))),
       );
       return (
         all.find((m) => num(m.id) === num(s.role.mapId)) ||
@@ -4017,19 +4019,6 @@
         values.every((n) => Number.isInteger(n) && n >= 1 && n <= 25)
         ? values.sort((a, b) => a - b) : null;
     }
-    function randomNumbers(rand) {
-      const pick = (size) => {
-        if (rand) return Math.floor(rand() * size);
-        if (!globalThis.crypto?.getRandomValues) return Math.floor(Math.random() * size);
-        // Rejection sampling gives each remaining number the same probability.
-        const limit = 4294967296 - 4294967296 % size, value = new Uint32Array(1);
-        do { globalThis.crypto.getRandomValues(value); } while (value[0] >= limit);
-        return value[0] % size;
-      };
-      const pool = Array.from({ length: 25 }, (_, i) => i + 1), numbers = [];
-      for (let i = 0; i < 3; i++) numbers.push(pool.splice(pick(pool.length), 1)[0]);
-      return numbers.sort((a, b) => a - b);
-    }
     // 苏州 limited event of 2026-12-03 (12-03 to 12-13 UTC+8): 棉布仙人 and 秘银仙人, MATERIAL_FAIR_COMMAND {kind, action}.
     // `state` reads anywhere, in battle too; 赐福 (drop rate doubled for 24 h, `limit` claims) and 赠礼 (once per account)
     // are given only at the NPC in 苏州 (「请到苏州找棉布仙人领取」, live 2026-12-03). A running 赐福 is never claimed
@@ -4057,29 +4046,6 @@
             '领取' + name + '赐福（第 ' + (num(fair.buffClaims) + 1) + '/' + num(fair.limit) + ' 次）'));
       }
       return out;
-    }
-    function welfareStatus(s, p, ledger, now = Date.now()) {
-      const w = p.welfare, state = s?.welfare,
-        cost = (w.currency === 'GOLD' ? 100000 : 100) * w.multiplier,
-        serverNow = state ? num(state.serverTime) + now - num(state.at) : 0;
-      const result = { cost, serverNow, read: false, ready: false, reason: '' };
-      const blocked = (reason) => ({ ...result, reason });
-      if (!w.enabled) return blocked('自动投注已关闭');
-      if (!townFor(s || {}, NPC.lottery)) return blocked('没有可前往的苏州快活叁');
-      if (arenaRush(p, now)) return blocked('比武冲榜期间暂停投注');
-      if (!state || now - state.at > 600000 || serverNow >= state.drawAt)
-        return { ...result, read: true, reason: '等待读取期次' };
-      if (typeof state.rulesVersion !== 'string' || !state.rulesVersion.trim())
-        return blocked('未读到福彩规则版本');
-      if (!state.accepting) return blocked('本期停止接受投注');
-      if (!(serverNow < state.closeAt - 30000)) return blocked('距封盘不足 30 秒，等待下期');
-      if (num(ledger?.welfare?.periods?.[state.period]) >= w.betsPerDraw) return blocked('本期投注注数已达上限');
-      if (w.dailyCost > 0 && num(ledger?.welfare?.[w.currency === 'GOLD' ? 'gold' : 'yuanbao']) + cost > w.dailyCost)
-        return blocked('今日' + (w.currency === 'GOLD' ? '金币' : '元宝') + '投注额度不足');
-      if (w.currency === 'GOLD' && num(s.role?.money) - cost < p.budget.moneyReserve)
-        return blocked('金币不足（需保留 ' + coins(p.budget.moneyReserve) + '）');
-      if (w.currency === 'YUANBAO' && num(s.role?.yuanbao) < cost) return blocked('元宝不足');
-      return { ...result, ready: true };
     }
     function plans(s, prefs, ledger, now = Date.now(), onLocked) {
       const p = config(prefs), name = s?.gearProfile?.worn;
@@ -4229,21 +4195,6 @@
             ),
           );
       }
-      const welfare = welfareStatus(s, p, ledger, now);
-      if (welfare.read)
-        add(action('WELFARE_LOTTERY_COMMAND', { action: 'open', page: 0 }, '查询快活叁福彩期次', 'read', {
-          readOnly: true, responseType: 'WELFARE_LOTTERY_RESPONSE',
-        }));
-      else if (welfare.ready) {
-        const numbers = (p.welfare.pick === 'fixed' && welfareNumbers(p.welfare.numbers)) || randomNumbers();
-        const bet = action('WELFARE_LOTTERY_COMMAND', { action: 'bet', rulesVersion: s.welfare.rulesVersion, drawAt: s.welfare.drawAt,
-          numbers, currency: p.welfare.currency, multiplier: p.welfare.multiplier },
-          '快活叁福彩投注（第 ' + s.welfare.period + ' 期 · ' + numbers.join('、') + ' · ' + p.welfare.multiplier + '倍）',
-          'activity', { requiresTown: true, npc: NPC.lottery, responseType: 'WELFARE_LOTTERY_RESPONSE',
-            welfarePeriod: s.welfare.period });
-        bet.key = 'WELFARE_LOTTERY_COMMAND:bet';
-        add(bet);
-      }
       if (p.activities.enabled) {
         const state = s.activityStatus || {},
           doubleExp = parse(role.settings, null)?.doubleExp;
@@ -4274,22 +4225,25 @@
               '使用天灵丹（双倍经验 2 小时）', 'activity', { doubleExp: true }));
         }
         if (p.activities.materialFair) fairPlans(s, p, now).forEach(add);
-        if (p.activities.lotteryDraw && townFor(s, NPC.lottery)) {
+        const lotteryTown = p.activities.lotteryDraw && townFor(s, NPC.lottery);
+        if (lotteryTown) {
           if (!s.lottery || now - s.lottery.at > 600000)
             add(action('ONLINE_LOTTERY_COMMAND', { action: 'open', page: 0 }, '查询在线抽奖次数', 'read', {
               readOnly: true, responseType: 'ONLINE_LOTTERY_RESPONSE',
             }));
-          // One chance arrives per 30 minutes online and a draw needs a town trip, so chances
-          // are drawn in batches. The game rules keep an unused balance across days.
-          else if (s.lottery.enabled && num(s.lottery.balance) > 0 && !arenaRush(p, now) &&
-              (num(s.lottery.balance) >= p.activities.lotteryBatch ||
-                (num(s.lottery.dailyLimit) > 0 &&
-                  num(s.lottery.grantedToday) >= num(s.lottery.dailyLimit)) ||
-                num(role.mapId) === num(townFor(s, NPC.lottery).id)))
-            add(action('ONLINE_LOTTERY_COMMAND', { action: 'draw' },
-              '快活叁在线抽奖（剩余 ' + s.lottery.balance + ' 次）', 'activity', {
-                requiresTown: true, npc: NPC.lottery, responseType: 'ONLINE_LOTTERY_RESPONSE',
-              }));
+          // One chance arrives per 30 minutes online. Unused chances carry across days; each
+          // single or ten-draw must fit today's quota. Ten-draws award one extra prize for free.
+          else {
+            const count = p.activities.lotteryTen ? 10 : 1;
+            if (s.lottery.enabled && num(s.lottery.balance) >= count && !arenaRush(p, now) &&
+                num(s.lottery.drawnToday) + count <= num(s.lottery.dailyLimit ?? 30) &&
+                (p.activities.lotteryTen || num(s.lottery.balance) >= p.activities.lotteryBatch ||
+                  num(role.mapId) === num(lotteryTown.id)))
+              add(action('ONLINE_LOTTERY_COMMAND', { action: p.activities.lotteryTen ? 'drawTen' : 'draw' },
+                '快活肆在线抽奖' + (p.activities.lotteryTen ? '·十连抽' : '') + '（剩余 ' + s.lottery.balance + ' 次）', 'activity', {
+                  requiresTown: true, npc: NPC.lottery, responseType: 'ONLINE_LOTTERY_RESPONSE',
+                }));
+          }
         }
         if (
           p.activities.zl &&
@@ -5100,7 +5054,7 @@
       autoLockReason, autoLockMoveTargets, autoLockPendingCount, autoLockPlan,
       plans,
       arenaRush, arenaLostTo,
-      welfareNumbers, randomNumbers, welfareStatus,
+      welfareNumbers,
       signature,
       conflictNotice,
     };

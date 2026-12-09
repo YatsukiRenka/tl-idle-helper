@@ -643,6 +643,11 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             return;
           }
           this.dirty = true;
+          // 只用十连抽 shows or hides the batch size field; keep the keyboard focus on the toggle.
+          if (path === 'activities.lotteryTen') {
+            this.renderBody();
+            this.root.querySelector('[data-path="activities.lotteryTen"]')?.focus?.();
+          }
           this.paintDirty();
         });
         this.root.addEventListener('keydown', (e) => {
@@ -1008,6 +1013,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
       field(label, path, options = {}, result = null) {
         const sharedField = SETTING_FIELDS[path];
         options = { ...sharedField, ...options };
+        if (!settingDependencyMet(this.pending, options.showWhen)) return '';
         if (sharedField) options.dependsOn = sharedField.dependsOn;
         const value = pathGet(this.pending, path), id = 'tl-field-' + path.replaceAll('.', '-'),
           dependency = typeof options.dependsOn === 'string' ? { path: options.dependsOn, value: true } : options.dependsOn,
@@ -1088,8 +1094,9 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
       }
       searchHTML() {
         const terms = this.query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-        const matches = this.index.filter(({ own, context }) => terms.some(term => own.includes(term)) &&
-          terms.every(term => own.includes(term) || context.includes(term)));
+        const matches = this.index.filter(({ own, context, kind, options }) => terms.some(term => own.includes(term)) &&
+          terms.every(term => own.includes(term) || context.includes(term)) &&
+          (kind !== 'field' || settingDependencyMet(this.pending, options?.showWhen)));
         let html = '<div class="block-title">共 ' + matches.length + ' 项</div>', previous, fields = 0;
         for (const entry of matches) {
           if (entry.kind === 'field' && ++fields > 60) continue;
@@ -1351,15 +1358,16 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         return lines.map(line => '<div>' + esc(line) + '</div>').join('');
       }
       transferRow({ path, before, after }) {
-        const field = this.index.find(entry => entry.path === path);
-        const label = field ? field.pageName + ' › ' + field.section + ' · ' + field.label : path;
+        // Settings without a panel field (the retired 福彩 group) still read by their shared label.
+        const field = this.index.find(entry => entry.path === path), options = field?.options || SETTING_FIELDS[path] || {};
+        const label = field ? field.pageName + ' › ' + field.section + ' · ' + field.label : options.label || path;
         const format = value => {
           if (value == null) return '—';
           if (Array.isArray(value)) return value.map(format).join('、');
-          const choice = field?.options.choices?.find(([key]) => String(key) === String(value));
+          const choice = options.choices?.find(([key]) => String(key) === String(value));
           if (choice) return choice[1];
           if (typeof value === 'boolean') return value ? '开' : '关';
-          return String(value) + (typeof value === 'number' ? field?.options.unit || '' : '');
+          return String(value) + (typeof value === 'number' ? options.unit || '' : '');
         };
         return '<div>' + esc(label + '：' + format(before) + ' → ' + format(after)) + '</div>';
       }
@@ -1497,18 +1505,10 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             f('每日领取天灵丹', 'activities.tianlingClaim', { help: '需回洛阳' }) +
             f('自动使用天灵丹', 'activities.tianlingUse', { help: '没有双倍经验时使用' }) +
             f('自动在线抽奖', 'activities.lotteryDraw', { help: '需回苏州' }) +
-            f('攒够多少次抽一次', 'activities.lotteryBatch', { unit: '次', help: '当天次数发完时也会抽', dependsOn: 'activities.lotteryDraw' }) +
+            f('只用十连抽', 'activities.lotteryTen') +
+            f('攒够多少次抽一次', 'activities.lotteryBatch', { unit: '次', dependsOn: 'activities.lotteryDraw' }) +
             f('领取苏州仙人赐福', 'activities.materialFair', { help: '苏州限时活动，需回苏州。棉布、秘银赐福（掉率翻倍 24 小时）到期后再领，不会提前刷新；赠礼每个账号领一次。活动结束后不再查询' }) +
             '', false, { help: HELP.activities }) +
-            g('快活叁福彩',
-            f('自动投注', 'welfare.enabled', { help: '需回苏州' }) +
-            f('币种', 'welfare.currency', { dependsOn: 'welfare.enabled' }) +
-            f('倍数', 'welfare.multiplier', { min: 1, max: 5, step: 1, help: '1～5', dependsOn: 'welfare.enabled' }) +
-            f('每期投注', 'welfare.betsPerDraw', { min: 1, max: 10, step: 1, unit: '注', dependsOn: 'welfare.enabled' }) +
-            f('每日投注上限', 'welfare.dailyCost', { step: 1, help: '所选币种，0 为不限', dependsOn: 'welfare.enabled' }) +
-            f('选号', 'welfare.pick', { dependsOn: 'welfare.enabled' }) +
-            f('固定号码', 'welfare.numbers', { type: 'text', help: '3 个 1～25 的不同数字，如 3,8,15', dependsOn: { path: 'welfare.pick', value: 'fixed' } }) +
-            '<div class="welfare-status">' + this.welfareHTML(s, status.ledger) + '</div>') +
             g('比武天梯',
             f('自动比武', 'arena.enabled', { help: '总开关' }) +
             f('每日点赞', 'arena.like', { dependsOn: 'arena.enabled' }) +
@@ -2342,36 +2342,6 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             fmt(r.beforeRate) + ' → ' + fmt(r.afterRate), r.change == null ? '—' : fmt(r.change) + '%', { html: outcome(r) },
           ]));
       }
-      welfareHTML(s, ledger, now = Date.now()) {
-        const P = TLPolicy, state = s?.welfare, used = ledger?.welfare || {},
-          status = P.welfareStatus(s, P.config(this.pending), ledger, now), fmt = (n) => P.num(n).toLocaleString('zh-CN'),
-          open = state?.accepting && status.serverNow < state.closeAt,
-          seconds = state ? Math.max(0, Math.ceil(((open ? state.closeAt : state.drawAt) - status.serverNow) / 1000)) : 0,
-          last = P.array(s?.welfareHistory?.list).find((bet) => bet.hits != null),
-          numbers = P.array(last?.drawNumbers || last?.winningNumbers || last?.numbers).join(', ') || '—',
-          reason = status.reason === '自动投注已关闭' ? '已关闭' : status.reason || '运行中';
-        let html = this.statRow('当前期次', '', { html: state ? '<span>第 ' + esc(state.period) + ' 期</span><span>' +
-          Math.floor(seconds / 60) + ' 分 ' + seconds % 60 + ' 秒</span>' + this.chip(open ? '接受投注' : '停止接受投注', open ? 'ok' : 'neutral') : this.chip('未读取') });
-        if (state) html += this.statRow('规则版本', state.rulesVersion || '未读取');
-        html += this.statRow('今日投注', fmt(used.bets) + ' 注') + this.statRow('今日金币支出', P.coins(used.gold)) +
-          this.statRow('今日元宝支出', fmt(used.yuanbao)) + this.statRow('自动投注', '', {
-            html: this.chip(reason, reason === '运行中' ? 'ok' : reason === '已关闭' ? 'neutral' : 'warn'),
-          }) + this.statRow('最近开奖结果', last ? numbers : '—', {
-            chip: last ? this.chip(P.num(last.prize) > 0 ? '中奖' : '未中奖', P.num(last.prize) > 0 ? 'ok' : 'neutral') : '',
-          });
-        if (s?.welfareHistory) {
-          const list = P.array(s.welfareHistory.list),
-            total = (currency, field) => list.filter((bet) => bet.currency === currency && (field !== 'prize' || bet.hits != null))
-              .reduce((sum, bet) => sum + P.num(bet[field]), 0);
-          html += '<div class="block-title">游戏返回的最近投注</div>' +
-            this.statRow('投注', list.length + ' 注') + this.statRow('总投注额', '', { html: '<span>' + P.coins(total('GOLD', 'cost')) +
-              '</span><span>/ ' + fmt(total('YUANBAO', 'cost')) + ' 元宝</span>' }) +
-            this.statRow('已开奖总奖金', '', { html: '<span>' + P.coins(total('GOLD', 'prize')) + '</span><span>/ ' +
-              fmt(total('YUANBAO', 'prize')) + ' 赠送元宝</span>' }) +
-            this.statRow('未开奖', list.filter((bet) => bet.hits == null).length + ' 注');
-        }
-        return html;
-      }
       arenaHTML(arena) {
         return arena ? this.statRow('当前名次', '第 ' + arena.rank + ' 名') +
           this.statRow('今日挑战', arena.attempts + ' / ' + (this.controller.prefs.arena.maxPerDay || '不限')) +
@@ -2932,7 +2902,6 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
           this.scoreKey !== this.liveContentKey(this.profileScoreHTML(s, this.controller.bridge.state()))) this.renderBody(s);
         if (this.section === 'battle') {
           this.paintFragment('.smart-map-status', this.smartMapHTML(s.smartMap, s.role?.mapId));
-          this.paintFragment('.welfare-status', this.welfareHTML(this.controller.bridge.state(), s.ledger));
           this.paintFragment('.arena-status', this.arenaHTML(s.arena));
           this.paintFragment('.rings-status', this.ringsHTML(s.rings));
           this.paintFragment('.invasion-status', this.invasionHTML(s.invasion));

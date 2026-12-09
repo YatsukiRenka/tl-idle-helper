@@ -104,7 +104,7 @@
       zl: 'npc_zenlong',
       camp: 'npc_xiaowei',
       wushuang: 'npc_wushuang',
-      lottery: 'npc_kuaihuosan',
+      lottery: 'npc_kuaihuosi',
       cottonFair: 'npc_cotton_immortal',
       mithrilFair: 'npc_mithril_immortal',
     };
@@ -138,6 +138,7 @@
         bearRuns: 1,
         tianlingClaim: true,
         lotteryDraw: false,
+        lotteryTen: true,
         lotteryBatch: 12,
         tianlingUse: false,
         materialFair: true,
@@ -2363,7 +2364,8 @@
           num(m.mapType) === 1 &&
           m.show !== false &&
           num(m.reqLevel) <= num(s.role.level) &&
-          (!npc || npcs(m).some((n) => n.id === npc)),
+          (!npc || npcs(m).some((n) => n.id === npc ||
+            [NPC.lottery, 'npc_kuaihuosan'].includes(npc) && [NPC.lottery, 'npc_kuaihuosan'].includes(n.id))),
       );
       return (
         all.find((m) => num(m.id) === num(s.role.mapId)) ||
@@ -4039,19 +4041,6 @@
         values.every((n) => Number.isInteger(n) && n >= 1 && n <= 25)
         ? values.sort((a, b) => a - b) : null;
     }
-    function randomNumbers(rand) {
-      const pick = (size) => {
-        if (rand) return Math.floor(rand() * size);
-        if (!globalThis.crypto?.getRandomValues) return Math.floor(Math.random() * size);
-        // Rejection sampling gives each remaining number the same probability.
-        const limit = 4294967296 - 4294967296 % size, value = new Uint32Array(1);
-        do { globalThis.crypto.getRandomValues(value); } while (value[0] >= limit);
-        return value[0] % size;
-      };
-      const pool = Array.from({ length: 25 }, (_, i) => i + 1), numbers = [];
-      for (let i = 0; i < 3; i++) numbers.push(pool.splice(pick(pool.length), 1)[0]);
-      return numbers.sort((a, b) => a - b);
-    }
     // 苏州 limited event of 2026-12-03 (12-03 to 12-13 UTC+8): 棉布仙人 and 秘银仙人, MATERIAL_FAIR_COMMAND {kind, action}.
     // `state` reads anywhere, in battle too; 赐福 (drop rate doubled for 24 h, `limit` claims) and 赠礼 (once per account)
     // are given only at the NPC in 苏州 (「请到苏州找棉布仙人领取」, live 2026-12-03). A running 赐福 is never claimed
@@ -4079,29 +4068,6 @@
             '领取' + name + '赐福（第 ' + (num(fair.buffClaims) + 1) + '/' + num(fair.limit) + ' 次）'));
       }
       return out;
-    }
-    function welfareStatus(s, p, ledger, now = Date.now()) {
-      const w = p.welfare, state = s?.welfare,
-        cost = (w.currency === 'GOLD' ? 100000 : 100) * w.multiplier,
-        serverNow = state ? num(state.serverTime) + now - num(state.at) : 0;
-      const result = { cost, serverNow, read: false, ready: false, reason: '' };
-      const blocked = (reason) => ({ ...result, reason });
-      if (!w.enabled) return blocked('自动投注已关闭');
-      if (!townFor(s || {}, NPC.lottery)) return blocked('没有可前往的苏州快活叁');
-      if (arenaRush(p, now)) return blocked('比武冲榜期间暂停投注');
-      if (!state || now - state.at > 600000 || serverNow >= state.drawAt)
-        return { ...result, read: true, reason: '等待读取期次' };
-      if (typeof state.rulesVersion !== 'string' || !state.rulesVersion.trim())
-        return blocked('未读到福彩规则版本');
-      if (!state.accepting) return blocked('本期停止接受投注');
-      if (!(serverNow < state.closeAt - 30000)) return blocked('距封盘不足 30 秒，等待下期');
-      if (num(ledger?.welfare?.periods?.[state.period]) >= w.betsPerDraw) return blocked('本期投注注数已达上限');
-      if (w.dailyCost > 0 && num(ledger?.welfare?.[w.currency === 'GOLD' ? 'gold' : 'yuanbao']) + cost > w.dailyCost)
-        return blocked('今日' + (w.currency === 'GOLD' ? '金币' : '元宝') + '投注额度不足');
-      if (w.currency === 'GOLD' && num(s.role?.money) - cost < p.budget.moneyReserve)
-        return blocked('金币不足（需保留 ' + coins(p.budget.moneyReserve) + '）');
-      if (w.currency === 'YUANBAO' && num(s.role?.yuanbao) < cost) return blocked('元宝不足');
-      return { ...result, ready: true };
     }
     function plans(s, prefs, ledger, now = Date.now(), onLocked) {
       const p = config(prefs), name = s?.gearProfile?.worn;
@@ -4251,21 +4217,6 @@
             ),
           );
       }
-      const welfare = welfareStatus(s, p, ledger, now);
-      if (welfare.read)
-        add(action('WELFARE_LOTTERY_COMMAND', { action: 'open', page: 0 }, '查询快活叁福彩期次', 'read', {
-          readOnly: true, responseType: 'WELFARE_LOTTERY_RESPONSE',
-        }));
-      else if (welfare.ready) {
-        const numbers = (p.welfare.pick === 'fixed' && welfareNumbers(p.welfare.numbers)) || randomNumbers();
-        const bet = action('WELFARE_LOTTERY_COMMAND', { action: 'bet', rulesVersion: s.welfare.rulesVersion, drawAt: s.welfare.drawAt,
-          numbers, currency: p.welfare.currency, multiplier: p.welfare.multiplier },
-          '快活叁福彩投注（第 ' + s.welfare.period + ' 期 · ' + numbers.join('、') + ' · ' + p.welfare.multiplier + '倍）',
-          'activity', { requiresTown: true, npc: NPC.lottery, responseType: 'WELFARE_LOTTERY_RESPONSE',
-            welfarePeriod: s.welfare.period });
-        bet.key = 'WELFARE_LOTTERY_COMMAND:bet';
-        add(bet);
-      }
       if (p.activities.enabled) {
         const state = s.activityStatus || {},
           doubleExp = parse(role.settings, null)?.doubleExp;
@@ -4296,22 +4247,25 @@
               '使用天灵丹（双倍经验 2 小时）', 'activity', { doubleExp: true }));
         }
         if (p.activities.materialFair) fairPlans(s, p, now).forEach(add);
-        if (p.activities.lotteryDraw && townFor(s, NPC.lottery)) {
+        const lotteryTown = p.activities.lotteryDraw && townFor(s, NPC.lottery);
+        if (lotteryTown) {
           if (!s.lottery || now - s.lottery.at > 600000)
             add(action('ONLINE_LOTTERY_COMMAND', { action: 'open', page: 0 }, '查询在线抽奖次数', 'read', {
               readOnly: true, responseType: 'ONLINE_LOTTERY_RESPONSE',
             }));
-          // One chance arrives per 30 minutes online and a draw needs a town trip, so chances
-          // are drawn in batches. The game rules keep an unused balance across days.
-          else if (s.lottery.enabled && num(s.lottery.balance) > 0 && !arenaRush(p, now) &&
-              (num(s.lottery.balance) >= p.activities.lotteryBatch ||
-                (num(s.lottery.dailyLimit) > 0 &&
-                  num(s.lottery.grantedToday) >= num(s.lottery.dailyLimit)) ||
-                num(role.mapId) === num(townFor(s, NPC.lottery).id)))
-            add(action('ONLINE_LOTTERY_COMMAND', { action: 'draw' },
-              '快活叁在线抽奖（剩余 ' + s.lottery.balance + ' 次）', 'activity', {
-                requiresTown: true, npc: NPC.lottery, responseType: 'ONLINE_LOTTERY_RESPONSE',
-              }));
+          // One chance arrives per 30 minutes online. Unused chances carry across days; each
+          // single or ten-draw must fit today's quota. Ten-draws award one extra prize for free.
+          else {
+            const count = p.activities.lotteryTen ? 10 : 1;
+            if (s.lottery.enabled && num(s.lottery.balance) >= count && !arenaRush(p, now) &&
+                num(s.lottery.drawnToday) + count <= num(s.lottery.dailyLimit ?? 30) &&
+                (p.activities.lotteryTen || num(s.lottery.balance) >= p.activities.lotteryBatch ||
+                  num(role.mapId) === num(lotteryTown.id)))
+              add(action('ONLINE_LOTTERY_COMMAND', { action: p.activities.lotteryTen ? 'drawTen' : 'draw' },
+                '快活肆在线抽奖' + (p.activities.lotteryTen ? '·十连抽' : '') + '（剩余 ' + s.lottery.balance + ' 次）', 'activity', {
+                  requiresTown: true, npc: NPC.lottery, responseType: 'ONLINE_LOTTERY_RESPONSE',
+                }));
+          }
         }
         if (
           p.activities.zl &&
@@ -5122,7 +5076,7 @@
       autoLockReason, autoLockMoveTargets, autoLockPendingCount, autoLockPlan,
       plans,
       arenaRush, arenaLostTo,
-      welfareNumbers, randomNumbers, welfareStatus,
+      welfareNumbers,
       signature,
       conflictNotice,
     };
@@ -5273,6 +5227,7 @@ const settingLabels = {
   'activities.tianlingClaim': '每日领取天灵丹',
   'activities.tianlingUse': '自动使用天灵丹',
   'activities.lotteryDraw': '自动在线抽奖',
+  'activities.lotteryTen': '只用十连抽',
   'activities.lotteryBatch': '攒够多少次抽一次',
   'activities.materialFair': '领取苏州仙人赐福',
   'welfare.enabled': '自动投注',
@@ -5544,7 +5499,9 @@ const settingFieldDetails = {
   'activities.tianlingClaim': Object.freeze({ help: '需回洛阳' }),
   'activities.tianlingUse': Object.freeze({ help: '没有双倍经验时使用' }),
   'activities.lotteryDraw': Object.freeze({ help: '需回苏州' }),
-  'activities.lotteryBatch': Object.freeze({ unit: '次', help: '当天次数发完时也会抽', dependsOn: 'activities.lotteryDraw' }),
+  'activities.lotteryTen': Object.freeze({ help: '满10次才抽，十连送1抽；不足10次留着', dependsOn: 'activities.lotteryDraw' }),
+  'activities.lotteryBatch': Object.freeze({ unit: '次', dependsOn: 'activities.lotteryDraw',
+    showWhen: Object.freeze({ path: 'activities.lotteryTen', value: false }) }),
   'welfare.multiplier': Object.freeze({ min: 1, max: 5, step: 1, help: '1～5', dependsOn: 'welfare.enabled' }),
   'welfare.betsPerDraw': Object.freeze({ min: 1, max: 10, step: 1, unit: '注', dependsOn: 'welfare.enabled' }),
   'welfare.dailyCost': Object.freeze({ step: 1, help: '所选币种，0 为不限', dependsOn: 'welfare.enabled' }),
@@ -5620,6 +5577,7 @@ const SETTING_DEPENDENCIES = Object.freeze({
   'activities.zlRuns': 'activities.zl',
   'activities.campRuns': 'activities.camp',
   'activities.bearRuns': 'activities.bear',
+  'activities.lotteryTen': 'activities.lotteryDraw',
   'activities.lotteryBatch': 'activities.lotteryDraw',
   'welfare.currency': 'welfare.enabled',
   'welfare.multiplier': 'welfare.enabled',
@@ -5797,7 +5755,6 @@ function formatSettingPath(path) {
       'CAMP_ENTER',
       'BEAR_ENTER',
       'ONLINE_LOTTERY_COMMAND',
-      'WELFARE_LOTTERY_COMMAND',
       'MATERIAL_FAIR_COMMAND',
     ]);
     const readStorage = (key, fallback) => {
@@ -6219,7 +6176,7 @@ function formatSettingPath(path) {
       return ALLOWED.has(action?.type) || (action?.type === 'USE_ITEM' &&
         (action.petHatch === true || action.doubleExp === true || action.ringsPotion === true));
     }
-    const responseHasId = (action) => ['ARENA_COMMAND', 'PET_COMMAND', 'RINGS_COMMAND', 'XIAOXIAO_COMMAND', 'ONLINE_LOTTERY_COMMAND', 'WELFARE_LOTTERY_COMMAND', 'MARKET_COMMAND', 'MATERIAL_FAIR_COMMAND'].includes(action.type) || action.petHatch ||
+    const responseHasId = (action) => ['ARENA_COMMAND', 'PET_COMMAND', 'RINGS_COMMAND', 'XIAOXIAO_COMMAND', 'ONLINE_LOTTERY_COMMAND', 'MARKET_COMMAND', 'MATERIAL_FAIR_COMMAND'].includes(action.type) || action.petHatch ||
       (['SHOP_SELL', 'SHOP_SELL_BATCH'].includes(action.type) && action.payload?.requestId != null);
     const responseType = (action) => action.responseType || action.type + '_RESPONSE';
     const responseKey = (action) => JSON.stringify([responseType(action),
@@ -6917,9 +6874,6 @@ function formatSettingPath(path) {
         this.cache.activityStatus = {};
         this.resetPets(this.character()?.role?.id);
         this.cache.lottery = null;
-        this.cache.welfare = null;
-        this.cache.welfareHistory = null;
-        this.welfareRequests.clear();
         this.cache.materialFair = {};
         this.fairRequests.clear();
         this.cache.arena = null;
@@ -7099,12 +7053,7 @@ function formatSettingPath(path) {
               this.fairRequests.set(packet.payload.requestId, packet.payload.kind);
               if (this.fairRequests.size > 20) this.fairRequests.delete(this.fairRequests.keys().next().value);
             }
-            if (packet.type === 'WELFARE_LOTTERY_COMMAND' && packet.payload?.requestId) {
-              this.welfareRequests.set(packet.payload.requestId, { action: packet.payload.action, page: packet.payload.page });
-              if (this.welfareRequests.size > 100)
-                this.welfareRequests.delete(this.welfareRequests.keys().next().value);
-            }
-            if (!this.sending && this.waiter && !this.waiter.petHatch && !this.waiter.towerCommand && packet.type === this.waiter.type && !['ARENA_COMMAND', 'PET_COMMAND', 'RINGS_COMMAND', 'XIAOXIAO_COMMAND', 'WELFARE_LOTTERY_COMMAND', 'MARKET_COMMAND', 'MATERIAL_FAIR_COMMAND'].includes(packet.type))
+            if (!this.sending && this.waiter && !this.waiter.petHatch && !this.waiter.towerCommand && packet.type === this.waiter.type && !['ARENA_COMMAND', 'PET_COMMAND', 'RINGS_COMMAND', 'XIAOXIAO_COMMAND', 'MARKET_COMMAND', 'MATERIAL_FAIR_COMMAND'].includes(packet.type))
               this.waiter.interference = true;
           } catch {}
         }
@@ -7121,7 +7070,6 @@ function formatSettingPath(path) {
         this.adopted = adopted;
         this.sessionReady = false;
         this.authFailed = false;
-        this.welfareRequests = new Map();
         // MATERIAL_FAIR_RESPONSE does not name its kind: the request id of the command does (the 苏州 panel's too).
         this.fairRequests = new Map();
         this.ringsRequests = new Map();
@@ -7379,17 +7327,6 @@ function formatSettingPath(path) {
           this.fairRequests.delete(data?.requestId);
           if (packet.success && kind && Number.isFinite(data?.state?.endAt))
             (this.cache.materialFair ||= {})[kind] = { ...copy(data.state), at: Date.now() };
-        }
-        if (type === 'WELFARE_LOTTERY_RESPONSE') {
-          const request = this.welfareRequests.get(data?.requestId);
-          this.welfareRequests.delete(data?.requestId);
-          if (packet.success) {
-            const at = Date.now();
-            if (Number.isFinite(data?.state?.drawAt)) this.cache.welfare = { ...copy(data.state), at };
-            if (Array.isArray(data?.history) && (data.action === 'open' && (!request || request.page === 0) || data.action === 'bet' ||
-                data.action === 'history' && request?.action === 'history' && request.page === 0))
-              this.cache.welfareHistory = { list: copy(data.history), at };
-          }
         }
         if (type === 'ARENA_RESPONSE' && data) {
           const arena = this.cache.arena || (this.cache.arena = {});
@@ -7703,8 +7640,6 @@ function formatSettingPath(path) {
           arena: this.cache.arena || null,
           lottery: this.cache.lottery || null,
           materialFair: copy(this.cache.materialFair || {}),
-          welfare: this.cache.welfare || null,
-          welfareHistory: this.cache.welfareHistory || null,
           combat: this.statsRates?.() || null,
           arenaMatch: this.cache.arenaMatch || null,
           arenaLosses: this.arenaLosses(r.id),
@@ -7754,9 +7689,6 @@ function formatSettingPath(path) {
         if (!c) return;
         const t = packet.type,
           d = packet.data;
-        if (t === 'WELFARE_LOTTERY_RESPONSE' &&
-            (!packet.success || d?.action !== 'bet' || this.waiter?.type !== 'WELFARE_LOTTERY_COMMAND' ||
-              !matchesResponse(this.waiter, packet))) return;
         const direct = [
           'ENTER_GAME',
           'SET_EQUIPMENT_LOCK',
@@ -7788,7 +7720,7 @@ function formatSettingPath(path) {
           'BEAR_ENTER',
         ];
         const nested = [
-          'ARENA_RESPONSE', 'PET_RESPONSE', 'TRIAL_RESPONSE', 'RINGS_RESPONSE', 'XIAOXIAO_RESPONSE', 'XIAOXIAO_STATE', 'ONLINE_LOTTERY_RESPONSE', 'WELFARE_LOTTERY_RESPONSE',
+          'ARENA_RESPONSE', 'PET_RESPONSE', 'TRIAL_RESPONSE', 'RINGS_RESPONSE', 'XIAOXIAO_RESPONSE', 'XIAOXIAO_STATE', 'ONLINE_LOTTERY_RESPONSE',
           'MATERIAL_FAIR_RESPONSE',
           'USE_ITEM_RESPONSE',
           'CALC_MONSTER_DROP_RESPONSE',
@@ -9150,11 +9082,36 @@ function formatSettingPath(path) {
         if (timeout !== previous)
           this.log('服务器回应变慢，等待时间暂时放宽到 ' + timeout / 1000 + ' 秒', 'info');
         this.log(waiter.label + '：服务器迟到的回应已收到（' + Math.round(elapsedMs / 1000) + ' 秒）', 'info');
+        // A late draw reply still carries its prizes and settles the kept request id, as on the game page.
+        if (waiter.type === 'ONLINE_LOTTERY_COMMAND' && waiter.requestId)
+          for (const [key, id] of this.lotteryRequests || []) {
+            if (id !== waiter.requestId) continue;
+            const success = packet.success ?? packet.code === 200;
+            if (success || !packet.data?.retryable) this.lotteryRequests.delete(key);
+            if (success) this.logLotteryPrizes(packet.data);
+          }
         if (this.timeoutPause && this.lastPause === this.timeoutPause && !this.enabled &&
             !this.lastPause.byUser && now - this.lastPause.at <= 15000 && this.responseTimeoutEvents() < 3) {
           this.timeoutResume = this.timeoutPause;
           this.resumeAfterLateResponse();
         }
+      }
+      // Prizes of a draw or ten-draw reply, in the game page's wording.
+      logLotteryPrizes(data) {
+        const receipts = Array.isArray(data?.batch) ? data.batch : [data?.receipt].filter(Boolean);
+        for (const receipt of receipts) {
+          const reward = receipt.reward;
+          if (!reward) continue;
+          const text = reward.kind === 'GOLD' ? P.coins(reward.amount)
+            : reward.kind === 'GIFT' ? P.num(reward.amount).toLocaleString() + ' ' + reward.name
+            : reward.kind === 'REDEEM' ? reward.name
+            : (P.array(reward.items).map(item => item.name + ' ×' + item.count).join('、') ||
+              reward.name + ' ×' + reward.count) + (reward.bound ? '（绑定）' : '（不绑定）');
+          this.log('抽奖获得：' + text, 'success');
+          if (receipt.pending) this.log('已中奖，整理背包后可领取：' + text + '（在快活肆「待领取」中领取）', 'warning');
+          if (receipt.redemptionCode) this.log('抽中 ' + reward.name + '，兑奖编号 ' + receipt.redemptionCode + '，请联系服主兑换', 'warning');
+        }
+        if (Array.isArray(data?.batch)) this.log('十连抽获得 ' + data.batch.length + ' 项奖品', 'success');
       }
       resumeAfterLateResponse() {
         if (!this.timeoutResume || this.timeoutResume !== this.lastPause || this.enabled || this.busy ||
@@ -10166,33 +10123,6 @@ function formatSettingPath(path) {
         this.log('批量出售没有得到确认，本次运行改为逐件出售', 'warning');
         this.saveLedger();
       }
-      welfareResult(a, before, result, error) {
-        const success = !!(result && (result.success ?? result.code === 200)),
-          unknown = !result || !success && !!result.data?.retryable,
-          receipt = result?.data?.receipt,
-          period = receipt?.period ?? a.welfarePeriod ?? before.welfare?.period ?? String(a.payload.drawAt),
-          cost = (a.payload.currency === 'GOLD' ? 100000 : 100) * a.payload.multiplier;
-        if (success || unknown) {
-          const ledger = this.ledger.welfare || (this.ledger.welfare = P.freshLedger(this.ledger.day).welfare),
-            currency = a.payload.currency === 'GOLD' ? 'gold' : 'yuanbao';
-          ledger[currency] += cost;
-          ledger.bets++;
-          ledger.periods[period] = P.num(ledger.periods[period]) + 1;
-        }
-        if (success)
-          this.log('福彩投注成功：第 ' + period + ' 期 · ' +
-            (receipt?.numbers || a.payload.numbers).join('、') + ' · ' +
-            (receipt?.multiplier ?? a.payload.multiplier) + '倍', 'success');
-        else {
-          this.log('福彩投注' + (unknown ? '结果未确认，已按投注计入额度，本期不再尝试' : '失败') +
-            '：' + safeMessage(error?.message || result?.message || '未收到确认'), 'warning');
-          const state = before.welfare,
-            serverNow = state ? P.num(state.serverTime) + Date.now() - P.num(state.at) : Date.now();
-          this.suppress(a, Math.max(60000, Math.min(1800000, P.num(a.payload.drawAt) - serverNow)));
-          delete this.bridge.cache.welfare;
-        }
-        this.saveLedger();
-      }
       queryPending(a) {
         return this.pendingQueries?.has(responseKey(a)) ||
           [...(this.pendingQueries?.values() || [])].some((pending) => a.key && pending.key === a.key) ||
@@ -10245,8 +10175,7 @@ function formatSettingPath(path) {
         }
         const arenaClaim = a.type === 'ARENA_COMMAND' && a.payload.action === 'claim';
         const trialClaim = a.type === 'TRIAL_COMMAND' && a.payload.action === 'claim';
-        const lotteryDraw = a.type === 'ONLINE_LOTTERY_COMMAND' && a.payload.action === 'draw';
-        const welfareBet = a.type === 'WELFARE_LOTTERY_COMMAND' && a.payload.action === 'bet';
+        const lotteryDraw = a.type === 'ONLINE_LOTTERY_COMMAND' && ['draw', 'drawTen'].includes(a.payload.action);
         // A failed or unanswered 苏州 claim drops the cached state of its kind: the claim count is read again first.
         const fairClaim = a.type === 'MATERIAL_FAIR_COMMAND' && a.payload.action !== 'state',
           fairForget = () => { if (this.bridge.cache.materialFair) delete this.bridge.cache.materialFair[a.payload.kind]; };
@@ -10260,6 +10189,7 @@ function formatSettingPath(path) {
         const snapshot = this.bridge.state(), before = snapshot && { ...this.autoLockContext(snapshot), gearProfile: this.gearProfile };
         const petSession = this.bridge.cache.petHall;
         if (!before) return;
+        const lotteryRequestKey = lotteryDraw ? JSON.stringify([before.role.id, a.payload.action]) : null;
         const market = a.type === 'MARKET_COMMAND', trade = market && !a.readOnly;
         if (market && (!this.enabled || !this.prefs.trade?.enabled)) return;
         if (trade && (!P.tradeSafe(this.tradeContext(before), this.prefs, Date.now()) ||
@@ -10364,7 +10294,7 @@ function formatSettingPath(path) {
               this.invasionAwaitPush = false;
               this.invasionVisit.joinPush = false;
             }
-          } else if (!welfareBet && !trade && !a.autoLock && !a.withdrawalFor) this.charge(a);
+          } else if (!trade && !a.autoLock && !a.withdrawalFor) this.charge(a);
           // Stamped before sending: an unanswered request must not lead to a second pill.
           if (a.doubleExp) {
             this.ledger.tianlingUsedAt = Date.now();
@@ -10400,7 +10330,16 @@ function formatSettingPath(path) {
               return;
             }
           }
+          if (lotteryDraw) {
+            this.lotteryRequests ||= new Map();
+            // Only this role and draw mode own the pending id, even when an action object is reused.
+            a.payload = { ...a.payload, requestId: this.lotteryRequests.get(lotteryRequestKey) };
+            ensureRequestId(a);
+            this.lotteryRequests.set(lotteryRequestKey, a.payload.requestId);
+          }
           const result = await this.requestAction(a, beforeSend);
+          if (lotteryDraw && ((result.success ?? result.code === 200) || !result.data?.retryable))
+            this.lotteryRequests.delete(lotteryRequestKey);
           if (a.autoLock) {
             this.autoLockResult(a, P.num(before.role?.id), result.success ?? result.code === 200,
               result.data?.message || result.message);
@@ -10453,7 +10392,6 @@ function formatSettingPath(path) {
             } else this.ringsRefused(a, before.rings, result.message || '操作未成功');
             return;
           }
-          if (welfareBet) { this.welfareResult(a, before, result); return; }
           if (a.petHatch && (result.success ?? result.code === 200)) {
             const read = P.action('PET_COMMAND', { action: 'list', petId: '' }, '珍兽：list', 'pet',
               { responseType: 'PET_RESPONSE', readOnly: true });
@@ -10545,10 +10483,7 @@ function formatSettingPath(path) {
           } else {
             if (queryBatch?.multiple) queryBatch.completed.add(a);
             else if (!a.quiet) this.log(a.label + '：完成', 'success');
-            const reward = lotteryDraw && result.data?.receipt?.reward;
-            if (reward) this.log('抽奖获得：' + (reward.kind === 'GOLD' ? P.coins(reward.amount)
-              : reward.kind === 'GIFT' ? P.num(reward.amount).toLocaleString() + ' ' + reward.name
-              : reward.name + ' ×' + reward.count + (reward.bound ? '（绑定）' : '（不绑定）')), 'success');
+            if (lotteryDraw) this.logLotteryPrizes(result.data);
             if (fairClaim && result.data?.notice) this.log(safeMessage(result.data.notice), 'success');
             if (!lotteryDraw && !fairClaim && !a.readOnly && !a.activity &&
                 !(a.family === 'arena' && ['open', 'list', 'challenge'].includes(a.payload.action)) &&
@@ -10640,12 +10575,6 @@ function formatSettingPath(path) {
             return;
           }
           // Action-specific recoveries below cover timeouts too and never pause.
-          if (welfareBet) { this.welfareResult(a, before, null, e); return; }
-          if (a.type === 'WELFARE_LOTTERY_COMMAND') {
-            this.log(safeMessage(e.message), 'warning');
-            this.suppress(a, 60000);
-            return;
-          }
           if (a.profileSwitch && e.code === 'SERVER_ERROR') { this.profileFailure(a); return; }
           if (a.type === 'SHOP_SELL_BATCH') { this.batchFallback(); return; }
           if (a.family === 'pet' && String(e.message).includes('请先结束战斗')) {
@@ -10654,7 +10583,7 @@ function formatSettingPath(path) {
             this.saveLedger();
             return;
           }
-          // A lottery request costs at most one chance; an unanswered arena claim costs nothing and must not stop the autopilot.
+          // Retrying a lottery request uses the same id; an unanswered arena claim costs nothing and must not stop the autopilot.
           if (a.type === 'ONLINE_LOTTERY_COMMAND' || a.type === 'GET_MONSTER_TMPL' || fairClaim || arenaClaim) {
             this.log(safeMessage(e.message), 'warning');
             if (fairClaim) fairForget();
@@ -11350,8 +11279,7 @@ function formatSettingPath(path) {
       ['QINHUANG_COMMAND', ['CREATE', 'JOIN', 'START', 'LEAVE']],
       ['XIAOXIAO_COMMAND', ['create', 'join', 'leave', 'claim', 'exchange', 'learn', 'exchangeStudyFragment']],
       ['MARKET_COMMAND', ['buy', 'legacyBuy', 'create', 'offer', 'accept', 'cancel', 'legacyCancel', 'withdraw', 'claim']],
-      ['ONLINE_LOTTERY_COMMAND', ['draw']],
-      ['WELFARE_LOTTERY_COMMAND', ['bet']],
+      ['ONLINE_LOTTERY_COMMAND', ['draw', 'drawTen', 'claim']],
       ['MATERIAL_FAIR_COMMAND', ['gift', 'buff']],
       ['MOUNT_COMMAND', ['buy', 'exchange', 'equip', 'unequip']],
       ['FASHION_COMMAND', ['hairStyle', 'hairColor', 'buy', 'equip', 'unequip']],
@@ -14491,6 +14419,11 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             return;
           }
           this.dirty = true;
+          // 只用十连抽 shows or hides the batch size field; keep the keyboard focus on the toggle.
+          if (path === 'activities.lotteryTen') {
+            this.renderBody();
+            this.root.querySelector('[data-path="activities.lotteryTen"]')?.focus?.();
+          }
           this.paintDirty();
         });
         this.root.addEventListener('keydown', (e) => {
@@ -14856,6 +14789,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
       field(label, path, options = {}, result = null) {
         const sharedField = SETTING_FIELDS[path];
         options = { ...sharedField, ...options };
+        if (!settingDependencyMet(this.pending, options.showWhen)) return '';
         if (sharedField) options.dependsOn = sharedField.dependsOn;
         const value = pathGet(this.pending, path), id = 'tl-field-' + path.replaceAll('.', '-'),
           dependency = typeof options.dependsOn === 'string' ? { path: options.dependsOn, value: true } : options.dependsOn,
@@ -14936,8 +14870,9 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
       }
       searchHTML() {
         const terms = this.query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-        const matches = this.index.filter(({ own, context }) => terms.some(term => own.includes(term)) &&
-          terms.every(term => own.includes(term) || context.includes(term)));
+        const matches = this.index.filter(({ own, context, kind, options }) => terms.some(term => own.includes(term)) &&
+          terms.every(term => own.includes(term) || context.includes(term)) &&
+          (kind !== 'field' || settingDependencyMet(this.pending, options?.showWhen)));
         let html = '<div class="block-title">共 ' + matches.length + ' 项</div>', previous, fields = 0;
         for (const entry of matches) {
           if (entry.kind === 'field' && ++fields > 60) continue;
@@ -15199,15 +15134,16 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         return lines.map(line => '<div>' + esc(line) + '</div>').join('');
       }
       transferRow({ path, before, after }) {
-        const field = this.index.find(entry => entry.path === path);
-        const label = field ? field.pageName + ' › ' + field.section + ' · ' + field.label : path;
+        // Settings without a panel field (the retired 福彩 group) still read by their shared label.
+        const field = this.index.find(entry => entry.path === path), options = field?.options || SETTING_FIELDS[path] || {};
+        const label = field ? field.pageName + ' › ' + field.section + ' · ' + field.label : options.label || path;
         const format = value => {
           if (value == null) return '—';
           if (Array.isArray(value)) return value.map(format).join('、');
-          const choice = field?.options.choices?.find(([key]) => String(key) === String(value));
+          const choice = options.choices?.find(([key]) => String(key) === String(value));
           if (choice) return choice[1];
           if (typeof value === 'boolean') return value ? '开' : '关';
-          return String(value) + (typeof value === 'number' ? field?.options.unit || '' : '');
+          return String(value) + (typeof value === 'number' ? options.unit || '' : '');
         };
         return '<div>' + esc(label + '：' + format(before) + ' → ' + format(after)) + '</div>';
       }
@@ -15345,18 +15281,10 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             f('每日领取天灵丹', 'activities.tianlingClaim', { help: '需回洛阳' }) +
             f('自动使用天灵丹', 'activities.tianlingUse', { help: '没有双倍经验时使用' }) +
             f('自动在线抽奖', 'activities.lotteryDraw', { help: '需回苏州' }) +
-            f('攒够多少次抽一次', 'activities.lotteryBatch', { unit: '次', help: '当天次数发完时也会抽', dependsOn: 'activities.lotteryDraw' }) +
+            f('只用十连抽', 'activities.lotteryTen') +
+            f('攒够多少次抽一次', 'activities.lotteryBatch', { unit: '次', dependsOn: 'activities.lotteryDraw' }) +
             f('领取苏州仙人赐福', 'activities.materialFair', { help: '苏州限时活动，需回苏州。棉布、秘银赐福（掉率翻倍 24 小时）到期后再领，不会提前刷新；赠礼每个账号领一次。活动结束后不再查询' }) +
             '', false, { help: HELP.activities }) +
-            g('快活叁福彩',
-            f('自动投注', 'welfare.enabled', { help: '需回苏州' }) +
-            f('币种', 'welfare.currency', { dependsOn: 'welfare.enabled' }) +
-            f('倍数', 'welfare.multiplier', { min: 1, max: 5, step: 1, help: '1～5', dependsOn: 'welfare.enabled' }) +
-            f('每期投注', 'welfare.betsPerDraw', { min: 1, max: 10, step: 1, unit: '注', dependsOn: 'welfare.enabled' }) +
-            f('每日投注上限', 'welfare.dailyCost', { step: 1, help: '所选币种，0 为不限', dependsOn: 'welfare.enabled' }) +
-            f('选号', 'welfare.pick', { dependsOn: 'welfare.enabled' }) +
-            f('固定号码', 'welfare.numbers', { type: 'text', help: '3 个 1～25 的不同数字，如 3,8,15', dependsOn: { path: 'welfare.pick', value: 'fixed' } }) +
-            '<div class="welfare-status">' + this.welfareHTML(s, status.ledger) + '</div>') +
             g('比武天梯',
             f('自动比武', 'arena.enabled', { help: '总开关' }) +
             f('每日点赞', 'arena.like', { dependsOn: 'arena.enabled' }) +
@@ -16190,36 +16118,6 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             fmt(r.beforeRate) + ' → ' + fmt(r.afterRate), r.change == null ? '—' : fmt(r.change) + '%', { html: outcome(r) },
           ]));
       }
-      welfareHTML(s, ledger, now = Date.now()) {
-        const P = TLPolicy, state = s?.welfare, used = ledger?.welfare || {},
-          status = P.welfareStatus(s, P.config(this.pending), ledger, now), fmt = (n) => P.num(n).toLocaleString('zh-CN'),
-          open = state?.accepting && status.serverNow < state.closeAt,
-          seconds = state ? Math.max(0, Math.ceil(((open ? state.closeAt : state.drawAt) - status.serverNow) / 1000)) : 0,
-          last = P.array(s?.welfareHistory?.list).find((bet) => bet.hits != null),
-          numbers = P.array(last?.drawNumbers || last?.winningNumbers || last?.numbers).join(', ') || '—',
-          reason = status.reason === '自动投注已关闭' ? '已关闭' : status.reason || '运行中';
-        let html = this.statRow('当前期次', '', { html: state ? '<span>第 ' + esc(state.period) + ' 期</span><span>' +
-          Math.floor(seconds / 60) + ' 分 ' + seconds % 60 + ' 秒</span>' + this.chip(open ? '接受投注' : '停止接受投注', open ? 'ok' : 'neutral') : this.chip('未读取') });
-        if (state) html += this.statRow('规则版本', state.rulesVersion || '未读取');
-        html += this.statRow('今日投注', fmt(used.bets) + ' 注') + this.statRow('今日金币支出', P.coins(used.gold)) +
-          this.statRow('今日元宝支出', fmt(used.yuanbao)) + this.statRow('自动投注', '', {
-            html: this.chip(reason, reason === '运行中' ? 'ok' : reason === '已关闭' ? 'neutral' : 'warn'),
-          }) + this.statRow('最近开奖结果', last ? numbers : '—', {
-            chip: last ? this.chip(P.num(last.prize) > 0 ? '中奖' : '未中奖', P.num(last.prize) > 0 ? 'ok' : 'neutral') : '',
-          });
-        if (s?.welfareHistory) {
-          const list = P.array(s.welfareHistory.list),
-            total = (currency, field) => list.filter((bet) => bet.currency === currency && (field !== 'prize' || bet.hits != null))
-              .reduce((sum, bet) => sum + P.num(bet[field]), 0);
-          html += '<div class="block-title">游戏返回的最近投注</div>' +
-            this.statRow('投注', list.length + ' 注') + this.statRow('总投注额', '', { html: '<span>' + P.coins(total('GOLD', 'cost')) +
-              '</span><span>/ ' + fmt(total('YUANBAO', 'cost')) + ' 元宝</span>' }) +
-            this.statRow('已开奖总奖金', '', { html: '<span>' + P.coins(total('GOLD', 'prize')) + '</span><span>/ ' +
-              fmt(total('YUANBAO', 'prize')) + ' 赠送元宝</span>' }) +
-            this.statRow('未开奖', list.filter((bet) => bet.hits == null).length + ' 注');
-        }
-        return html;
-      }
       arenaHTML(arena) {
         return arena ? this.statRow('当前名次', '第 ' + arena.rank + ' 名') +
           this.statRow('今日挑战', arena.attempts + ' / ' + (this.controller.prefs.arena.maxPerDay || '不限')) +
@@ -16780,7 +16678,6 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
           this.scoreKey !== this.liveContentKey(this.profileScoreHTML(s, this.controller.bridge.state()))) this.renderBody(s);
         if (this.section === 'battle') {
           this.paintFragment('.smart-map-status', this.smartMapHTML(s.smartMap, s.role?.mapId));
-          this.paintFragment('.welfare-status', this.welfareHTML(this.controller.bridge.state(), s.ledger));
           this.paintFragment('.arena-status', this.arenaHTML(s.arena));
           this.paintFragment('.rings-status', this.ringsHTML(s.rings));
           this.paintFragment('.invasion-status', this.invasionHTML(s.invasion));

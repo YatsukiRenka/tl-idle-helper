@@ -18,7 +18,7 @@ const WEB_ONLY_GROUP = 'web-only';
 const RUNTIME_GROUP = 'runtime-settings';
 const RUNTIME_SETTING_ROOTS = ['reconnect', 'tickMs', 'requestTimeoutMs'];
 const GROUP_ORDER = [
-  'battle', 'activities', 'welfare', 'arena', 'rings', 'invasion', 'growth', 'gear', 'hidden', 'pets',
+  'battle', 'activities', 'arena', 'rings', 'invasion', 'growth', 'gear', 'hidden', 'pets',
   'market', 'gems', 'smithy', 'sell', 'warehouse', 'warehouseItems', 'lock', 'shop', 'potions', 'trade', 'budget',
   RUNTIME_GROUP, 'roleConfig', 'logs', WEB_ONLY_GROUP,
 ];
@@ -66,7 +66,7 @@ const DATA_LOADING_TEXT = Object.freeze({
 });
 
 export function configGroups(config) {
-  const roots = Object.keys(config || {}).filter((key) => key !== 'version');
+  const roots = Object.keys(config || {}).filter((key) => key !== 'version' && key !== 'welfare');
   const sections = roots.filter((key) => !RUNTIME_SETTING_ROOTS.includes(key)).flatMap((key) => {
     if (key !== 'warehouse') return [[key, [key]]];
     const paths = Object.keys(config.warehouse || {}).map((field) => `warehouse.${field}`);
@@ -123,6 +123,7 @@ function settingLeaves(config, path, candidates) {
     return Object.keys(value).flatMap((key) => settingLeaves(config, `${path}.${key}`, candidates));
   }
   const meta = { ...SETTING_FIELDS[path], ...CLI_HINTS[path] };
+  if (!settingDependencyMet(config, meta.showWhen)) return [];
   const label = meta.label || GROUP_LABELS[path] || path;
   const choices = settingChoices(path, candidates, config);
   const kind = path === 'trade.sell' || path === 'trade.buy' ? 'trade'
