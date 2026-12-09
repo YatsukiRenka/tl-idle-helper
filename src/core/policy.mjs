@@ -121,8 +121,6 @@
         tianlingUse: false,
         materialFair: true,
       },
-      welfare: { enabled: false, currency: 'GOLD', multiplier: 1, betsPerDraw: 1,
-        dailyCost: 1000000, pick: 'random', numbers: '' },
       pets: { enabled: true, fromWarehouse: false, summon: true, claim: true, hatch: false, hatchMutant: false,
         hatchLock: true, appraise: false, release: false, releaseQuality: 'off',
         releaseKeepMutant: true, releaseKeepLocked: true, breedRelease: true,
@@ -708,12 +706,6 @@
           for (const [k, v] of Object.entries(section))
             if (typeof v === 'number') section[k] = Math.max(0, num(v));
       p.activities.lotteryBatch = Math.max(1, Math.min(100, integer(p.activities.lotteryBatch)));
-      p.welfare.currency = p.welfare.currency === 'YUANBAO' ? 'YUANBAO' : 'GOLD';
-      p.welfare.multiplier = Math.max(1, Math.min(5, integer(p.welfare.multiplier)));
-      p.welfare.betsPerDraw = Math.max(1, Math.min(10, integer(p.welfare.betsPerDraw)));
-      p.welfare.dailyCost = Math.max(0, integer(p.welfare.dailyCost));
-      p.welfare.pick = p.welfare.pick === 'fixed' ? 'fixed' : 'random';
-      p.welfare.numbers = welfareNumbers(p.welfare.numbers)?.join(',') || '';
       p.arena.maxPerDay = integer(p.arena.maxPerDay);
       p.rings.roundsPerDay = Math.max(1, Math.min(10, integer(p.rings.roundsPerDay)));
       p.rings.maxRetries = Math.max(0, Math.min(20, integer(p.rings.maxRetries)));
@@ -3296,7 +3288,6 @@
         ops: {},
         arena: { attempts: 0, lost: [] },
         activities: { zl: 0, camp: 0, bear: 0 },
-        welfare: { gold: 0, yuanbao: 0, bets: 0, periods: {} },
         invasion: invasionDaily(day),
         tianlingUsedAt: 0,
         petHatched: [],
@@ -3322,10 +3313,6 @@
       out.exp = Math.max(out.exp, out.levelExp + out.skillExp + num(out.smeltExp) + out.unclassifiedExp);
       out.ops = out.ops || {};
       out.activities = { zl: 0, camp: 0, bear: 0, ...out.activities };
-      out.welfare = { gold: 0, yuanbao: 0, bets: 0, periods: {}, ...out.welfare };
-      for (const key of ['gold', 'yuanbao', 'bets']) out.welfare[key] = Math.max(0, integer(out.welfare[key]));
-      out.welfare.periods = Object.fromEntries(Object.entries(out.welfare.periods || {})
-        .map(([key, value]) => [key, Math.max(0, integer(value))]));
       out.arena = { attempts: 0, lost: [], ...out.arena };
       out.petHatched = array(out.petHatched);
       out.petClaimed = array(out.petClaimed);
@@ -4012,12 +3999,6 @@
       const arena = prefs?.arena;
       return !!(arena && arena.enabled && arena.challenge && arena.rushMinutes > 0 &&
         left <= arena.rushMinutes * 60000);
-    }
-    function welfareNumbers(text) {
-      const values = (String(text ?? '').normalize('NFKC').match(/[+-]?\d+/g) || []).map(Number);
-      return values.length === 3 && new Set(values).size === 3 &&
-        values.every((n) => Number.isInteger(n) && n >= 1 && n <= 25)
-        ? values.sort((a, b) => a - b) : null;
     }
     // 苏州 limited event of 2026-12-03 (12-03 to 12-13 UTC+8): 棉布仙人 and 秘银仙人, MATERIAL_FAIR_COMMAND {kind, action}.
     // `state` reads anywhere, in battle too; 赐福 (drop rate doubled for 24 h, `limit` claims) and 赠礼 (once per account)
@@ -5054,7 +5035,6 @@
       autoLockReason, autoLockMoveTargets, autoLockPendingCount, autoLockPlan,
       plans,
       arenaRush, arenaLostTo,
-      welfareNumbers,
       signature,
       conflictNotice,
     };

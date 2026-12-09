@@ -143,8 +143,6 @@
         tianlingUse: false,
         materialFair: true,
       },
-      welfare: { enabled: false, currency: 'GOLD', multiplier: 1, betsPerDraw: 1,
-        dailyCost: 1000000, pick: 'random', numbers: '' },
       pets: { enabled: true, fromWarehouse: false, summon: true, claim: true, hatch: false, hatchMutant: false,
         hatchLock: true, appraise: false, release: false, releaseQuality: 'off',
         releaseKeepMutant: true, releaseKeepLocked: true, breedRelease: true,
@@ -730,12 +728,6 @@
           for (const [k, v] of Object.entries(section))
             if (typeof v === 'number') section[k] = Math.max(0, num(v));
       p.activities.lotteryBatch = Math.max(1, Math.min(100, integer(p.activities.lotteryBatch)));
-      p.welfare.currency = p.welfare.currency === 'YUANBAO' ? 'YUANBAO' : 'GOLD';
-      p.welfare.multiplier = Math.max(1, Math.min(5, integer(p.welfare.multiplier)));
-      p.welfare.betsPerDraw = Math.max(1, Math.min(10, integer(p.welfare.betsPerDraw)));
-      p.welfare.dailyCost = Math.max(0, integer(p.welfare.dailyCost));
-      p.welfare.pick = p.welfare.pick === 'fixed' ? 'fixed' : 'random';
-      p.welfare.numbers = welfareNumbers(p.welfare.numbers)?.join(',') || '';
       p.arena.maxPerDay = integer(p.arena.maxPerDay);
       p.rings.roundsPerDay = Math.max(1, Math.min(10, integer(p.rings.roundsPerDay)));
       p.rings.maxRetries = Math.max(0, Math.min(20, integer(p.rings.maxRetries)));
@@ -3318,7 +3310,6 @@
         ops: {},
         arena: { attempts: 0, lost: [] },
         activities: { zl: 0, camp: 0, bear: 0 },
-        welfare: { gold: 0, yuanbao: 0, bets: 0, periods: {} },
         invasion: invasionDaily(day),
         tianlingUsedAt: 0,
         petHatched: [],
@@ -3344,10 +3335,6 @@
       out.exp = Math.max(out.exp, out.levelExp + out.skillExp + num(out.smeltExp) + out.unclassifiedExp);
       out.ops = out.ops || {};
       out.activities = { zl: 0, camp: 0, bear: 0, ...out.activities };
-      out.welfare = { gold: 0, yuanbao: 0, bets: 0, periods: {}, ...out.welfare };
-      for (const key of ['gold', 'yuanbao', 'bets']) out.welfare[key] = Math.max(0, integer(out.welfare[key]));
-      out.welfare.periods = Object.fromEntries(Object.entries(out.welfare.periods || {})
-        .map(([key, value]) => [key, Math.max(0, integer(value))]));
       out.arena = { attempts: 0, lost: [], ...out.arena };
       out.petHatched = array(out.petHatched);
       out.petClaimed = array(out.petClaimed);
@@ -4034,12 +4021,6 @@
       const arena = prefs?.arena;
       return !!(arena && arena.enabled && arena.challenge && arena.rushMinutes > 0 &&
         left <= arena.rushMinutes * 60000);
-    }
-    function welfareNumbers(text) {
-      const values = (String(text ?? '').normalize('NFKC').match(/[+-]?\d+/g) || []).map(Number);
-      return values.length === 3 && new Set(values).size === 3 &&
-        values.every((n) => Number.isInteger(n) && n >= 1 && n <= 25)
-        ? values.sort((a, b) => a - b) : null;
     }
     // 苏州 limited event of 2026-12-03 (12-03 to 12-13 UTC+8): 棉布仙人 and 秘银仙人, MATERIAL_FAIR_COMMAND {kind, action}.
     // `state` reads anywhere, in battle too; 赐福 (drop rate doubled for 24 h, `limit` claims) and 赠礼 (once per account)
@@ -5076,7 +5057,6 @@
       autoLockReason, autoLockMoveTargets, autoLockPendingCount, autoLockPlan,
       plans,
       arenaRush, arenaLostTo,
-      welfareNumbers,
       signature,
       conflictNotice,
     };
@@ -5107,14 +5087,6 @@ const settingChoices = {
   'battle.smartGoal': choices([
     ['exp', '经验最高（按单倍经验比较）'],
     ['gold', '净金币最高（击杀金币 + 出售 − 药费）'],
-  ]),
-  'welfare.currency': choices([
-    ['GOLD', '金币 · 10金/倍'],
-    ['YUANBAO', '元宝 · 100/倍（奖金为赠送元宝）'],
-  ]),
-  'welfare.pick': choices([
-    ['random', '每注随机'],
-    ['fixed', '固定号码'],
   ]),
   'rings.exchange': choices([
     ['off', '不兑换'],
@@ -5197,7 +5169,7 @@ const TRADE_RULE_CHOICES = Object.freeze({
 const SETTING_GROUP_LABELS = Object.freeze({
   roleConfig: '角色配置', fill: '角色填充', resumeAfterReload: '重载后恢复', keepAwake: '防止休眠',
   tickMs: '恢复与调度', requestTimeoutMs: '恢复与调度', disguise: '仅网页版', logs: '日志', storage: '仅网页版', budget: '资源预算',
-  battle: '战斗', activities: '日常活动', welfare: '快活叁福彩', pets: '珍兽', arena: '比武天梯', rings: '新三环', invasion: '宵小入侵',
+  battle: '战斗', activities: '日常活动', pets: '珍兽', arena: '比武天梯', rings: '新三环', invasion: '宵小入侵',
   hidden: '暗器养成', potions: '自动回复', growth: '人物与技能', gear: '装备方案', market: '物品展示', convenience: '便捷操作',
   sell: '自动售卖', warehouse: '装备自动存入仓库', warehouseItems: '道具和材料自动存入仓库',
   shop: '金币补药', trade: '商会自动交易', gems: '宝石策略', smithy: '铁匠',
@@ -5230,13 +5202,6 @@ const settingLabels = {
   'activities.lotteryTen': '只用十连抽',
   'activities.lotteryBatch': '攒够多少次抽一次',
   'activities.materialFair': '领取苏州仙人赐福',
-  'welfare.enabled': '自动投注',
-  'welfare.currency': '币种',
-  'welfare.multiplier': '倍数',
-  'welfare.betsPerDraw': '每期投注',
-  'welfare.dailyCost': '每日投注上限',
-  'welfare.pick': '选号',
-  'welfare.numbers': '固定号码',
   'arena.enabled': '自动比武',
   'arena.like': '每日点赞',
   'arena.claim': '领取名次奖励',
@@ -5452,26 +5417,10 @@ const settingFieldDetails = {
     label: '智能选图目标',
     choices: SETTING_CHOICES['battle.smartGoal'],
   }),
-  'welfare.currency': Object.freeze({
-    label: '投注货币',
-    dependsOn: 'welfare.enabled',
-    choices: SETTING_CHOICES['welfare.currency'],
-  }),
-  'welfare.pick': Object.freeze({
-    label: '号码选择',
-    dependsOn: 'welfare.enabled',
-    choices: SETTING_CHOICES['welfare.pick'],
-  }),
   'potions.order': Object.freeze({
     label: '用药顺序',
     dependsOn: 'potions.autoChoose',
     choices: SETTING_CHOICES['potions.order'],
-  }),
-  'welfare.numbers': Object.freeze({
-    label: '投注号码',
-    help: '3 个 1～25 的不同数字，如 3,8,15',
-    type: 'text',
-    dependsOn: Object.freeze({ path: 'welfare.pick', value: 'fixed' }),
   }),
   'growth.skillPriority': Object.freeze({
     label: '优先技能模板ID',
@@ -5502,9 +5451,6 @@ const settingFieldDetails = {
   'activities.lotteryTen': Object.freeze({ help: '满10次才抽，十连送1抽；不足10次留着', dependsOn: 'activities.lotteryDraw' }),
   'activities.lotteryBatch': Object.freeze({ unit: '次', dependsOn: 'activities.lotteryDraw',
     showWhen: Object.freeze({ path: 'activities.lotteryTen', value: false }) }),
-  'welfare.multiplier': Object.freeze({ min: 1, max: 5, step: 1, help: '1～5', dependsOn: 'welfare.enabled' }),
-  'welfare.betsPerDraw': Object.freeze({ min: 1, max: 10, step: 1, unit: '注', dependsOn: 'welfare.enabled' }),
-  'welfare.dailyCost': Object.freeze({ step: 1, help: '所选币种，0 为不限', dependsOn: 'welfare.enabled' }),
   'arena.maxPerDay': Object.freeze({ unit: '次', help: '0 不限', dependsOn: 'arena.challenge' }),
   'arena.maxPowerRatio': Object.freeze({ unit: '倍', help: '只挑战战力不超过自己 × 此倍数的对手', dependsOn: 'arena.challenge' }),
   'arena.refreshMinutes': Object.freeze({ unit: '分钟', dependsOn: 'arena.enabled' }),
@@ -5579,12 +5525,6 @@ const SETTING_DEPENDENCIES = Object.freeze({
   'activities.bearRuns': 'activities.bear',
   'activities.lotteryTen': 'activities.lotteryDraw',
   'activities.lotteryBatch': 'activities.lotteryDraw',
-  'welfare.currency': 'welfare.enabled',
-  'welfare.multiplier': 'welfare.enabled',
-  'welfare.betsPerDraw': 'welfare.enabled',
-  'welfare.dailyCost': 'welfare.enabled',
-  'welfare.pick': 'welfare.enabled',
-  'welfare.numbers': Object.freeze({ path: 'welfare.pick', value: 'fixed' }),
   'arena.like': 'arena.enabled',
   'arena.claim': 'arena.enabled',
   'arena.challenge': 'arena.enabled',
@@ -14806,7 +14746,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         else if (options.choices)
           control = `<select class="control-select" ${attrs} aria-label="${esc(label)}" aria-describedby="${described}" title="${esc(options.choices.find(([v]) => String(v) === String(value))?.[1] || '')}">${options.choices.map(([v, t]) => `<option value="${esc(v)}" ${String(value) === String(v) ? 'selected' : ''} title="${esc(t)}">${esc(t)}</option>`).join('')}</select>`;
         else
-          control = `<input type="${options.type === 'text' || Array.isArray(value) ? 'text' : 'number'}" class="control-input" ${attrs} value="${esc(Array.isArray(value) ? value.join(',') : value)}" min="${options.min ?? 0}" ${options.max != null ? 'max="' + options.max + '"' : ''} ${options.step != null ? 'step="' + options.step + '"' : ''} aria-label="${esc(label)}" aria-describedby="${described}" aria-invalid="${!!message}">`;
+          control = `<input type="${Array.isArray(value) ? 'text' : 'number'}" class="control-input" ${attrs} value="${esc(Array.isArray(value) ? value.join(',') : value)}" min="${options.min ?? 0}" ${options.max != null ? 'max="' + options.max + '"' : ''} ${options.step != null ? 'step="' + options.step + '"' : ''} aria-label="${esc(label)}" aria-describedby="${described}" aria-invalid="${!!message}">`;
         const tag = result ? 'div' : 'label';
         const title = result ? `<div><label class="field-label" for="${id}"><span>${result.marked}</span>${this.help(options.help)}</label>${result.breadcrumb}</div>` :
           `<span class="field-label"><span>${esc(label)}</span>${this.help(options.help)}</span>`;
@@ -14917,7 +14857,6 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
       validationMessage(path, value, options = {}) {
         if (path === 'convenience.depositKeys' || path === 'convenience.sellKeys')
           return TLPolicy.shortcutConflicts(this.pending.convenience)[path.split('.')[1]];
-        if (path === 'welfare.numbers') return TLPolicy.welfareNumbers(value) ? '' : '需要 3 个 1～25 的不同数字';
         if (typeof pathGet(TLPolicy.DEFAULTS, path) !== 'number' || options.choices) return '';
         const min = options.min ?? 0, max = options.max ?? Infinity, number = Number(value);
         return !Number.isFinite(number) || number < min || number > max ? '范围 ' + min + '–' + (max === Infinity ? '∞' : max) : '';
@@ -15134,7 +15073,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         return lines.map(line => '<div>' + esc(line) + '</div>').join('');
       }
       transferRow({ path, before, after }) {
-        // Settings without a panel field (the retired 福彩 group) still read by their shared label.
+        // Settings without a panel field (装备方案, gear weights, trade rules) read by their shared label.
         const field = this.index.find(entry => entry.path === path), options = field?.options || SETTING_FIELDS[path] || {};
         const label = field ? field.pageName + ' › ' + field.section + ' · ' + field.label : options.label || path;
         const format = value => {

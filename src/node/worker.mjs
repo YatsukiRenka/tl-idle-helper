@@ -387,7 +387,7 @@ async function runLocked() {
   const reducerSaleReservations = new Map();
   const requestIdResponseTypes = new Set([
     'ARENA_COMMAND', 'PET_COMMAND', 'RINGS_COMMAND', 'XIAOXIAO_COMMAND', 'ONLINE_LOTTERY_COMMAND',
-    'WELFARE_LOTTERY_COMMAND', 'MARKET_COMMAND', 'MATERIAL_FAIR_COMMAND', 'SHOP_SELL', 'SHOP_SELL_BATCH',
+    'MARKET_COMMAND', 'MATERIAL_FAIR_COMMAND', 'SHOP_SELL', 'SHOP_SELL_BATCH',
   ]);
   const bridgeRequest = controller.bridge.request.bind(controller.bridge);
   const requestWithReservation = async (action, timeout, beforeSend) => {
@@ -1616,8 +1616,6 @@ async function runLocked() {
       } else if (SETTING_FIELDS[path]?.valueKind === 'number') {
         requested = value;
       } else if (SETTING_FIELDS[path]?.valueKind === 'string') {
-        if (path === 'welfare.numbers' && !TLPolicy.welfareNumbers(value))
-          throw new Error('需要 3 个 1～25 的不同数字');
         requested = value;
       } else throw new Error('该设置暂不支持修改');
       setConfigValueAt(next, path, requested);

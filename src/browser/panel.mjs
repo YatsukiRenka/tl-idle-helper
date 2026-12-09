@@ -1030,7 +1030,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         else if (options.choices)
           control = `<select class="control-select" ${attrs} aria-label="${esc(label)}" aria-describedby="${described}" title="${esc(options.choices.find(([v]) => String(v) === String(value))?.[1] || '')}">${options.choices.map(([v, t]) => `<option value="${esc(v)}" ${String(value) === String(v) ? 'selected' : ''} title="${esc(t)}">${esc(t)}</option>`).join('')}</select>`;
         else
-          control = `<input type="${options.type === 'text' || Array.isArray(value) ? 'text' : 'number'}" class="control-input" ${attrs} value="${esc(Array.isArray(value) ? value.join(',') : value)}" min="${options.min ?? 0}" ${options.max != null ? 'max="' + options.max + '"' : ''} ${options.step != null ? 'step="' + options.step + '"' : ''} aria-label="${esc(label)}" aria-describedby="${described}" aria-invalid="${!!message}">`;
+          control = `<input type="${Array.isArray(value) ? 'text' : 'number'}" class="control-input" ${attrs} value="${esc(Array.isArray(value) ? value.join(',') : value)}" min="${options.min ?? 0}" ${options.max != null ? 'max="' + options.max + '"' : ''} ${options.step != null ? 'step="' + options.step + '"' : ''} aria-label="${esc(label)}" aria-describedby="${described}" aria-invalid="${!!message}">`;
         const tag = result ? 'div' : 'label';
         const title = result ? `<div><label class="field-label" for="${id}"><span>${result.marked}</span>${this.help(options.help)}</label>${result.breadcrumb}</div>` :
           `<span class="field-label"><span>${esc(label)}</span>${this.help(options.help)}</span>`;
@@ -1141,7 +1141,6 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
       validationMessage(path, value, options = {}) {
         if (path === 'convenience.depositKeys' || path === 'convenience.sellKeys')
           return TLPolicy.shortcutConflicts(this.pending.convenience)[path.split('.')[1]];
-        if (path === 'welfare.numbers') return TLPolicy.welfareNumbers(value) ? '' : '需要 3 个 1～25 的不同数字';
         if (typeof pathGet(TLPolicy.DEFAULTS, path) !== 'number' || options.choices) return '';
         const min = options.min ?? 0, max = options.max ?? Infinity, number = Number(value);
         return !Number.isFinite(number) || number < min || number > max ? '范围 ' + min + '–' + (max === Infinity ? '∞' : max) : '';
@@ -1358,7 +1357,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         return lines.map(line => '<div>' + esc(line) + '</div>').join('');
       }
       transferRow({ path, before, after }) {
-        // Settings without a panel field (the retired 福彩 group) still read by their shared label.
+        // Settings without a panel field (装备方案, gear weights, trade rules) read by their shared label.
         const field = this.index.find(entry => entry.path === path), options = field?.options || SETTING_FIELDS[path] || {};
         const label = field ? field.pageName + ' › ' + field.section + ' · ' + field.label : options.label || path;
         const format = value => {

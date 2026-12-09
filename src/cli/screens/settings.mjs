@@ -35,7 +35,6 @@ const NORMALIZED_RANGES = {
   'battle.smartMaps': [2, 8], 'battle.smartMinutes': [5, 60], 'battle.smartHours': [1, 48],
   'arena.maxPowerRatio': [0.5, 3], 'arena.refreshMinutes': [5, 240], 'arena.rushMinutes': [0, 120],
   'activities.lotteryBatch': [1, 100], 'hidden.maxLevel': [1, 100], 'hidden.refreshMinutes': [5, 240],
-  'welfare.multiplier': [1, 5], 'welfare.betsPerDraw': [1, 10],
   'pets.keepMinAverage': [0, 200], 'pets.breedMinAverage': [80, 120], 'pets.refreshMinutes': [2, 240],
   'rings.roundsPerDay': [1, 10], 'rings.maxRetries': [0, 20], 'rings.refreshMinutes': [1, 120],
   'invasion.intervalMinutes': [1, 120], 'invasion.waitSeconds': [0, 1800], 'invasion.maxRunsPerDay': [0, 200],
@@ -47,7 +46,6 @@ const NORMALIZED_RANGES = {
 };
 const EXTRA_UNITS = {
   'budget.expReserve': '经验', 'budget.skillExpPerDay': '经验',
-  'welfare.multiplier': '倍', 'welfare.dailyCost': '所选币种',
   'pets.keepMinAverage': '点', 'pets.breedMinAverage': '点', 'pets.feedKeepExp': '经验',
   'gear.defenseWeight': '系数', 'gear.assault.defenseWeight': '系数',
   'hidden.keepExp': '经验',
@@ -66,7 +64,7 @@ const DATA_LOADING_TEXT = Object.freeze({
 });
 
 export function configGroups(config) {
-  const roots = Object.keys(config || {}).filter((key) => key !== 'version' && key !== 'welfare');
+  const roots = Object.keys(config || {}).filter((key) => key !== 'version');
   const sections = roots.filter((key) => !RUNTIME_SETTING_ROOTS.includes(key)).flatMap((key) => {
     if (key !== 'warehouse') return [[key, [key]]];
     const paths = Object.keys(config.warehouse || {}).map((field) => `warehouse.${field}`);
@@ -261,13 +259,6 @@ function numberInput(field) {
   };
 }
 
-function textInput(field) {
-  return {
-    kind: 'text', title: field.label, label: field.help, initial: field.value, replaceInitial: true,
-    validate: (value) => TLPolicy.welfareNumbers(value) ? '' : '需要 3 个 1～25 的不同数字',
-  };
-}
-
 export function SettingsContent({ config, editorModel, columns, rows, selectedGroup, setSelectedGroup,
   editorPath, setEditorPath, onCommand, onAction, onToast }) {
   const candidates = editorModel?.candidates || {};
@@ -310,9 +301,8 @@ export function SettingsContent({ config, editorModel, columns, rows, selectedGr
       return;
     }
     if (entry.kind === 'toggle') void change(entry.path, !entry.value);
-    else if (entry.kind === 'number' || entry.kind === 'text') onAction({
-      kind: 'command', name: 'setConfigPath', args: { path: entry.path },
-      input: entry.kind === 'number' ? numberInput(entry) : textInput(entry),
+    else if (entry.kind === 'number') onAction({
+      kind: 'command', name: 'setConfigPath', args: { path: entry.path }, input: numberInput(entry),
     });
     else { ++editorSession.current; setEditorPath(entry.path); }
   };
