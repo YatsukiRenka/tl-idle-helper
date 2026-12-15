@@ -1671,7 +1671,10 @@ async function runLocked() {
       case 'statistics': return controller.stats?.summary() ?? null;
       case 'inventory': return inventory();
       case 'getConfig': return controller.prefs;
-      case 'exportConfig': return controller.exportConfig();
+      case 'exportConfig':
+        if (args?.expectedTargetRoleId && Number(args.expectedTargetRoleId) !== targetGameRoleId())
+          throw new Error('当前角色已变化，请重新选择导出角色');
+        return controller.exportConfig();
       case 'setConfigPath': return setConfigPath(args);
       case 'resetConfig': return resetConfig();
       case 'setConfig':

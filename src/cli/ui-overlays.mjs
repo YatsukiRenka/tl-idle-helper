@@ -8,7 +8,7 @@ import { configImportReport, formatSettingPaths } from '../node/config-import.mj
 
 const html = htm.bind(React.createElement);
 const USERSCRIPT_PAGE = 'https://greasyfork.org/zh-CN/scripts/606230';
-const BROWSER_EXPORT_HELP = '浏览器面板 → 系统 → 设置 → 导出全量配置或精简配置。';
+const IMPORT_HELP = '可用控制台导出的托管设置，或网页版导出的精简 / 全量配置。';
 
 export function helpRows(overlay) {
   const lastImport = overlay.configImport;
@@ -19,8 +19,8 @@ export function helpRows(overlay) {
     'Ctrl+T 托管　Ctrl+P 命令　Ctrl+L 日志　? 帮助　Esc 返回',
     'Ctrl+C 关闭窗口或双按退出　Ctrl+Q 双按退出',
     ...(overlay.configImport === undefined ? [] : [
-      BROWSER_EXPORT_HELP,
-      '托管的状态或设置页按 i 导入，输入文件路径；支持引号、~ 和拖入路径。',
+      '托管的状态或设置页按 e 导出当前角色的设置，切换角色按 i 导入。',
+      IMPORT_HELP,
       ...(lastImport?.fileName ? [`上次导入：${lastImport.fileName}${Number.isFinite(importedAt)
         ? ` · ${new Date(importedAt).toLocaleString('zh-CN', { hour12: false })}` : ''}${lastImport.site ? ` · ${lastImport.site}` : ''}`] : []),
     ]),
@@ -53,10 +53,16 @@ export function configImportDisclosure(preview, fileName, targetName, choices = 
   const report = configImportReport(preview, choices, { future: true, settingsMode: 'ui' });
   const lines = [
     `文件：${fileName || '未知文件'} (${preview.format || '未知格式'})`,
-    `导出时间：${exportedAt}`,
-    `站点：${sourceSite} → ${targetSite}`,
-    `文件角色：${roles}`,
-    `目标角色：${preview.targetRoleId || '未记录'}${targetPreview ? '（当前角色）' : ''}`,
+    ...(preview.format === '精简配置' ? [
+      `导入到：${targetName || '当前账号'} · ${targetSite}${preview.targetRoleId ? ' · 角色 ' + preview.targetRoleId : ''}`,
+      '仅套用托管设置，不导入账号、日志或统计。',
+      preview.compactScope === 'role' ? '保留按角色保存方式。' : '使用目标账号原有的共享设置。',
+    ] : [
+      `导出时间：${exportedAt}`,
+      `站点：${sourceSite} → ${targetSite}`,
+      `文件角色：${roles}`,
+      `目标角色：${preview.targetRoleId || '未记录'}${targetPreview ? '（当前角色）' : ''}`,
+    ]),
     ...(targetSettingsMessage ? [targetSettingsMessage] : []),
     ...report,
   ];
@@ -77,7 +83,7 @@ export function UiOverlay({ overlay, columns, rows, joinBottom, wide, onRow, onW
     return html`<${React.Fragment}>
     <${Panel} title="命令面板" columns=${columns} rows=${2} joinTop joinBottom active=${!listFocus}>
       <${Selectable} width=${width} selected=${!listFocus} hint="编辑搜索" onClick=${() => onRow('query')}>
-        ${`⌕ ${overlay.query || '搜索页签、当前操作或导入配置'}`}
+        ${`⌕ ${overlay.query || '搜索页签、操作或配置导入导出'}`}
       </${Selectable}>
     </${Panel}>
     <${Panel} title=${`命令 ${position}`} columns=${columns} rows=${rows - 2} joinTop joinBottom=${joinBottom}
@@ -210,13 +216,26 @@ export function UiOverlay({ overlay, columns, rows, joinBottom, wide, onRow, onW
     </${React.Fragment}>`);
   }
 
+  if (overlay.type === 'configExported') {
+    return card('配置已导出', html`<${React.Fragment}>
+      <${Text} color="green">已保存当前角色的托管设置</${Text}>
+      <${Text}>${overlay.filePath}</${Text}>
+      ${hints('切换到目标角色按 i 导入，本次导出路径会自动填入。')}
+      <${Selectable} selected onClick=${() => onKey('', { return: true })}>［Enter 返回］</${Selectable}>
+    </${React.Fragment}>`);
+  }
+
   if (overlay.type === 'input') {
     return card(overlay.input.title || '输入', html`<${React.Fragment}>
-      ${overlay.input.configPreview ? hints(BROWSER_EXPORT_HELP) : null}
+      ${overlay.input.configPreview ? hints(IMPORT_HELP) : null}
+      ${overlay.input.configExport ? hints('仅导出当前角色的托管设置，不包含账号、密码、日志或统计。') : null}
       <${Text}>${overlay.input.label || '内容'}</${Text}>
-      <${Selectable} selected width=${width}>${overlay.value || '▏'}</${Selectable}>
-      ${overlay.input.configPreview ? hints('支持引号、~ 和拖入路径。') : null}
-      ${overlay.busy ? html`<${Text} color="yellow">正在读取并预览配置文件…</${Text}>` : null}
+      ${overlay.input.configPreview || overlay.input.configExport
+        ? html`<${Text} inverse wrap="truncate-start">${overlay.value || '▏'}</${Text}>`
+        : html`<${Selectable} selected width=${width}>${overlay.value || '▏'}</${Selectable}>`}
+      ${overlay.input.configPreview ? hints('可粘贴或拖入路径。确认前会显示设置差异。') : null}
+      ${overlay.input.configExport ? hints('直接回车保存到当前目录，或输入新路径。不会覆盖同名文件。') : null}
+      ${overlay.busy ? html`<${Text} color="yellow">${overlay.input.configExport ? '正在保存配置…' : '正在读取并预览配置文件…'}</${Text}>` : null}
       ${overlay.error ? html`<${Text} color="yellow">${overlay.error}</${Text}>` : null}
       ${hints('Enter 确认　Esc 取消')}
     </${React.Fragment}>`);

@@ -11,7 +11,9 @@ import { VIEW_SCREENS } from '../node/view-publisher.mjs';
 import { createSupervisor, workerError } from './supervisor.mjs';
 import { createTerminalMouse } from './terminal-mouse.mjs';
 import { ClientApp, orderedRoles } from './ui.mjs';
-import { normalizeConfigImportPath } from './config-import.mjs';
+import { normalizeConfigImportPath, runImportOnlyWorker } from './config-import.mjs';
+import { savedRoleConfig, writeRoleConfig } from './config-export.mjs';
+import { spawnAccountWorker } from './worker-entry.mjs';
 import { CHECK_INTERVAL_MS, UPDATE_RESTART } from './update.mjs';
 
 const html = htm.bind(React.createElement);
@@ -92,6 +94,11 @@ function configImportResultMessage(result) {
 
 export function createConfigImportCommand(sendRequest) {
   return async (roleId, name, args = {}) => {
+    if (name === 'exportConfig' && typeof args.path === 'string') {
+      const settings = await sendRequest(roleId, { type: 'command', name,
+        args: { expectedTargetRoleId: args.expectedTargetRoleId } });
+      return writeRoleConfig(settings, args.path);
+    }
     if (!['previewConfigImport', 'importConfig'].includes(name) || typeof args.path !== 'string')
       return sendRequest(roleId, { type: 'command', name, args });
     const filePath = normalizeConfigImportPath(args.path);
@@ -109,6 +116,7 @@ export function createConfigImportCommand(sendRequest) {
       const preview = await sendRequest(roleId, { type: 'command', name, args: {
         file, ...(args.choices ? { choices: args.choices } : {}),
       } });
+      if (preview.scopeMatches === false) throw new Error(preview.scopeError);
       return { ...preview, fileName: path.basename(filePath), previewHash: hash };
     }
     const result = await sendRequest(roleId, { type: 'command', name, args: {
@@ -121,7 +129,7 @@ export function createConfigImportCommand(sendRequest) {
 }
 
 export async function runClient(accounts, home, io, { linuxDoLogin, spawnWorker, renderClient = render, updater = null,
-  updateDelay = 3000 } = {}) {
+  updateDelay = 3000, spawnImportWorker = spawnAccountWorker } = {}) {
   const preferencesFile = path.join(home, 'cli.json');
   const preferences = readPreferences(preferencesFile);
   let showLog = preferences.showLog !== false;
@@ -207,7 +215,18 @@ export async function runClient(accounts, home, io, { linuxDoLogin, spawnWorker,
       reject(new Error('角色工作线程尚未就绪'));
     });
   }
-  const configImportCommand = createConfigImportCommand(sendRequest);
+  const configImportCommand = createConfigImportCommand((id, body) => {
+    const account = accountRecords.get(id);
+    if (!isAccountOffline(account) || !['exportConfig', 'previewConfigImport', 'importConfig'].includes(body.name))
+      return sendRequest(id, body);
+    if (stopping) throw new Error('正在退出');
+    // An offline role has no game worker. Reuse the CLI's import-only path without logging in.
+    return withAccountOperation(id, () => body.name === 'exportConfig'
+      ? savedRoleConfig(home, id)
+      : runImportOnlyWorker(spawnImportWorker, account, home, {
+        ...body.args, previewOnly: body.name === 'previewConfigImport',
+      }));
+  });
 
   function subscribeToView() {
     if (selectedRoleId !== null) {

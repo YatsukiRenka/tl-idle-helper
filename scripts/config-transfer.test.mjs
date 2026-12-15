@@ -1,0 +1,178 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { setTimeout as wait } from 'node:timers/promises';
+import React from 'react';
+import { render } from 'ink-testing-library';
+import { TLRuntime } from '../src/core/runtime.mjs';
+import { TLPolicy } from '../src/core/policy.mjs';
+import { accountPaths } from '../src/node/accounts.mjs';
+import { parseConfigImport, previewConfigImport } from '../src/node/config-import.mjs';
+import { main } from '../src/cli/main.mjs';
+import { ClientApp } from '../src/cli/ui.mjs';
+import { createConfigImportCommand, runClient } from '../src/cli/client.mjs';
+import { EventEmitter } from 'node:events';
+
+const key = TLRuntime.PREFIX + ':config';
+const prefs = TLPolicy.config({ battle: { smart: true }, budget: { moneyReserve: 45678 },
+  growth: { skillPriority: [5, 6] }, pets: { feed: true } });
+
+async function fixture(t) {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'tl-config-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const accounts = ['one', 'two', 'three'].map((id, i) => ({
+    id, username: 'private-user-' + id, name: '角色' + id, password: 'private-pass', site: i ? 'tl2' : 'tl',
+  }));
+  await writeFile(path.join(home, 'accounts.json'), JSON.stringify(accounts));
+  for (const [i, { id }] of accounts.entries()) {
+    const paths = accountPaths(home, id);
+    await mkdir(paths.directory, { recursive: true });
+    const role = 910001 + i;
+    await writeFile(paths.storage, JSON.stringify({
+      'tl-cli:gameRoleId': String(role),
+      [key]: JSON.stringify(TLPolicy.config({ roleConfig: i === 2 ? 'shared' : 'per-role' })),
+      [key + ':' + role]: JSON.stringify(i ? TLPolicy.config({}) : prefs),
+      [key + ':919999']: JSON.stringify({ budget: { moneyReserve: 99999999 } }),
+      [TLRuntime.PREFIX + ':stats:' + role]: JSON.stringify({ note: 'private-record' }),
+    }));
+  }
+  async function run(...args) {
+    let output = '';
+    const out = { write: (s) => { output += s; } };
+    const code = await main(['accounts', ...args], { stdout: out, stderr: out,
+      env: { TL_HOME: home, TL_NO_UPDATE: '1' } });
+    return { code, output };
+  }
+  const read = (id) => readFile(accountPaths(home, id).storage, 'utf8');
+  return { home, accounts, run, read, file: path.join(home, '托管 设置(1).json') };
+}
+
+test('offline export, preview, import to another site and re-export preserve target scope', async (t) => {
+  const { home, run, read, file } = await fixture(t);
+  const source = await read('one');
+  const first = await run('export', 'one', file);
+  assert.equal(first.code, 0, first.output);
+  const raw = await readFile(file, 'utf8');
+  assert.doesNotMatch(raw, /private-|910001|919999|99999999|roleConfig|sessionToken|password/);
+  const config = parseConfigImport(raw).config;
+  assert.deepEqual(TLPolicy.config(config), prefs);
+  assert.equal(await read('one'), source);
+  assert.equal((await run('export', 'two', file)).code, 1);
+  assert.equal(await readFile(file, 'utf8'), raw);
+  for (const id of ['two', 'three']) {
+    const before = await read(id);
+    const preview = await run('import', id, file, '--preview');
+    assert.equal(preview.code, 0, preview.output);
+    assert.equal(await read(id), before);
+    const applied = await run('import', id, file);
+    assert.equal(applied.code, 0, applied.output);
+    const after = JSON.parse(await read(id));
+    assert.equal(JSON.parse(after[key]).roleConfig, id === 'two' ? 'per-role' : 'shared');
+    assert.equal(after[key + ':919999'], JSON.parse(before)[key + ':919999']);
+    assert.equal(JSON.parse(after[id === 'two' ? key + ':910002' : key]).budget.moneyReserve, 45678);
+    const again = path.join(home, id + '.json');
+    assert.equal((await run('export', id, again)).code, 0);
+    assert.deepEqual(JSON.parse(await readFile(again, 'utf8')), config);
+  }
+});
+
+test('live export never sends file paths to the worker and changed files require another preview', async (t) => {
+  const { file } = await fixture(t);
+  const seen = [];
+  const cmd = createConfigImportCommand(async (id, request) => {
+    seen.push([id, request.name, request.args]);
+    return request.name === 'exportConfig' ? prefs : previewConfigImport(request.args.file);
+  });
+  const saved = await cmd('one', 'exportConfig', { path: '"' + file + '"' });
+  assert.equal(saved.filePath, file);
+  assert.equal(seen[0][2].path, undefined);
+  const preview = await cmd('two', 'previewConfigImport', { path: file });
+  assert.equal(preview.format, '精简配置');
+  await writeFile(file, '{}');
+  await assert.rejects(cmd('two', 'importConfig', { path: file, previewHash: preview.previewHash }), /重新预览/);
+  assert.equal(seen.length, 2);
+});
+
+test('TUI exports with e, switches to another role, previews with i and asks before applying', async (t) => {
+  const { file, accounts } = await fixture(t);
+  const roles = accounts.map((account, i) => ({ account,
+    status: { connection: { state: 'online' }, role: { id: i + 1 } } }));
+  let applied = null;
+  const onCommand = createConfigImportCommand(async (id, request) => {
+    if (request.name === 'exportConfig') return prefs;
+    if (request.name === 'previewConfigImport') return previewConfigImport(request.args.file, { targetRoleId: 2 });
+    if (request.name === 'importConfig') applied = [id, request.args.expectedTargetRoleId];
+    return { ok: true };
+  });
+  const app = (id) => React.createElement(ClientApp, { roles, screen: 'autopilot',
+    selectedRoleId: id, columns: 100, rows: 36, onCommand });
+  const ui = render(app('one'));
+  t.after(() => { ui.unmount(); ui.cleanup(); });
+  const press = async (key) => { ui.stdin.write(key); await wait(55); };
+  await wait(80);
+  assert.match(ui.lastFrame(), /导出配置/);
+  await press('e');
+  assert.match(ui.lastFrame(), /保存路径/);
+  await press('\x1b[200~' + file + '\x1b[201~');
+  await press('\r');
+  assert.match(ui.lastFrame(), /配置已导出/);
+  await press('\r');
+  ui.rerender(app('two'));
+  await wait(60);
+  await press('i');
+  assert.match(ui.lastFrame(), /托管 设置/);
+  await press('\r');
+  assert.match(ui.lastFrame(), /配置文件内容/);
+  await press('\r');
+  assert.match(ui.lastFrame(), /确认导入配置/);
+  assert.equal(applied, null);
+  await press('\r');
+  assert.deepEqual(applied, ['two', 2]);
+});
+
+test('Ctrl+P works for offline roles without logging in or changing the offline flag', async (t) => {
+  const { accounts, home, read, file } = await fixture(t);
+  const offline = accounts.map((account) => ({ ...account, offline: true }));
+  await writeFile(path.join(home, 'accounts.json'), JSON.stringify(offline));
+  const events = new EventEmitter();
+  const exit = Promise.withResolvers();
+  let ui, spawned = 0;
+  const done = runClient(offline, home, { process: events }, {
+    spawnWorker: () => { spawned++; throw new Error('unexpected login'); },
+    renderClient(tree) {
+      ui = render(tree);
+      return { waitUntilExit: () => exit.promise, unmount: () => { ui.unmount(); ui.cleanup(); exit.resolve(); } };
+    },
+  });
+  t.after(async () => { events.emit('SIGTERM'); await done; });
+  const press = async (key) => { ui.stdin.write(key); await wait(60); };
+  const expectFrame = async (pattern) => {
+    for (let i = 0; i < 75 && !pattern.test(ui.lastFrame() || ''); i++) await wait(40);
+    assert.match(ui.lastFrame(), pattern);
+  };
+  await expectFrame(/已下线/);
+  await press('\x10');
+  await press('导出配置');
+  await press('\r');
+  await expectFrame(/保存路径/);
+  await press('\x1b[200~' + file + '\x1b[201~');
+  await press('\r');
+  await expectFrame(/配置已导出/);
+  await press('\r');
+  await press('.');
+  await press('\x10');
+  await press('导入配置');
+  await press('\r');
+  await expectFrame(/控制台或网页版配置文件路径/);
+  await press('\r');
+  await expectFrame(/配置文件内容/);
+  await press('\r');
+  await expectFrame(/确认导入配置/);
+  await press('\r');
+  await expectFrame(/已导入|已改用文件里的/);
+  assert.equal(JSON.parse(JSON.parse(await read('two'))[key + ':910002']).budget.moneyReserve, 45678);
+  assert.deepEqual(JSON.parse(await readFile(path.join(home, 'accounts.json'), 'utf8')), offline);
+  assert.equal(spawned, 0);
+});

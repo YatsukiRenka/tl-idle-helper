@@ -83,23 +83,26 @@ function RatesPanel({ model, status, columns, rows }) {
   </${Panel}>`;
 }
 
-function ConfigImportPanel({ configImport, columns, onRequestImport }) {
+function ConfigTransferPanel({ configImport, columns, onRequestImport, onRequestExport }) {
   const hasImport = Boolean(configImport?.fileName);
   const importedAt = configImport?.at ?? configImport?.exportedAt;
   const timeLabel = Number.isFinite(importedAt)
     ? new Date(importedAt).toLocaleString('zh-CN', { hour12: false }) : '时间未记录';
-  const line = hasImport
-    ? `i 导入网页版配置 · 上次导入：${configImport.fileName} ${timeLabel}`
-    : 'i 导入网页版配置（面板 → 系统 → 设置 → 导出）';
+  const line = 'i 导入配置' + (hasImport ? ` · 上次导入：${configImport.fileName} ${timeLabel}` : '（控制台 / 网页版）');
+  const exportWidth = Math.min(13, Math.floor((columns - 2) / 2));
+  const importWidth = Math.max(1, columns - exportWidth - 2);
   return html`<${Box} width=${columns} height=${1} borderStyle="single" borderTop=${false} borderBottom=${false}
     borderLeft=${true} borderRight=${true} flexShrink=${0}>
-    <${MouseTarget} width=${columns - 2} hint="导入浏览器导出的配置文件" onClick=${onRequestImport}>
-      <${Text} dimColor wrap="truncate-end">${truncateDisplay(line, columns - 2)}</${Text}>
+    <${MouseTarget} width=${exportWidth} hint="导出当前角色的托管设置" onClick=${onRequestExport}>
+      <${Text} color="cyan" wrap="truncate-end">e 导出配置</${Text}>
+    </${MouseTarget}>
+    <${MouseTarget} width=${importWidth} hint="导入控制台或网页版配置" onClick=${onRequestImport}>
+      <${Text} dimColor wrap="truncate-end">${truncateDisplay(line, importWidth)}</${Text}>
     </${MouseTarget}>
   </${Box}>`;
 }
 
-function StatusPanel({ model, status, columns, rows, onRequestImport }) {
+function StatusPanel({ model, status, columns, rows, onRequestImport, onRequestExport }) {
   const guideRows = 1;
   const statusRows = Math.max(1, rows - guideRows);
   return html`<${Box} flexDirection="column" width=${columns} height=${rows}>
@@ -107,7 +110,8 @@ function StatusPanel({ model, status, columns, rows, onRequestImport }) {
       <${StatusSnapshot} model=${model} status=${status} columns=${Math.floor(columns / 2)} rows=${statusRows} />
       <${RatesPanel} model=${model} status=${status} columns=${columns - Math.floor(columns / 2)} rows=${statusRows} />
     </${Box}>
-    <${ConfigImportPanel} configImport=${model.configImport} columns=${columns} onRequestImport=${onRequestImport} />
+    <${ConfigTransferPanel} configImport=${model.configImport} columns=${columns}
+      onRequestImport=${onRequestImport} onRequestExport=${onRequestExport} />
   </${Box}>`;
 }
 
@@ -339,7 +343,7 @@ function StatisticsPanel({ statistics, columns, rows }) {
   </${Box}>`;
 }
 
-function SettingsPanel({ model, columns, rows, onRequestImport, selectedGroup, setSelectedGroup,
+function SettingsPanel({ model, columns, rows, onRequestImport, onRequestExport, selectedGroup, setSelectedGroup,
   editorPath, setEditorPath, onCommand, onAction, onToast }) {
   const guideRows = editorPath ? 0 : 1;
   const settingsRows = Math.max(1, rows - guideRows);
@@ -348,8 +352,8 @@ function SettingsPanel({ model, columns, rows, onRequestImport, selectedGroup, s
       columns=${columns} rows=${settingsRows} selectedGroup=${selectedGroup}
       setSelectedGroup=${setSelectedGroup} editorPath=${editorPath} setEditorPath=${setEditorPath}
       onCommand=${onCommand} onAction=${onAction} onToast=${onToast} />
-    ${guideRows ? html`<${ConfigImportPanel} configImport=${model.configImport} columns=${columns}
-      onRequestImport=${onRequestImport} />` : null}
+    ${guideRows ? html`<${ConfigTransferPanel} configImport=${model.configImport} columns=${columns}
+      onRequestImport=${onRequestImport} onRequestExport=${onRequestExport} />` : null}
   </${Box}>`;
 }
 
@@ -362,7 +366,8 @@ export function actions(model = {}, status = model.status) {
 }
 
 export function AutopilotScreen({ model = {}, status, params = {}, columns = 80, rows = 24,
-  onCommand = () => {}, onAction = () => {}, onNavigate = () => {}, onToast = () => {}, onRequestImport = () => {} }) {
+  onCommand = () => {}, onAction = () => {}, onNavigate = () => {}, onToast = () => {},
+  onRequestImport = () => {}, onRequestExport = () => {} }) {
   const [section, setSection] = useScreenCursor('section', 'status');
   const [selectedSettingsGroup, setSelectedSettingsGroup] = useScreenCursor('settings-group', 0);
   const [editorPath, setEditorPath] = useState(null);
@@ -382,8 +387,10 @@ export function AutopilotScreen({ model = {}, status, params = {}, columns = 80,
     ...entry,
     run: () => { void onCommand(entry.name, entry.args); },
   }));
-  if (['status', 'settings'].includes(section))
-    screenActions.push({ key: 'i', label: '导入网页版配置', run: () => onRequestImport() });
+  if (['status', 'settings'].includes(section)) {
+    screenActions.push({ key: 'e', label: '导出配置', configTransfer: true, run: () => onRequestExport() });
+    screenActions.push({ key: 'i', label: '导入配置', configTransfer: true, run: () => onRequestImport() });
+  }
   if (section === 'settings' && model.config)
     screenActions.push({ key: 'R', label: '重置配置', run: () => onCommand('resetConfig', {}, {
       confirmTitle: '重置配置', confirm: '将当前设置恢复为默认值？',
@@ -410,13 +417,13 @@ export function AutopilotScreen({ model = {}, status, params = {}, columns = 80,
   const contentRows = Math.max(2, rows - 2);
   let content;
   if (section === 'status') content = html`<${StatusPanel} model=${model} status=${liveStatus}
-    columns=${columns} rows=${contentRows} onRequestImport=${onRequestImport} />`;
+    columns=${columns} rows=${contentRows} onRequestImport=${onRequestImport} onRequestExport=${onRequestExport} />`;
   else if (section === 'log') content = html`<${LogPanel} model=${model} params=${params} onNavigate=${onNavigate}
     columns=${columns} rows=${contentRows} />`;
   else if (section === 'plan') content = html`<${PlanPanel} plan=${model.plan} columns=${columns} rows=${contentRows} />`;
   else if (section === 'statistics') content = html`<${StatisticsPanel} statistics=${model.statistics} columns=${columns} rows=${contentRows} />`;
   else content = html`<${SettingsPanel} model=${model} columns=${columns} rows=${contentRows}
-    onRequestImport=${onRequestImport} selectedGroup=${selectedSettingsGroup}
+    onRequestImport=${onRequestImport} onRequestExport=${onRequestExport} selectedGroup=${selectedSettingsGroup}
     setSelectedGroup=${setSelectedSettingsGroup} editorPath=${editorPath} setEditorPath=${setEditorPath}
     onCommand=${onCommand} onAction=${onAction} onToast=${onToast} />`;
 

@@ -9,8 +9,9 @@ import { pathToFileURL } from 'node:url';
 import { addAccount, assertUniqueAccounts, findAccount, isAccountOffline, readAccounts, removeAccount, selectAccount, setAccount } from '../node/accounts.mjs';
 import { resolveHome } from '../node/home.mjs';
 import { LINUXDO_USERSCRIPT_URL, receiveLinuxDoLogin } from './linuxdo.mjs';
-import { createSupervisor, workerError } from './supervisor.mjs';
-import { normalizeConfigImportPath } from './config-import.mjs';
+import { createSupervisor } from './supervisor.mjs';
+import { normalizeConfigImportPath, runImportOnlyWorker } from './config-import.mjs';
+import { savedRoleConfig, writeRoleConfig } from './config-export.mjs';
 import { configImportChoices, configImportIsIdentical, configImportReport } from '../node/config-import.mjs';
 import { spawnAccountWorker } from './worker-entry.mjs';
 import { runClient } from './client.mjs';
@@ -31,6 +32,7 @@ export function helpText() {
   tl accounts list
   tl accounts add [--site tl|tl2|tl3] [--username 账号] [--name 显示名] [--relogin-after 分钟]
   tl accounts add --linuxdo [--site tl|tl2|tl3] [--name 显示名] [--no-browser]
+  tl accounts export <名称|id> [文件或目录]    只导出该角色的托管设置
   tl accounts import <名称|id> <file> [--preview] [--keep-settings | --overwrite-settings 角色ID,...] [--overwrite-records 角色ID,...]
   tl accounts set <名称|id> [--name 显示名] [--autostart on|off] [--relogin-after 分钟]
   tl accounts remove <名称|id> [--yes] [--purge]
@@ -326,35 +328,6 @@ async function removeAccountCommand(home, positionals, values, io) {
   io.stdout.write(`已移除账号 ${accountLabel(account)}${values.purge ? '及其本地数据' : ''}\n`);
 }
 
-async function runImportOnlyWorker(spawnImportWorker, account, home, importOnly) {
-  const worker = spawnImportWorker({ workerData: {
-    account, home, requireRegisteredAccount: true, importOnly,
-  } });
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const finish = (error, value) => {
-      if (settled) return;
-      settled = true;
-      if (error) reject(error);
-      else resolve(value);
-    };
-    worker.on('message', (message) => {
-      if (message?.type === 'configImportResult') {
-        if (message.ok) finish(null, message.value);
-        else finish(new Error(message.error || '配置导入失败'));
-      } else if (message?.type === 'terminal' || message?.type === 'fatal') {
-        if (message.error?.includes('此账号已由另一个工作线程接管'))
-          finish(new Error('该账号工作线程正在运行，请先停止后再导入配置'));
-        else finish(new Error(message.error || '配置导入失败'));
-      }
-    });
-    worker.once('error', (error) => finish(new Error(workerError(account, error.message))));
-    worker.once('exit', (code) => {
-      if (!settled) finish(new Error(`配置导入工作线程退出（代码 ${code}）`));
-    });
-  });
-}
-
 function parseRoleChoiceOption(value, optionName) {
   if (value === undefined) return [];
   const parts = String(value).split(',').map((part) => part.trim());
@@ -437,6 +410,7 @@ async function importAccountCommand(home, positionals, values, io, spawnImportWo
     settings: requestedChoices.settings,
     records: requestedChoices.records,
     sourceFileName: path.basename(filePath),
+    expectedTargetRoleId: fullImport ? undefined : preview.targetRoleId,
   });
   const report = Array.isArray(result?.report) ? result.report : [];
   const reportHasNoWriteStatus = report.some((line) => /(?:不会改动|没有写入改动|没有改动)/.test(line));
@@ -470,11 +444,20 @@ async function accountsCommand(home, positionals, values, io, linuxDoLogin, spaw
     await removeAccountCommand(home, args, values, io);
     return;
   }
+  if (action === 'export') {
+    rejectUnexpectedOptions(values, new Set());
+    if (args.length < 1 || args.length > 2) throw new Error('用法：tl accounts export <名称|id> [文件或目录]');
+    const account = await findAccount(home, args[0]);
+    if (!account) throw new Error('找不到账号：' + args[0]);
+    const result = await writeRoleConfig(await savedRoleConfig(home, account.id), args[1]);
+    io.stdout.write(result.message + '\n');
+    return;
+  }
   if (action === 'import') {
     await importAccountCommand(home, args, values, io, spawnImportWorker);
     return;
   }
-  throw new Error('用法：tl accounts list|add|set|remove|import');
+  throw new Error('用法：tl accounts list|add|set|remove|export|import');
 }
 
 function resolveRunAccounts(accounts, selectors) {
