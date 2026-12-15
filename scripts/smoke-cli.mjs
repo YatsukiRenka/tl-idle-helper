@@ -12,6 +12,8 @@ import { PassThrough, Writable } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { TLPolicy } from '../src/core/policy.mjs';
+import { deriveAttributes } from '../src/node/attributes.mjs';
+import { GameConnection } from '../src/node/connection.mjs';
 import { buildGameView } from '../src/node/views.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -522,9 +524,77 @@ function checkBagWithLockedEquipment() {
   assert.equal(score(unlocked), score(autoLocked));
 }
 
+function checkBattlePackets() {
+  const connection = new GameConnection({ site: 'tl', username: '', password: '' });
+  const sent = [], received = [];
+  const socket = { readyState: 1, send: text => sent.push(JSON.parse(text)), close() { this.readyState = 3; } };
+  const channel = { lane: 'battle', primary: connection.primary, socket };
+  connection.channels.set('battle', channel);
+  connection.addEventListener('packet', event => received.push(event.detail));
+  const deliver = (type, data) => connection._receiveBattle({ type, success: true, data }, socket);
+  const sessionId = 'sample';
+  const state = { sessionId, sequence: 1, stage: 'running', player: { currentHp: 100 }, logs: [], floating: [] };
+  deliver('BATTLE_BATCH', { sessionId, baseSequence: 0, sequence: 1, state, frames: [{ sequence: 1 }] });
+  const batch = {
+    sessionId, baseSequence: 1, sequence: 3,
+    stateDelta: { base: 1, sequence: 3, changes: [[['sequence'], 3], [['player', 'currentHp'], 80]] },
+    frames: [{ sequence: 2, logs: ['first'], floating: [{ text: '12' }] }, { sequence: 3, logs: ['last'] }],
+  };
+  deliver('BATTLE_BATCH', batch);
+  deliver('BATTLE_BATCH', batch);
+  deliver('BATTLE_CLOCK', { probe: 1, serverTime: 100 });
+  assert.equal(received.length, 2);
+  assert.equal(received[1].type, 'COMBAT_STATE');
+  assert.deepEqual(received[1].data.logs, ['first', 'last']);
+  assert.deepEqual(received[1].data.floating, [{ text: '12' }]);
+  assert.equal(received[1].data.player.currentHp, 80);
+  assert.equal(state.player.currentHp, 100);
+  assert.deepEqual(channel.frame.logs, []);
+  assert.deepEqual(sent.at(-1), { type: 'BATTLE_ACK', payload: { sessionId, sequence: 3 } });
+  deliver('COMBAT_STATE', { ...state, sessionId: 'next' });
+  deliver('BATTLE_DELTA', { sessionId: 'next', base: 1, sequence: 2, changes: [[['sequence'], 2]] });
+  assert.equal(received.at(-1).data.sequence, 2);
+  assert.equal(socket.readyState, 1);
+  deliver('BATTLE_BATCH', batch);
+  assert.equal(socket.readyState, 3);
+  assert.equal(received.length, 4);
+  assert.equal(TLPolicy.battleUpdate(state, { type: 'BATTLE_BATCH', data: { ...batch, frames: [{ sequence: 3 }] } }), null);
+}
+
+function checkLevel66() {
+  const maps = [56, 57, 59, 59, 60, 62, 63, 64].map((reqLevel, offset) =>
+    ({ id: 10035 + offset, reqLevel, monsters: [{}], show: true }));
+  const role = { id: 1, level: 66 };
+  const levelTmpls = new Map([[65, { level: 65, upgradeExp: 100 }], [66, { level: 66 }]]);
+  const prefs = TLPolicy.config({ growth: { level: true }, lock: { enabled: false } });
+  assert.equal(TLPolicy.levelProgress({ role, levelTmpls }, prefs).code, 'cap');
+  for (const map of maps) {
+    prefs.battle.mapId = map.id;
+    assert.equal(TLPolicy.normalMap({ role, maps }, prefs), map);
+    assert.equal(TLPolicy.normalMap({ role: { ...role, level: map.reqLevel - 1 }, maps }, prefs), null);
+  }
+  const equip = { id: 10, tmplId: 661001, equipTmpl: { slotType: 2 }, extraStats: { hp: 105 },
+    affixData: JSON.stringify({ qinwu: { levels: { hp: 1 } } }) };
+  assert.equal(TLPolicy.equipmentStats(equip).hp, 116);
+  equip.qinwu = { affixes: [{ key: 'hp', value: 126 }] };
+  assert.equal(TLPolicy.equipmentStats(equip).hp, 126);
+  const attributes = deriveAttributes(66, levelTmpls, [{ ...equip, isEquipped: true }], new Map(), [], []);
+  assert.equal(attributes.hp, 126);
+  const sale = { type: 'SHOP_SELL_BATCH', payload: { roleEquipIds: [10] } };
+  for (const item of [equip, { tmplId: 662013 }, { sectEffect: { origin: 'assigned' } }, { sectEffectExtracted: true }]) {
+    const equipment = { id: 10, equipTmpl: { slotType: 1 }, ...item };
+    assert.ok(TLPolicy.smeltProtected(equipment, {}));
+    assert.equal(TLPolicy.materialCheck(sale, { role, equipments: [equipment] }, prefs).ok, false);
+  }
+  assert.equal(TLPolicy.materialCheck(sale, { role, equipments: [{ id: 10, equipTmpl: { slotType: 2 } }] }, prefs).ok, true);
+  assert.equal(TLPolicy.artifactSource({ tmplId: 662001, affixData: '{"artifactSkillSource":662002}' }), 662002);
+}
+
 async function main() {
   const { mode } = parseOptions(process.argv.slice(2));
   checkBagWithLockedEquipment();
+  checkBattlePackets();
+  checkLevel66();
   if (mode !== 'sea') {
     await access(bundleSource).catch(() => {
       throw new Error(`Build bundle first with npm run bundle:cli (${bundleSource} is missing)`);

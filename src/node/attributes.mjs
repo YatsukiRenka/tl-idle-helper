@@ -1,4 +1,5 @@
 import { gemAttributeEntries } from './gem-stats.mjs';
+import { TLPolicy } from '../core/policy.mjs';
 
 const ENHANCEMENT_RATES = { 1: 10, 2: 20, 3: 30, 4: 45, 5: 65, 6: 90, 7: 120, 8: 155, 9: 195 };
 
@@ -103,7 +104,10 @@ function addEquipmentAttributes(attributes, equipment, gemInfos) {
       addAttribute(attributes, name, finalValue);
     }
 
-    if (equipment.extraStats) {
+    const qinwu = TLPolicy.qinwuStats(equipment);
+    if (qinwu) {
+      for (const [name, value] of Object.entries(qinwu)) addAttribute(attributes, name, value);
+    } else if (equipment.extraStats) {
       const extraStats = typeof equipment.extraStats === 'string'
         ? JSON.parse(equipment.extraStats)
         : equipment.extraStats;

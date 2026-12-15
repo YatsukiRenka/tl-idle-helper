@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
+import { TLPolicy } from '../core/policy.mjs';
 
 function connectionNotReady(message) {
   const error = new Error(message);
@@ -94,30 +95,6 @@ function ownCombat(data, roleId) {
   const own = members.find((member) => String(member?.roleId) === roleId);
   if (!own) return null;
   return { ...data, player: own.player, pet: own.pet };
-}
-
-function applyBattleDelta(frame, delta) {
-  if (!frame || !delta || frame.sessionId !== delta.sessionId || frame.sequence !== delta.base) return null;
-  const copied = new WeakSet();
-  const replace = (node, path, index, value) => {
-    if (index === path.length) return value;
-    const key = path[index];
-    if (!node || typeof node !== 'object' || key === '__proto__' || !Object.prototype.hasOwnProperty.call(node, key))
-      throw new Error('invalid battle delta path');
-    const next = copied.has(node) ? node : Array.isArray(node) ? node.slice() : { ...node };
-    copied.add(next);
-    next[key] = replace(next[key], path, index + 1, value);
-    return next;
-  };
-
-  try {
-    for (const [path, value] of delta.changes) {
-      frame = replace(frame, path, 0, value);
-    }
-    return frame.sequence === delta.sequence ? frame : null;
-  } catch {
-    return null;
-  }
 }
 
 class PrimaryFacade extends EventTarget {
@@ -1009,23 +986,16 @@ export class GameConnection extends EventTarget {
       return;
     }
 
-    let frame;
-    if (packet.type === 'COMBAT_STATE') {
-      if (!packet.data || typeof packet.data !== 'object') {
-        socket.close();
-        return;
-      }
-      frame = packet.data;
-      channel.frame = frame;
-    } else if (packet.type === 'BATTLE_DELTA') {
-      frame = applyBattleDelta(channel.frame, packet.data);
-      if (!frame) {
-        socket.close();
-        return;
-      }
-      channel.frame = frame;
-    } else return;
-
+    if (!['COMBAT_STATE', 'BATTLE_DELTA', 'BATTLE_BATCH'].includes(packet.type)) return;
+    const update = TLPolicy.battleUpdate(channel.frame, packet);
+    if (!update) {
+      socket.close();
+      return;
+    }
+    const { frame, baseline } = update;
+    channel.frame = baseline;
+    this._sendOn(socket, 'BATTLE_ACK', { sessionId: baseline.sessionId, sequence: baseline.sequence });
+    if (!frame) return;
     const rebuilt = { ...packet, type: 'COMBAT_STATE', data: frame };
     if (this.recoveryPending && this.recoveryAccepted && rebuilt.success && frame.player)
       this.recoveryCombatData = frame;
@@ -1035,7 +1005,6 @@ export class GameConnection extends EventTarget {
       this._dispatchPacket(structuredClone(delivered), undefined, rebuilt);
     } else this._dispatchCorePacket(rebuilt);
     if (delivered && delivered.success && delivered.data?.player) this._maybeCompleteRecovery(delivered.data);
-    this._sendOn(socket, 'BATTLE_ACK', { sessionId: frame.sessionId, sequence: frame.sequence });
   }
 
   _scheduleLaneRetry(channel) {
