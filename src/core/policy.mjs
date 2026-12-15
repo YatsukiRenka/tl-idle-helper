@@ -820,9 +820,30 @@
       const quality = stats(e?.appraisalStats);
       return num(quality.extScore) > 1500 && num(quality.intScore) > 1500;
     }
+    const isQinwu = eq => {
+      const id = equipmentTemplateId(eq);
+      return id >= 661001 && id <= 661006;
+    };
+    const isExtractionCharm = id => id >= 66000 && id <= 66045;
+    function specialEquipment(eq) {
+      if (!eq) return '';
+      const id = equipmentTemplateId(eq);
+      if (isQinwu(eq)) return '秦武装备';
+      if (id >= 662001 && id <= 662013) return '神器';
+      const meta = parse(eq.affixData, null);
+      if (eq.sectEffect || meta?.sectEffectId) return '门派特效装备';
+      if (eq.sectEffectExtracted || meta?.sectEffectExtracted) return '已萃取装备';
+      return '';
+    }
+    function artifactSource(eq) {
+      return num(eq?.artifactSkillSource) || num(parse(eq?.affixData, null)?.artifactSkillSource) ||
+        (eq ? equipmentTemplateId(eq) : 0);
+    }
     // Never offered for smelting: an artifact weapon (listed in the game's artifact skills, or red quality),
     // a set weapon, and a crafted weapon (made by a player, or by the autopilot itself).
     function smeltProtected(e, s, ledger) {
+      const special = specialEquipment(e);
+      if (special) return special;
       const id = num(e?.tmplId || template(e).id);
       if (array(s?.artifactSkills).some((a) => num(a.weaponId) === id) || equipQuality(e) >= 5) return '神器';
       if (setTemplateIds(s || {}).has(id)) return '套装武器';
@@ -838,7 +859,8 @@
       if (lock.sets && setTemplateIds(s).has(templateId)) return '套装部件';
       if (lock.invested && (num(eq.enhanceLevel) > 0 || slots(eq).some((gemId) => gemId > 0) || eq.inscribed))
         return '强化、镶嵌宝石或刻铭';
-      // `artifactSkillSource` is the item's own template id on every piece of equipment, so it says nothing here.
+      const special = lock.invested && specialEquipment(eq);
+      if (special) return special;
       const artifact = num(eq.habaExperience) > 0 ||
         array(s?.artifactSkills).some((a) => num(a.weaponId) === templateId) ||
         num(template(eq).slotType) === 1 && equipQuality(eq) >= 5;
@@ -989,7 +1011,7 @@
         if (eq.isEquipped) continue;
         const t = eq.equipTmpl, id = num(eq.id), tid = num(eq.tmplId || t?.id);
         // The first matching protection explains why this bag item cannot be sold.
-        const reasonWithoutLock = autoLockReason(eq, s, p, ledger, protection) || protection.get(id) || reserve.get(id) || (provisional ? '实战评分还没有数据，暂不出售'
+        const reasonWithoutLock = specialEquipment(eq) || autoLockReason(eq, s, p, ledger, protection) || protection.get(id) || reserve.get(id) || (provisional ? '实战评分还没有数据，暂不出售'
           : protectedGear.has(id) ? '换装核对中或在换回名单'
           : eq.hiddenWeapon || num(t?.slotType) === 12 ? '暗器'
           : p.warehouse.enabled && warehouseEligible(eq, p, setIds, true) ? '符合存仓条件'
@@ -1064,6 +1086,18 @@
     // The game rounds every stat of an item, base and affix apart: the server's totals of three roles on 2026-11-29
     // leave the same bare character (气血 6525, 命中 130, 会心 10) only when rounded as the client does.
     const itemStat = Math.round;
+    function qinwuStats(eq) {
+      if (!eq || !isQinwu(eq)) return null;
+      const data = eq.qinwu ?? parse(eq.affixData, null)?.qinwu;
+      const rows = array(data?.affixes).filter(row => row?.key && Number.isFinite(row.value));
+      if (rows.length) return Object.fromEntries(rows.map(row => [row.key, row.value]));
+      const extra = parse(eq.extraStats ?? template(eq).extraStats, {});
+      return Object.fromEntries(Object.entries(extra || {}).filter(([, value]) => Number.isFinite(value))
+        .map(([key, value]) => {
+          const level = data?.levels?.[key];
+          return [key, level === 1 || level === 2 ? Math.round(value * (10 + level) / 10) : value];
+        }));
+    }
     function equipmentStats(eq, gemInfos) {
       const t = template(eq),
         base = stats(t.baseStats),
@@ -1074,7 +1108,7 @@
       // 飞蝗石: its base 会心 stops at 15 however far it is enhanced (the client's 「最多15点」; the server's totals of
       // three roles on 2026-11-29 fit only with the cap). Its gems add on top.
       if (out.critRate > FEIHUANG_CRIT_CAP && equipmentTemplateId(eq) === FEIHUANG_ID) out.critRate = FEIHUANG_CRIT_CAP;
-      for (const [k, n] of Object.entries(parse(eq?.extraStats || t.extraStats, {}) || {}))
+      for (const [k, n] of Object.entries(qinwuStats(eq) || parse(eq?.extraStats || t.extraStats, {}) || {}))
         if (Number.isFinite(Number(n))) addStats(out, { [camel(k)]: itemStat(num(n) * (1 + bloodJadeLevel(eq, k) / 10)) });
       const qual = stats(eq?.appraisalStats);
       if (eq?.isAppraisal && [1, 12].includes(num(t.slotType)) && num(t.reqLevel) >= 50) {
@@ -1131,7 +1165,8 @@
       const t = template(eq);
       return [eq?.id, eq?.tmplId, t.id, t.slotType, t.reqLevel, t.baseStats, t.extraStats,
         eq?.enhanceLevel, eq?.gemSlots, eq?.isAppraisal, eq?.appraisalStats, eq?.extraStats,
-        eq?.quality, t.qualityBase, !!eq?.inscribed, eq?.bloodJade, slots(eq).filter((id) => id > 0).map((id) => {
+        eq?.qinwu, eq?.affixData, eq?.artifactSkillSource, eq?.quality, t.qualityBase, !!eq?.inscribed, eq?.bloodJade,
+        slots(eq).filter((id) => id > 0).map((id) => {
           const gem = gemOf(eq, state.gemInfos, id);
           return [id, gem?.id, gem?.subType, gem?.value, copyScoringInput(gem?.gemAttributes)];
         })];
@@ -1286,7 +1321,7 @@
     }
     function weaponId(items) {
       const weapon = items.find((e) => num(template(e).slotType) === 1);
-      return num(weapon?.tmplId || template(weapon).id);
+      return artifactSource(weapon);
     }
     // Slot 13 is fashion (时装, client of 2026-11-19); the bag's equipment tab lists unworn fashion too.
     const SLOT_NAMES = ['', '武器', '衣服', '帽子', '护腕', '鞋子', '项链', '戒指', '护符', '腰带', '护肩', '手套', '暗器', '时装'];
@@ -2151,6 +2186,11 @@
         reasons = [];
       const add = (eq, reason, { allowAutoMove = false, protectAuto = false } = {}) => {
         if (!eq) return;
+        const special = ['SHOP_SELL', 'SHOP_SELL_BATCH', 'MARKET_COMMAND'].includes(a.type) && specialEquipment(eq);
+        if (special) {
+          reasons.push(special + '，' + reason);
+          return;
+        }
         const protectedByRule = protectAuto && autoLockReason(eq, s, p, ledger);
         if (protectedByRule) reasons.push('装备符合自动锁定条件：' + protectedByRule);
         else if (eq.isLocked && !(allowAutoMove && autoLockedByScript(eq, s)))
@@ -2298,7 +2338,7 @@
         const ids = a.type === 'SHOP_SELL_BATCH' ? payload.roleEquipIds : [payload.roleEquipId];
         return Array.isArray(ids) && ids.length > 0 && ids.length <= 20 &&
           new Set(ids.map(num)).size === ids.length && ids.every(id => array(s.equipments).some(e =>
-            num(e.id) === num(id) && !e.isEquipped && e.equipTmpl &&
+            num(e.id) === num(id) && !e.isEquipped && e.equipTmpl && !specialEquipment(e) &&
             (!e.isAppraisal || (prefs.sell.keepAppraised === false && !doublePerfect(e)))))
           ? ok : fail('装备状态已变化，不再符合出售条件');
       }
@@ -2308,7 +2348,7 @@
         return Number.isInteger(count) &&
           count > 0 &&
           bagUsable(s, bag, count, false) &&
-          prefs.sell.materialIds.map(num).includes(materialId(bag)) &&
+          !isExtractionCharm(materialId(bag)) && prefs.sell.materialIds.map(num).includes(materialId(bag)) &&
           num(bag.itemTmpl.price) > 0
           ? ok
           : fail('出售材料需明确允许，且当前数量和价格可确认');
@@ -2606,10 +2646,6 @@
       const leads = d.player?.id != null && d.player.id === own.player.id;
       return { ...d, player: own.player, pet: own.pet ?? null, logs: leads ? d.logs : [], party: members.length };
     }
-    // The battle lane (client of 2026-12-01) sends a full COMBAT_STATE now and then and BATTLE_DELTA frames in
-    // between. A delta's `changes` are [path, value] pairs on the frame `base` of the same session; like the client,
-    // every key on a path must exist. Returns the next frame and leaves the old one as it was, or null when the delta
-    // does not fit (wait for the next full frame).
     function applyBattleDelta(frame, delta) {
       if (!frame || !delta || frame.sessionId !== delta.sessionId || frame.sequence !== delta.base ||
           !Array.isArray(delta.changes)) return null;
@@ -2624,11 +2660,41 @@
         return next;
       };
       try {
-        for (const [path, value] of delta.changes) frame = set(frame, path, 0, value);
+        for (const [path, value] of delta.changes) {
+          if (!Array.isArray(path)) return null;
+          frame = set(frame, path, 0, value);
+        }
       } catch {
         return null;
       }
-      return frame.sequence === delta.sequence ? frame : null;
+      return frame?.sessionId === delta.sessionId && frame?.sequence === delta.sequence ? frame : null;
+    }
+    function battleUpdate(previous, { type, data }) {
+      if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+      const same = previous && previous.sessionId === data.sessionId;
+      if (same && previous.sequence >= data.sequence) return { baseline: previous };
+      if (type === 'COMBAT_STATE') return { baseline: data, frame: data };
+      if (type === 'BATTLE_DELTA') {
+        const frame = applyBattleDelta(previous, data);
+        return frame && { baseline: frame, frame };
+      }
+      const { frames, sessionId, baseSequence, sequence, state, stateDelta } = data;
+      if (type !== 'BATTLE_BATCH' || !sessionId || !Number.isSafeInteger(baseSequence) ||
+          !Array.isArray(frames) || !frames.length || baseSequence + frames.length !== sequence ||
+          !!state === !!stateDelta || (same && previous.sequence < baseSequence) ||
+          (stateDelta && (stateDelta.base !== baseSequence || stateDelta.sequence !== sequence))) return null;
+      const baseline = state || applyBattleDelta(previous, { ...stateDelta, sessionId });
+      if (baseline?.sessionId !== sessionId || baseline.sequence !== sequence) return null;
+      const logs = [], floating = [];
+      for (const [index, part] of frames.entries()) {
+        if (part?.sequence !== baseSequence + index + 1) return null;
+        if (part.logs !== undefined && !Array.isArray(part.logs) ||
+            part.floating !== undefined && !Array.isArray(part.floating)) return null;
+        if (same && part.sequence <= previous.sequence) continue;
+        for (const entry of part.logs || []) logs.push(entry);
+        for (const entry of part.floating || []) floating.push(entry);
+      }
+      return { baseline, frame: { ...baseline, logs, floating } };
     }
     // The next round starts when the board's round ends; a visit goes a moment after that.
     const INVASION_ROUND_DELAY = 3000;
@@ -2878,8 +2944,8 @@
     };
     const tradeBagItem = bag => ({ id: num(bag?.itemId ?? bag?.itemTmpl?.id), template: bag?.itemTmpl, name: bag?.itemTmpl?.name });
     const tradeNameMatches = (item, entry) => item === entry.name || item === entry.template?.name;
-    const tradeSellMatches = (rule, entry) => typeof rule.item === 'number'
-      ? rule.item === entry.id : rule.item === tradeCategory(entry.template);
+    const tradeSellMatches = (rule, entry) => !isExtractionCharm(entry.id) && (typeof rule.item === 'number'
+      ? rule.item === entry.id : rule.item === tradeCategory(entry.template));
     const tradeBuyMatches = (rule, entry) => !rule.item || (tradeCategoryKey(rule.item)
       ? rule.item === tradeCategory(entry.template) : tradeNameMatches(rule.item, entry));
     const tradeNeedsTarget = item => !item || tradeCategoryKey(item);
@@ -3159,7 +3225,7 @@
         MATERIAL_TYPES.includes(item.itemTmpl?.type) && !array(parse(item.itemTmpl?.useEffect || item.itemTmpl?.use_effect, []))
           .some(effect => ['HP', 'MP'].some(attr => isPotionEffect(effect, attr))) &&
         !keep(item))
-        .map(({ id, itemId, count, itemTmpl }) => ({ bagItemId: id, itemId, count, name: itemTmpl.name }));
+        .map(({ id, exactId, itemId, count, itemTmpl }) => ({ bagItemId: exactId ?? id, itemId, count, name: itemTmpl.name }));
     }
     // Bag and warehouse tabs file stacks alike: 道具 is template type 2, 材料 types 3 and 4.
     function tabItems(tabText, items) {
@@ -4063,7 +4129,7 @@
           const material = array(s.bagItems).find(
             (i) =>
               !i.hiddenWeapon && num(i.equipTmpl?.slotType) !== 12 &&
-              p.sell.materialIds.map(num).includes(num(i.itemId)) &&
+              !isExtractionCharm(materialId(i)) && p.sell.materialIds.map(num).includes(num(i.itemId)) &&
               num(i.count) > 0 &&
               num(i.itemTmpl?.price) > 0,
           );
@@ -4710,6 +4776,7 @@
           e.appraisalStats,
           !!e.inscribed,
           e.bloodJade,
+          e.qinwu, e.affixData, e.artifactSkillSource, e.sectEffect, e.sectEffectExtracted,
         ]),
         bag: array(s.bagItems).map((b) => [
           b.id,
@@ -4884,7 +4951,7 @@
       if (mode === 'SMITHY_SMELT') {
         const protectedIds = loadoutProtection(s);
         return eqs.filter((e) => !protectedIds.has(num(e.id)) && num(template(e).slotType) === 1 &&
-          num(template(e).reqLevel) >= 50 && doublePerfect(e))
+          num(template(e).reqLevel) >= 50 && doublePerfect(e) && !specialEquipment(e))
           .sort((a, b) => -worn(a, b) || num(template(a).reqLevel) - num(template(b).reqLevel));
       }
       if (mode === 'SMITHY_REPAIR') return bags.filter((b) => id(b) >= 5032 && id(b) <= 5043).sort((a, b) => id(b) - id(a));
@@ -4984,7 +5051,7 @@
       CRIT_CHANCE_CAP, CRIT_MULT_CAP, critChance,
       MAIN_SOFTCAP, ELEMENT_RATE, hitDamage, combatDamage, setEffects, combatContext, combatParts, combatValue, combatWeights, gearWeights, statScore,
       hiddenClaimElement,
-      equipmentStats, bloodJadeLevel, bloodJadeSet,
+      equipmentStats, bloodJadeLevel, bloodJadeSet, qinwuStats, specialEquipment, artifactSource,
       scoreStats,
       equipmentScore, equipmentValues, characterScore, SCORE_UNIT, CRIT_CHANCE_OFFSET, scoringDetail, SCORE_ATTRIBUTES,
       scorePrefs, bagScoreLabel, equipmentTooltipInfo, equipmentTooltipScoreText, profileScoreInfo,
@@ -5006,7 +5073,7 @@
       assaultTargets, assaultWeight, assaultAvailable, profileView, gearProfileTarget,
       combatSignature, profileLabel, profileLocked, profileWearable, gearChange, RING_NAMES, ringStage, ringsStatus, ringsPlan, ringsPrepare,
       invasionPlan, invasionDaily, invasionStatus, petOwnerBuffs,
-      PARTY_MAP_IDS, PARTY_ONLY_MAP_ID, partyPlan, ownCombat, applyBattleDelta,
+      PARTY_MAP_IDS, PARTY_ONLY_MAP_ID, partyPlan, ownCombat, applyBattleDelta, battleUpdate,
       farmMap,
       fieldMap,
       gearCheckStart, gearCheckAfter, gearCheckVerdict, gearCheckRestored, gearCheckRollback, gearRejected, gearCheckText,

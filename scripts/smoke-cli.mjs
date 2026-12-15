@@ -11,7 +11,10 @@ import path from 'node:path';
 import { PassThrough, Writable } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { WebSocketServer } from 'ws';
+import { TLPage } from '../src/browser/page.mjs';
 import { TLPolicy } from '../src/core/policy.mjs';
+import { deriveAttributes } from '../src/node/attributes.mjs';
+import { GameConnection } from '../src/node/connection.mjs';
 import { buildGameView } from '../src/node/views.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -522,9 +525,141 @@ function checkBagWithLockedEquipment() {
   assert.equal(score(unlocked), score(autoLocked));
 }
 
+async function checkDepositQueue() {
+  for (const mode of ['.is-editing-order', '.is-batch-sell-mode', null]) {
+    const bagItems = [{ id: 1, count: 2 }, { id: 2, count: 3 }];
+    const bridge = { connected: true, character: () => ({ bagItems }), stores: () => new Map() };
+    let blocked = false;
+    const grid = { matches: selector => blocked && selector.includes(mode) };
+    const doc = { querySelector: selector => selector === '.warehouse-window' ? {} : grid };
+    const shortcuts = new TLPage.WarehouseShortcuts({ bridge, prefs: TLPolicy.config({}) }, doc);
+    shortcuts.shortcutKind = () => 'deposit';
+    shortcuts.cellItem = target => target;
+    const sent = [], first = Promise.withResolvers();
+    shortcuts.send = (type, payload) => {
+      assert.equal(type, 'WAREHOUSE_DEPOSIT');
+      sent.push(payload.bagItemId);
+      return sent.length === 1 ? first.promise : { success: true };
+    };
+    const clicks = bagItems.map(target => shortcuts.shortcut({
+      target, ctrlKey: true, preventDefault() {}, stopPropagation() {},
+    }));
+    assert.deepEqual(sent, [1]);
+    assert.deepEqual(shortcuts.queue, [2]);
+    blocked = !!mode;
+    first.resolve({ success: true });
+    await Promise.all(clicks);
+    assert.deepEqual(sent, mode ? [1] : [1, 2], mode || 'normal');
+    assert.deepEqual(shortcuts.queue, []);
+    assert.equal(shortcuts.run, null);
+    if (!mode) continue;
+    blocked = false;
+    bridge.waiter = {};
+    shortcuts.waitReady = async () => {
+      blocked = true;
+      return true;
+    };
+    assert.equal(await shortcuts.deposit(2), null);
+    assert.deepEqual(sent, [1]);
+  }
+}
+
+function checkBattlePackets() {
+  const connection = new GameConnection({ site: 'tl', username: '', password: '' });
+  const sent = [], received = [];
+  const socket = { readyState: 1, send: text => sent.push(JSON.parse(text)), close() { this.readyState = 3; } };
+  const channel = { lane: 'battle', primary: connection.primary, socket };
+  connection.channels.set('battle', channel);
+  connection.addEventListener('packet', event => received.push(event.detail));
+  const deliver = (type, data) => connection._receiveBattle({ type, success: true, data }, socket);
+  const sessionId = 'sample';
+  const state = { sessionId, sequence: 1, stage: 'running', player: { currentHp: 100 }, logs: [], floating: [] };
+  deliver('BATTLE_BATCH', { sessionId, baseSequence: 0, sequence: 1, state, frames: [{ sequence: 1 }] });
+  const batch = {
+    sessionId, baseSequence: 1, sequence: 3,
+    stateDelta: { base: 1, sequence: 3, changes: [[['sequence'], 3], [['player', 'currentHp'], 80]] },
+    frames: [{ sequence: 2, logs: ['first'], floating: [{ text: '12' }] }, { sequence: 3, logs: ['last'] }],
+  };
+  deliver('BATTLE_BATCH', batch);
+  deliver('BATTLE_BATCH', batch);
+  deliver('BATTLE_CLOCK', { probe: 1, serverTime: 100 });
+  assert.equal(received.length, 2);
+  assert.equal(received[1].type, 'COMBAT_STATE');
+  assert.deepEqual(received[1].data.logs, ['first', 'last']);
+  assert.deepEqual(received[1].data.floating, [{ text: '12' }]);
+  assert.equal(received[1].data.player.currentHp, 80);
+  assert.equal(state.player.currentHp, 100);
+  assert.deepEqual(channel.frame.logs, []);
+  assert.deepEqual(sent.at(-1), { type: 'BATTLE_ACK', payload: { sessionId, sequence: 3 } });
+  deliver('COMBAT_STATE', { ...state, sessionId: 'next' });
+  deliver('BATTLE_DELTA', { sessionId: 'next', base: 1, sequence: 2, changes: [[['sequence'], 2]] });
+  assert.equal(received.at(-1).data.sequence, 2);
+  assert.equal(socket.readyState, 1);
+  const overlap = {
+    sessionId: 'next', baseSequence: 1, sequence: 3,
+    state: { ...state, sessionId: 'next', sequence: 3 },
+    frames: [{ sequence: 2, logs: ['old'], floating: [{ text: '10' }] },
+      { sequence: 3, logs: ['new'], floating: [{ text: '20' }] }],
+  };
+  deliver('BATTLE_BATCH', overlap);
+  assert.equal(socket.readyState, 1);
+  assert.deepEqual(received.at(-1).data.logs, ['new']);
+  assert.deepEqual(received.at(-1).data.floating, [{ text: '20' }]);
+  assert.deepEqual(channel.frame, overlap.state);
+  assert.deepEqual(sent.at(-1).payload, { sessionId: 'next', sequence: 3 });
+  deliver('BATTLE_BATCH', overlap);
+  assert.equal(received.length, 5);
+  deliver('BATTLE_DELTA', { sessionId: 'next', base: 3, sequence: 4, changes: [[['sequence'], 4]] });
+  assert.equal(received.at(-1).data.sequence, 4);
+  assert.deepEqual(received.at(-1).data.logs, []);
+  assert.equal(TLPolicy.battleUpdate(channel.frame, { type: 'BATTLE_BATCH', data: {
+    ...overlap, baseSequence: 5, sequence: 6, state: { ...overlap.state, sequence: 6 }, frames: [{ sequence: 6 }],
+  } }), null);
+  assert.equal(TLPolicy.battleUpdate(channel.frame, { type: 'BATTLE_BATCH', data: {
+    sessionId: 'next', baseSequence: 3, sequence: 5, frames: [{ sequence: 4 }, { sequence: 5 }],
+    stateDelta: { base: 3, sequence: 5, changes: [[['sequence'], 5]] },
+  } }), null);
+  deliver('BATTLE_BATCH', batch);
+  assert.equal(socket.readyState, 3);
+  assert.equal(received.length, 6);
+  assert.equal(TLPolicy.battleUpdate(state, { type: 'BATTLE_BATCH', data: { ...batch, frames: [{ sequence: 3 }] } }), null);
+}
+
+function checkLevel66() {
+  const maps = [56, 57, 59, 59, 60, 62, 63, 64].map((reqLevel, offset) =>
+    ({ id: 10035 + offset, reqLevel, monsters: [{}], show: true }));
+  const role = { id: 1, level: 66 };
+  const levelTmpls = new Map([[65, { level: 65, upgradeExp: 100 }], [66, { level: 66 }]]);
+  const prefs = TLPolicy.config({ growth: { level: true }, lock: { enabled: false } });
+  assert.equal(TLPolicy.levelProgress({ role, levelTmpls }, prefs).code, 'cap');
+  for (const map of maps) {
+    prefs.battle.mapId = map.id;
+    assert.equal(TLPolicy.normalMap({ role, maps }, prefs), map);
+    assert.equal(TLPolicy.normalMap({ role: { ...role, level: map.reqLevel - 1 }, maps }, prefs), null);
+  }
+  const equip = { id: 10, tmplId: 661001, equipTmpl: { slotType: 2 }, extraStats: { hp: 105 },
+    affixData: JSON.stringify({ qinwu: { levels: { hp: 1 } } }) };
+  assert.equal(TLPolicy.equipmentStats(equip).hp, 116);
+  equip.qinwu = { affixes: [{ key: 'hp', value: 126 }] };
+  assert.equal(TLPolicy.equipmentStats(equip).hp, 126);
+  const attributes = deriveAttributes(66, levelTmpls, [{ ...equip, isEquipped: true }], new Map(), [], []);
+  assert.equal(attributes.hp, 126);
+  const sale = { type: 'SHOP_SELL_BATCH', payload: { roleEquipIds: [10] } };
+  for (const item of [equip, { tmplId: 662013 }, { sectEffect: { origin: 'assigned' } }, { sectEffectExtracted: true }]) {
+    const equipment = { id: 10, equipTmpl: { slotType: 1 }, ...item };
+    assert.ok(TLPolicy.smeltProtected(equipment, {}));
+    assert.equal(TLPolicy.materialCheck(sale, { role, equipments: [equipment] }, prefs).ok, false);
+  }
+  assert.equal(TLPolicy.materialCheck(sale, { role, equipments: [{ id: 10, equipTmpl: { slotType: 2 } }] }, prefs).ok, true);
+  assert.equal(TLPolicy.artifactSource({ tmplId: 662001, affixData: '{"artifactSkillSource":662002}' }), 662002);
+}
+
 async function main() {
   const { mode } = parseOptions(process.argv.slice(2));
   checkBagWithLockedEquipment();
+  await checkDepositQueue();
+  checkBattlePackets();
+  checkLevel66();
   if (mode !== 'sea') {
     await access(bundleSource).catch(() => {
       throw new Error(`Build bundle first with npm run bundle:cli (${bundleSource} is missing)`);

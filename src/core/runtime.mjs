@@ -1170,11 +1170,13 @@ import { TLPolicy } from './policy.mjs';
           }
           if (typeof packet?.type !== 'string') return;
           if (battle && this.battleLaneSocket !== socket) return;
-          if (battle && (packet.type === 'COMBAT_STATE' || packet.type === 'BATTLE_DELTA')) {
-            frame = packet.type === 'COMBAT_STATE' ? packet.data : P.applyBattleDelta(frame, packet.data);
-            if (!frame) return;
+          if (battle && packet.type === 'BATTLE_CLOCK') return;
+          if (battle && ['COMBAT_STATE', 'BATTLE_DELTA', 'BATTLE_BATCH'].includes(packet.type)) {
+            const update = P.battleUpdate(frame, packet);
+            if (!update?.frame) return;
+            frame = update.baseline;
             // Frames share unchanged parts; the handlers get their own copy, as they did of each parsed packet.
-            packet = { ...packet, type: 'COMBAT_STATE', data: copy(frame) };
+            packet = { ...packet, type: 'COMBAT_STATE', data: copy(update.frame) };
           }
           if (this.connected) this.receivePacket(packet, this.socket);
         });
