@@ -3921,8 +3921,12 @@
       if (family === 'trade') return !!p.trade?.fromWarehouse;
       return false;
     }
+    // Only automatic synthesis uses gems and charms; with 从仓库取出 it fetches them, so nothing stays in the bag.
     function workshopKeepsItem(s, p, bag) {
-      return p.gems.enabled && (legacyWorkshopGem(s, bag) || gemCharmKind(s, bag) || drillBag(s, bag));
+      const g = p.gems;
+      if (!g.enabled || !g.synth || g.fromWarehouse) return false;
+      if (g.synthCharm && gemCharmKind(s, bag) === 'synth') return true;
+      return gemSynthUsable(bag, s) && standardGemType(bag.itemTmpl.gemType) && num(bag.itemTmpl.gemLevel) < g.maxLevel;
     }
     function warehouseKeepsItem(s, p, sellRules, bag) {
       const id = materialId(bag);
