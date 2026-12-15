@@ -11,6 +11,7 @@ import path from 'node:path';
 import { PassThrough, Writable } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { WebSocketServer } from 'ws';
+import { TLPage } from '../src/browser/page.mjs';
 import { TLPolicy } from '../src/core/policy.mjs';
 import { deriveAttributes } from '../src/node/attributes.mjs';
 import { GameConnection } from '../src/node/connection.mjs';
@@ -524,6 +525,45 @@ function checkBagWithLockedEquipment() {
   assert.equal(score(unlocked), score(autoLocked));
 }
 
+async function checkDepositQueue() {
+  for (const mode of ['.is-editing-order', '.is-batch-sell-mode', null]) {
+    const bagItems = [{ id: 1, count: 2 }, { id: 2, count: 3 }];
+    const bridge = { connected: true, character: () => ({ bagItems }), stores: () => new Map() };
+    let blocked = false;
+    const grid = { matches: selector => blocked && selector.includes(mode) };
+    const doc = { querySelector: selector => selector === '.warehouse-window' ? {} : grid };
+    const shortcuts = new TLPage.WarehouseShortcuts({ bridge, prefs: TLPolicy.config({}) }, doc);
+    shortcuts.shortcutKind = () => 'deposit';
+    shortcuts.cellItem = target => target;
+    const sent = [], first = Promise.withResolvers();
+    shortcuts.send = (type, payload) => {
+      assert.equal(type, 'WAREHOUSE_DEPOSIT');
+      sent.push(payload.bagItemId);
+      return sent.length === 1 ? first.promise : { success: true };
+    };
+    const clicks = bagItems.map(target => shortcuts.shortcut({
+      target, ctrlKey: true, preventDefault() {}, stopPropagation() {},
+    }));
+    assert.deepEqual(sent, [1]);
+    assert.deepEqual(shortcuts.queue, [2]);
+    blocked = !!mode;
+    first.resolve({ success: true });
+    await Promise.all(clicks);
+    assert.deepEqual(sent, mode ? [1] : [1, 2], mode || 'normal');
+    assert.deepEqual(shortcuts.queue, []);
+    assert.equal(shortcuts.run, null);
+    if (!mode) continue;
+    blocked = false;
+    bridge.waiter = {};
+    shortcuts.waitReady = async () => {
+      blocked = true;
+      return true;
+    };
+    assert.equal(await shortcuts.deposit(2), null);
+    assert.deepEqual(sent, [1]);
+  }
+}
+
 function checkBattlePackets() {
   const connection = new GameConnection({ site: 'tl', username: '', password: '' });
   const sent = [], received = [];
@@ -555,9 +595,33 @@ function checkBattlePackets() {
   deliver('BATTLE_DELTA', { sessionId: 'next', base: 1, sequence: 2, changes: [[['sequence'], 2]] });
   assert.equal(received.at(-1).data.sequence, 2);
   assert.equal(socket.readyState, 1);
+  const overlap = {
+    sessionId: 'next', baseSequence: 1, sequence: 3,
+    state: { ...state, sessionId: 'next', sequence: 3 },
+    frames: [{ sequence: 2, logs: ['old'], floating: [{ text: '10' }] },
+      { sequence: 3, logs: ['new'], floating: [{ text: '20' }] }],
+  };
+  deliver('BATTLE_BATCH', overlap);
+  assert.equal(socket.readyState, 1);
+  assert.deepEqual(received.at(-1).data.logs, ['new']);
+  assert.deepEqual(received.at(-1).data.floating, [{ text: '20' }]);
+  assert.deepEqual(channel.frame, overlap.state);
+  assert.deepEqual(sent.at(-1).payload, { sessionId: 'next', sequence: 3 });
+  deliver('BATTLE_BATCH', overlap);
+  assert.equal(received.length, 5);
+  deliver('BATTLE_DELTA', { sessionId: 'next', base: 3, sequence: 4, changes: [[['sequence'], 4]] });
+  assert.equal(received.at(-1).data.sequence, 4);
+  assert.deepEqual(received.at(-1).data.logs, []);
+  assert.equal(TLPolicy.battleUpdate(channel.frame, { type: 'BATTLE_BATCH', data: {
+    ...overlap, baseSequence: 5, sequence: 6, state: { ...overlap.state, sequence: 6 }, frames: [{ sequence: 6 }],
+  } }), null);
+  assert.equal(TLPolicy.battleUpdate(channel.frame, { type: 'BATTLE_BATCH', data: {
+    sessionId: 'next', baseSequence: 3, sequence: 5, frames: [{ sequence: 4 }, { sequence: 5 }],
+    stateDelta: { base: 3, sequence: 5, changes: [[['sequence'], 5]] },
+  } }), null);
   deliver('BATTLE_BATCH', batch);
   assert.equal(socket.readyState, 3);
-  assert.equal(received.length, 4);
+  assert.equal(received.length, 6);
   assert.equal(TLPolicy.battleUpdate(state, { type: 'BATTLE_BATCH', data: { ...batch, frames: [{ sequence: 3 }] } }), null);
 }
 
@@ -593,6 +657,7 @@ function checkLevel66() {
 async function main() {
   const { mode } = parseOptions(process.argv.slice(2));
   checkBagWithLockedEquipment();
+  await checkDepositQueue();
   checkBattlePackets();
   checkLevel66();
   if (mode !== 'sea') {

@@ -666,6 +666,7 @@ import { TLRuntime } from '../core/runtime.mjs';
       }
     }
     const BAG_BOUND_SELECT = 'select[aria-label="绑定状态筛选"]';
+    const BLOCKED_DEPOSIT_MODES = '.is-editing-order, .is-batch-sell-mode';
     const instanceId = item => item?.exactId ?? item?.id;
     function renderedItems(instances) {
       const items = new Map();
@@ -1696,6 +1697,9 @@ import { TLRuntime } from '../core/runtime.mjs';
         const win = target?.closest?.('.inventory-window, .warehouse-window');
         return win?.matches('.inventory-window') ? win : null;
       }
+      canDeposit(grid = this.doc.querySelector('.inventory-window .inventory-grid')) {
+        return !!grid && !grid.matches(BLOCKED_DEPOSIT_MODES) && !this.bridge.stores().get('shop')?.batchSellMode;
+      }
       toast(message, level) {
         this.bridge.stores().get('ui')?.showMessage(message, level);
       }
@@ -1725,7 +1729,7 @@ import { TLRuntime } from '../core/runtime.mjs';
             if (result === null) return;
             if (result) count++;
           }
-          if (!count || !this.open()) return;
+          if (!count || !this.open() || !this.canDeposit()) return;
           this.bridge.character()?.sortBagNow?.();
           this.toast('已存入仓库 ' + count + ' 种物品', 'success');
         } finally { this.sorting = false; }
@@ -1736,8 +1740,7 @@ import { TLRuntime } from '../core/runtime.mjs';
         // The game marks every cell without a quality as empty-slot, which includes all items and materials:
         // a filled cell is one that holds an icon.
         const filled = (node) => !!node.querySelector('.v-img, img');
-        if (!win || !grid?.matches('.inventory-grid') || !filled(cell) ||
-            grid.matches('.is-editing-order, .is-batch-sell-mode')) return null;
+        if (!win || !grid?.matches('.inventory-grid') || !filled(cell) || !this.canDeposit(grid)) return null;
         const tab = win.querySelector(ACTIVE_TAB)?.textContent.trim();
         if (win.querySelector('.bag-filters')) {
           const item = renderedItems(this.bridge.components()).get(cell);
@@ -1833,6 +1836,7 @@ import { TLRuntime } from '../core/runtime.mjs';
       async moveStack(type, list, field, id, timeout) {
         if (this.busy(type) && !await this.waitReady(type, timeout)) return null;
         if (!this.open() || !this.bridge.connected) return null;
+        if (type === 'WAREHOUSE_DEPOSIT' && !this.canDeposit()) return null;
         const stack = this.bridge.character()?.[list]?.find(item => instanceId(item) === id);
         if (!(stack?.count >= 1)) return false;
         const packet = await this.send(type, { [field]: id, count: stack.count });

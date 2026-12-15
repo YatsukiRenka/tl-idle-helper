@@ -2681,7 +2681,7 @@
       const { frames, sessionId, baseSequence, sequence, state, stateDelta } = data;
       if (type !== 'BATTLE_BATCH' || !sessionId || !Number.isSafeInteger(baseSequence) ||
           !Array.isArray(frames) || !frames.length || baseSequence + frames.length !== sequence ||
-          !!state === !!stateDelta || (same && previous.sequence !== baseSequence) ||
+          !!state === !!stateDelta || (same && previous.sequence < baseSequence) ||
           (stateDelta && (stateDelta.base !== baseSequence || stateDelta.sequence !== sequence))) return null;
       const baseline = state || applyBattleDelta(previous, { ...stateDelta, sessionId });
       if (baseline?.sessionId !== sessionId || baseline.sequence !== sequence) return null;
@@ -2690,6 +2690,7 @@
         if (part?.sequence !== baseSequence + index + 1) return null;
         if (part.logs !== undefined && !Array.isArray(part.logs) ||
             part.floating !== undefined && !Array.isArray(part.floating)) return null;
+        if (same && part.sequence <= previous.sequence) continue;
         for (const entry of part.logs || []) logs.push(entry);
         for (const entry of part.floating || []) floating.push(entry);
       }
