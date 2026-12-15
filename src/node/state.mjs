@@ -1,4 +1,5 @@
 import { TLPolicy } from '../core/policy.mjs';
+import { recordPetRoster } from './pets.mjs';
 import { deriveAttributes } from './attributes.mjs';
 import { gemAttributeEntries } from './gem-stats.mjs';
 
@@ -590,6 +591,7 @@ function snapshotMutableState(state, data) {
   return {
     character,
     shop: { ...state.shop },
+    petRoster: state.petRoster,
     latestBattleFrame: state.latestBattleFrame,
     battleSessionId: state.battleSessionId,
     battleSequence: state.battleSequence,
@@ -614,6 +616,7 @@ function restoreMutableState(state, snapshot) {
   Object.assign(shop, snapshot.shop);
   state.shop = shop;
 
+  state.petRoster = snapshot.petRoster;
   state.latestBattleFrame = snapshot.latestBattleFrame;
   state.battleSessionId = snapshot.battleSessionId;
   state.battleSequence = snapshot.battleSequence;
@@ -633,6 +636,7 @@ export class GameState {
   constructor({ autoSort = true } = {}) {
     this.character = initialCharacter();
     this.shop = { items: [] };
+    this.petRoster = null;
     this.latestBattleFrame = null;
     this.battleSessionId = null;
     this.battleSequence = null;
@@ -667,6 +671,7 @@ export class GameState {
   clearCharacterData() {
     Object.assign(this.character, initialCharacter());
     this.shop.items = [];
+    this.petRoster = null;
     this.latestBattleFrame = null;
     this.battleSessionId = null;
     this.battleSequence = null;
@@ -871,6 +876,9 @@ export class GameState {
   receive(packet) {
     if (!packet || typeof packet !== 'object') return undefined;
     const { type, data } = packet;
+
+    if (type === 'PET_RESPONSE' || (type === 'SYSTEM_MSG' && data?.notificationId))
+      recordPetRoster(this, packet);
 
     if (type === 'CHAT_HISTORY_RESPONSE') {
       if (Array.isArray(data))

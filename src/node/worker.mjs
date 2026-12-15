@@ -426,9 +426,20 @@ async function runLocked() {
     getConfigImport: (roleId) => readConfigImport(storage, roleId),
   });
   const workshopView = createWorkshopView();
+  let petsVisible = false, nextPetRead = 0;
+  // Only the foreground account reads the pet panel. A background read never pauses automation.
+  function refreshVisiblePets() {
+    if (!petsVisible || quitting || reloadRequested || connection.state !== 'online' || !state.character.role ||
+        Date.now() < nextPetRead || manual.active || manual.preparing || controller.busy) return;
+    nextPetRead = Date.now() + 15000;
+    const task = manual.execute('listPets')
+      .catch((error) => { manual.petReadError = messageOf(error); })
+      .finally(() => manualTasks.delete(task));
+    manualTasks.add(task);
+  }
   const views = createViewPublisher((screen, params, now, immediate) => {
     if (screen === 'workshop') return workshopView({ state, controller, now, params, immediate });
-    const context = { state, controller, status: status(), now, params, viewTracker, immediate };
+    const context = { state, controller, status: status(), now, params, viewTracker, immediate, manual };
     return screen === 'autopilot' ? autopilotView(context) : buildGameView(screen, context);
   }, (message) => parentPort.postMessage({ ...message, model: publicData(message.model) }), {
     onError: (error) => controller.log(`画面更新失败：${messageOf(error)}`, 'warning'),
@@ -942,6 +953,7 @@ async function runLocked() {
 
   const statusTimer = setInterval(() => {
     manual.refreshPreparation();
+    refreshVisiblePets();
     publishStatus();
     views.update();
   }, 250);
@@ -985,6 +997,9 @@ async function runLocked() {
     }
     if (next !== 'online' && connectionStatus.state === 'online') {
       manual.clearPending('连接已断开，正在等待重连');
+      state.petRoster = null;
+      manual.petReadError = '';
+      nextPetRead = 0;
     }
     if (detail.retrying) {
       controller.suppressRetrySocketOpen = true;
@@ -1732,6 +1747,10 @@ async function runLocked() {
       if (quitting || reloadRequested) return;
       const { screen, params } = request;
       if (screen !== null && !VIEW_SCREENS.has(screen)) return;
+      if (petsVisible && screen !== 'pets') manual.cancelPetFeeding();
+      if (!petsVisible && screen === 'pets') nextPetRead = 0;
+      petsVisible = screen === 'pets';
+      refreshVisiblePets();
       views.select(screen, params && typeof params === 'object' ? params : {});
       if (screen === 'battle' && state.character.role && connection.state === 'online') {
         try { connection.send('COMBAT_SYNC', {}); } catch {}

@@ -2,13 +2,14 @@ import { randomUUID } from 'node:crypto';
 import { TLPolicy } from '../core/policy.mjs';
 import { legacySkillCost, legacySkillCanUpgrade } from './skill-cost.mjs';
 import { levelUpThreshold } from './leveling.mjs';
+import { petActions, petPlan } from './pets.mjs';
 
 export const MANUAL_COMMAND_TYPES = Object.freeze([
   'COMBAT_START', 'COMBAT_STOP', 'COMBAT_QUEUE_SKILL', 'ENTER_MAP', 'GET_MONSTER_TMPL',
   'QINHUANG_COMMAND', 'EQUIP_ITEM', 'SET_EQUIPMENT_LOCK', 'LEVEL_UP', 'USE_ITEM',
   'SHOP_SELL', 'SHOP_SELL_BATCH', 'WAREHOUSE_DEPOSIT', 'WAREHOUSE_WITHDRAW',
   'GET_POTION_LIST', 'UPDATE_SETTINGS', 'UPGRADE_SKILL', 'SHOP_BUY', 'CHAT_SEND',
-  'GET_ONLINE_LIST', 'GET_LEADERBOARD', 'GET_PLAYER_INFO', 'GEM_INLAY', 'GEM_SYNTH',
+  'GET_ONLINE_LIST', 'GET_LEADERBOARD', 'GET_PLAYER_INFO', 'GEM_INLAY', 'GEM_SYNTH', 'PET_COMMAND',
 ]);
 
 const ALLOWED_COMMANDS = new Set(MANUAL_COMMAND_TYPES);
@@ -28,6 +29,7 @@ const GAME_ACTIONS = new Set([
   'equip', 'takeOff', 'setEquipmentLock', 'levelUp', 'useItem', 'sellItem', 'sellBatch',
   'deposit', 'withdraw', 'inlayGem', 'synthesizeGems', 'saveSettings', 'upgradeHeart', 'setStance', 'setRageSkill',
   'upgradeLegacySkill', 'buyShopItem', 'sendChat',
+  'setPetActive', 'setPetLock', 'feedPet', 'appraisePet',
 ]);
 
 const ACTION_LABELS = Object.freeze({
@@ -42,6 +44,8 @@ const ACTION_LABELS = Object.freeze({
   potionList: '刷新药品列表', saveSettings: '保存设置',
   upgradeHeart: '升级心法', setStance: '设置姿态技能', setRageSkill: '设置怒气技能',
   upgradeLegacySkill: '升级技能', buyShopItem: '购买', sendChat: '发送聊天',
+  listPets: '刷新珍兽', setPetActive: '出战切换', setPetLock: '珍兽锁定',
+  feedPet: '珍兽喂养', appraisePet: '品质鉴定',
   onlineList: '刷新在线列表', leaderboard: '刷新排行榜', playerDetail: '查看玩家资料',
 });
 
@@ -174,6 +178,7 @@ function workshopCheck(type, payload, state) {
 function actionPlan(name, args, state, connection, now, storage) {
   const currentRole = role(state);
   const battleStage = stage(state);
+  if (petActions.has(name)) return petPlan(name, args, state);
 
   switch (name) {
     case 'startBattle': {
@@ -859,7 +864,54 @@ export class ManualActions {
     this.controller.manualUntil = Math.max(Number(this.controller.manualUntil || 0), until);
   }
 
+  cancelPetFeeding() {
+    if (!this.petJob?.batch) return false;
+    this.petJob.cancelled = true;
+    return true;
+  }
+
   async execute(name, args = {}) {
+    if (name === 'stopPetFeed') {
+      const stopping = this.cancelPetFeeding();
+      return { ok: stopping, message: stopping ? '已请求停止，等待本次喂养完成' : '当前没有连续喂养' };
+    }
+    if (!petActions.has(name)) return this.executeSingle(name, args);
+    if (this.petJob) return { ok: false, message: '正在处理珍兽操作，请稍候', data: null };
+    const job = { name, petId: args.petId, batch: name === 'feedPet' && args.mode === 'to30' };
+    this.petJob = job;
+    try {
+      const result = await this.executeSingle(name, args);
+      if (result.ok || name === 'listPets') this.petReadError = result.ok ? '' : result.message;
+      return result;
+    } finally {
+      this.petJob = null;
+    }
+  }
+
+  // Re-read the server's level and exp after each single level. Never estimate a second spend.
+  async feedToThirty(plan, args) {
+    const job = this.petJob;
+    const target = Math.min(30, Number(this.state.character.role.level));
+    let spent = 0, current = args;
+    while (!job.cancelled && !this.closed) {
+      const result = await this.runPlan(plan, 'feedPet', current);
+      if (!result.ok) return result;
+      spent += result.data?.spentExp || 0;
+      const pet = this.state.petRoster?.pets.find((item) => String(item.id) === String(args.petId));
+      if (job.cancelled || this.closed) break;
+      if (!pet || !(pet.level > current.expectedLevel))
+        return { ok: false, message: '等级未提升，已停止连续喂养，请刷新核对经验' };
+      if (pet.level >= target) return { ok: true, message: pet.name + ' 已升至 ' + pet.level + ' 级' +
+        (spent ? '，使用经验 ' + spent.toLocaleString('zh-CN') : '') };
+      current = { ...current, expectedLevel: pet.level, expectedExp: pet.exp };
+      await new Promise((resolve) => setTimeout(resolve, 280));
+      plan = petPlan('feedPet', current, this.state);
+      if (!job.cancelled && plan.error) return { ok: false, message: '连续喂养已停止：' + plan.error };
+    }
+    return { ok: true, message: '已停止连续喂养' };
+  }
+
+  async executeSingle(name, args) {
     const gameAction = GAME_ACTIONS.has(name);
     const label = actionLabel(name, args, this.state);
     const qinhuangMutation = isQinhuangMutation(name);
@@ -884,6 +936,7 @@ export class ManualActions {
         } else {
           const plan = actionPlan(name, args, this.state, this.connection, this.now(), this.storage);
           if (plan.error) result = { ok: false, message: plan.error, data: null };
+          else if (name === 'feedPet' && this.petJob?.batch) result = await this.feedToThirty(plan, args);
           else if (plan.sequence) result = await this.goToMap(plan.mapId);
           else if (plan.local) result = { ok: true, message: plan.sent, data: plan.data ?? null };
           else result = await this.runPlan(plan, name, args);
@@ -897,7 +950,7 @@ export class ManualActions {
       this.activeTasks--;
     }
     if (gameAction) this.holdAutopilot();
-    this.logResult(result, label);
+    if (name !== 'listPets') this.logResult(result, label);
     return result;
   }
 
@@ -956,6 +1009,7 @@ export class ManualActions {
   }
 
   clearPending(message = '手动操作已取消') {
+    this.cancelPetFeeding();
     const error = message instanceof Error ? message : new Error(String(message));
     for (const entry of [...this.responseRegistry.entries]) {
       if (entry.source !== 'manual' || !entry.waiter || this.lateReservations.has(entry)) continue;
@@ -1004,6 +1058,8 @@ export class ManualActions {
       if (this.closed) throw new Error('手动操作已关闭');
       if (!(await this.waitForAutopilotStep()))
         return { ok: false, message: '托管正在执行操作，请稍候', data: null };
+      if (name === 'feedPet' && this.petJob?.cancelled)
+        return { ok: false, message: '连续喂养已停止', data: null };
       plan = actionPlan(name, args, this.state, this.connection, this.now(), this.storage);
       if (plan.error) return { ok: false, message: plan.error, data: null };
       if (!plan.responseType || plan.responseType !== reservation.entry.responseType) {
@@ -1047,6 +1103,25 @@ export class ManualActions {
       const ok = packet.success === true;
       manualLockResponse?.(packet);
       if (!ok) this.clearPotionUses(plan.potionKinds);
+      if (ok && plan.type === 'PET_COMMAND') {
+        const data = packet.data;
+        const spentExp = Number(data?.spentExp) || 0;
+        if (!Array.isArray(data?.state?.pets) || !this.state.petRoster) {
+          this.state.petRoster = null;
+          return { ok: false, message: '服务器已回复但缺少珍兽状态，请先刷新核对', data: null };
+        }
+        const entry = this.state.petRoster.pets.find((p) => String(p.id) === String(args.petId));
+        if ((name === 'appraisePet' && !entry?.appraised) ||
+            (name === 'setPetLock' && entry?.locked !== args.locked) ||
+            (name === 'setPetActive' && entry?.active !== args.active) ||
+            (name === 'feedPet' && !(entry?.level > args.expectedLevel || entry?.exp > args.expectedExp))) {
+          return { ok: false, message: '未确认珍兽状态变化，请刷新核对后再操作', data: null };
+        }
+        if (name === 'feedPet' && spentExp > 0)
+          return { ok: true, message: '已喂养 ' + spentExp.toLocaleString('zh-CN') + ' 经验', data: { spentExp } };
+        if (name === 'appraisePet' && entry?.appraised)
+          return { ok: true, message: entry.name + ' 鉴定结果：' + entry.quality };
+      }
       const fallback = typeof plan.failure === 'function' ? plan.failure('') : plan.failure;
       const message = serverMessage && !/^(?:success|succeeded|ok)$/iu.test(serverMessage)
         ? serverMessage : (ok ? plan.success : fallback) || (ok ? '操作成功' : '操作失败');
@@ -1078,7 +1153,10 @@ export class ManualActions {
       waiter.timer = setTimeout(() => {
         this.removeWaiter(waiter);
         this.retainLateReservation(waiter, reservation);
-        reject(new Error('响应超时，请重试'));
+        if (plan.type === 'PET_COMMAND' && plan.payload.action !== 'list') {
+          this.state.petRoster = null;
+          reject(new Error('珍兽操作响应超时，结果未确认，请先刷新核对'));
+        } else reject(new Error('响应超时，请重试'));
       }, this.timeout);
       try {
         if (!ALLOWED_COMMANDS.has(plan.type)) throw new Error('动作不在手动操作允许列表');
@@ -1179,6 +1257,11 @@ export class ManualActions {
         packetId === String(candidate.waiter.requestId));
     const waiter = entry?.waiter;
     if (!waiter) return false;
+    if (packet.type === 'PET_RESPONSE') {
+      const from = packet.data?.roleInfo?.role?.id ?? packet.data?.roleId ?? packet.roleId;
+      if (packetId == null || (from != null && String(from) !== String(role(this.state)?.id)) ||
+          (packet.data?.action && packet.data.action !== waiter.action)) return false;
+    }
     this.removeWaiter(waiter);
     if (this.lateReservations.has(entry)) {
       try { waiter.onLateResponse?.(packet); } catch {}
