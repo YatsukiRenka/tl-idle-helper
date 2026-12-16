@@ -654,12 +654,45 @@ function checkLevel66() {
   assert.equal(TLPolicy.artifactSource({ tmplId: 662001, affixData: '{"artifactSkillSource":662002}' }), 662002);
 }
 
+function checkOnlineLottery() {
+  const now = Date.UTC(2026, 11, 16, 4, 0, 0);
+  const town = { id: 2, name: '苏州', mapType: 1, reqLevel: 1, show: true, npcs: [{ id: TLPolicy.NPC.lottery }] };
+  const field = { id: 10001, name: '野外', mapType: 2, reqLevel: 1, show: true, monsters: [{ monsterId: 1 }] };
+  const ledger = TLPolicy.freshLedger('2026-12-16');
+  const lotteryAction = (lottery, activities, mapId = field.id) => {
+    const prefs = TLPolicy.config({
+      activities: { enabled: true, lotteryDraw: true, tianlingClaim: false, zl: false, camp: false, bear: false,
+        materialFair: false, ...activities },
+      arena: { enabled: false },
+      potions: { enabled: false },
+      sell: { enabled: false },
+      shop: { enabled: false },
+      lock: { enabled: false },
+    });
+    const planned = TLPolicy.plans({
+      role: { id: 1, level: 50, mapId, settings: '{}' },
+      maps: [town, field],
+      lottery: { enabled: true, at: now, ...lottery },
+    }, prefs, ledger, now);
+    return planned.find((entry) => entry.type === 'ONLINE_LOTTERY_COMMAND') || null;
+  };
+
+  for (const quota of [{ drawnToday: 30, dailyLimit: 30 }, { drawnToday: 100, dailyLimit: 0 }, { drawnToday: 45 }]) {
+    assert.equal(lotteryAction({ balance: 10, ...quota }, { lotteryTen: true })?.payload.action, 'drawTen');
+    assert.equal(lotteryAction({ balance: 9, ...quota }, { lotteryTen: true }, town.id), null);
+    assert.equal(lotteryAction({ balance: 12, ...quota }, { lotteryTen: false, lotteryBatch: 12 })?.payload.action, 'draw');
+    assert.equal(lotteryAction({ balance: 5, ...quota }, { lotteryTen: false, lotteryBatch: 12 }, field.id), null);
+    assert.equal(lotteryAction({ balance: 1, ...quota }, { lotteryTen: false, lotteryBatch: 12 }, town.id)?.payload.action, 'draw');
+  }
+}
+
 async function main() {
   const { mode } = parseOptions(process.argv.slice(2));
   checkBagWithLockedEquipment();
   await checkDepositQueue();
   checkBattlePackets();
   checkLevel66();
+  checkOnlineLottery();
   if (mode !== 'sea') {
     await access(bundleSource).catch(() => {
       throw new Error(`Build bundle first with npm run bundle:cli (${bundleSource} is missing)`);

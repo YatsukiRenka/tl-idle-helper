@@ -4282,12 +4282,11 @@
             add(action('ONLINE_LOTTERY_COMMAND', { action: 'open', page: 0 }, '查询在线抽奖次数', 'read', {
               readOnly: true, responseType: 'ONLINE_LOTTERY_RESPONSE',
             }));
-          // One chance arrives per 30 minutes online. Unused chances carry across days; each
-          // single or ten-draw must fit today's quota. Ten-draws award one extra prize for free.
+          // One chance arrives per 30 minutes online. Unused chances carry across days;
+          // ten-draws award one extra prize for free.
           else {
             const count = p.activities.lotteryTen ? 10 : 1;
             if (s.lottery.enabled && num(s.lottery.balance) >= count && !arenaRush(p, now) &&
-                num(s.lottery.drawnToday) + count <= num(s.lottery.dailyLimit ?? 30) &&
                 (p.activities.lotteryTen || num(s.lottery.balance) >= p.activities.lotteryBatch ||
                   num(role.mapId) === num(lotteryTown.id)))
               add(action('ONLINE_LOTTERY_COMMAND', { action: p.activities.lotteryTen ? 'drawTen' : 'draw' },
