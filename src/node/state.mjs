@@ -76,6 +76,8 @@ const DATA_SNAPSHOT_RESPONSE_TYPES = new Set([
 
 const ROLE_INFO_ALWAYS_TYPES = new Set(['PET_RESPONSE', 'CREDIT_WITHDRAW_RESPONSE']);
 const ROLE_INFO_SUCCESS_TYPES = new Set([
+  'EXTRACTION_RESPONSE',
+  'QINWU_RESPONSE',
   'ARENA_RESPONSE',
   'CREDIT_QUERY_ORDER_RESPONSE',
   'CREDIT_REDEEM_RESPONSE',
@@ -464,7 +466,10 @@ function addSaleEquipmentAttributes(attributes, equipment, gemInfos) {
       addSaleAttribute(attributes, name, finalValue);
     }
 
-    if (equipment.extraStats) {
+    const qinwu = TLPolicy.qinwuStats(equipment);
+    if (qinwu) {
+      for (const [name, value] of Object.entries(qinwu)) addSaleAttribute(attributes, name, value);
+    } else if (equipment.extraStats) {
       const extraStats = typeof equipment.extraStats === 'string'
         ? JSON.parse(equipment.extraStats)
         : equipment.extraStats;
@@ -572,7 +577,7 @@ function autoSaleSettings(role, override) {
 function matchingEquipmentForAutoSale(character, settings) {
   const equipped = character.equipments.filter((item) => item.isEquipped);
   return character.equipments.filter((item) =>
-    !item.isLocked && qualifiesForAutoSale(item, settings, character.gemInfos, equipped));
+    !item.isLocked && !TLPolicy.specialEquipment(item) && qualifiesForAutoSale(item, settings, character.gemInfos, equipped));
 }
 
 function snapshotMutableState(state, data) {

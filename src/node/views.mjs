@@ -260,7 +260,8 @@ function itemModel(item, kind, character, scoring = null) {
   const itemTemplate = item?.itemTmpl || {};
   const equipmentTemplate = equipment?.equipTmpl || {};
   const baseStats = parseJson(equipmentTemplate.baseStats, {});
-  const randomStats = parseJson(equipment?.extraStats, {});
+  const qinwu = TLPolicy.qinwuStats(equipment);
+  const randomStats = qinwu || parseJson(equipment?.extraStats, {});
   const appraisalDetails = parseJson(equipment?.appraisalStats, {});
   const itemAttributes = parseJson(itemTemplate.attributes, {});
   const slots = equipment ? gemSlots(equipment, character) : [];
@@ -270,7 +271,7 @@ function itemModel(item, kind, character, scoring = null) {
   const bindingKnown = bindingValue != null;
   const bound = bindingValue === true || number(bindingValue, 0) > 0;
   const artifactSkill = equipment && (equipment.equipmentSkill ||
-    getMapValue(character?.artifactSkillConfigs, equipment.artifactSkillSource ?? equipmentTemplate.id));
+    getMapValue(character?.artifactSkillConfigs, TLPolicy.artifactSource(equipment)));
   const creatorName = typeof item.crafterName === 'string' && item.crafterName.trim()
     ? item.crafterName : item.creatorId && String(item.creatorId) === String(character?.role?.id)
       ? character.role.nickname : '';
@@ -333,6 +334,9 @@ function itemModel(item, kind, character, scoring = null) {
     bloodJadeEnabled: [10401002, 10403002, 10404002, 10405001, 10410001, 10420004, 10422013, 10423021]
       .includes(Number(equipment?.tmplId ?? equipmentTemplate.id)),
     sectAffix: equipment?.sectAffix || null,
+    qinwu: !!qinwu,
+    sectEffect: item.sectEffect || null,
+    sectEffectExtracted: !!item.sectEffectExtracted,
     artifactSkill,
     crafterName: creatorName,
     hiddenWeapon: item.hiddenWeapon || null,

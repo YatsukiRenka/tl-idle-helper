@@ -71,7 +71,9 @@ import { TLRuntime } from '../core/runtime.mjs';
     const NATIVE_WRITE_ACTIONS = new Map([
       ['ARENA_COMMAND', ['challenge', 'like', 'claim', 'surrender']],
       ['PET_COMMAND', ['summon', 'feed', 'rename', 'lock', 'release', 'settings', 'appraise', 'root', 'book', 'rebirth',
-        'cast', 'potion', 'autoPotion', 'claimRewards', 'publishBreeding', 'updateBreeding', 'startBreeding', 'cancel', 'claim']],
+        'cast', 'potion', 'autoPotion', 'claimRewards', 'publishBreeding', 'updateBreeding', 'startBreeding', 'startSoloBreeding', 'cancel', 'claim']],
+      ['QINWU_COMMAND', ['exchange', 'strengthen']],
+      ['EXTRACTION_COMMAND', ['extract', 'apply']],
       ['TRIAL_COMMAND', ['claim', 'feed', 'washAttribute', 'washQuality', 'element', 'enter', 'autoContinue', 'surrender', 'inbox', 'exchange']],
       ['RINGS_COMMAND', ['enter', 'surrender', 'inbox', 'exchange']],
       ['QINHUANG_COMMAND', ['CREATE', 'JOIN', 'START', 'LEAVE']],
@@ -355,6 +357,9 @@ import { TLRuntime } from '../core/runtime.mjs';
             if (!Array.isArray(items) || !roleId) return equipment;
             if (controller.gearRoleId !== roleId) controller.ensureGearState?.(roleId);
             const saved = P.loadoutProtection({ gearProfile: controller.gearProfile });
+            for (const item of items) {
+              if (!item.isEquipped && P.specialEquipment(item)) saved.set(P.num(item.id), '保留装备');
+            }
             // Worn pieces still inform the client's upgrade comparisons.
             const filtered = P.filterUnsavedGear(items, saved, item => item.isEquipped ? null : item.id);
             return filtered.length === items.length ? equipment : filtered;
@@ -661,6 +666,19 @@ import { TLRuntime } from '../core/runtime.mjs';
       }
     }
     const BAG_BOUND_SELECT = 'select[aria-label="绑定状态筛选"]';
+    const BLOCKED_DEPOSIT_MODES = '.is-editing-order, .is-batch-sell-mode';
+    const instanceId = item => item?.exactId ?? item?.id;
+    function renderedItems(instances) {
+      const items = new Map();
+      for (const vm of instances) {
+        const item = vm.props?.item;
+        if (instanceId(item) == null || !Object.hasOwn(vm.props, 'warehouse')) continue;
+        const anchor = vm.vnode?.el || vm.subTree?.el;
+        const cell = anchor?.parentElement?.closest('.grid-slot');
+        if (cell) items.set(cell, item);
+      }
+      return items;
+    }
     class MarketScore {
       static scorePrefs(prefs, type) {
         return P.scorePrefs(prefs, type);
@@ -686,7 +704,8 @@ import { TLRuntime } from '../core/runtime.mjs';
         eq = raw(eq);
         const t = raw(eq.equipTmpl || eq.tmpl || eq);
         return JSON.stringify([eq.id, eq.tmplId, eq.itemId, eq.enhanceLevel, raw(eq.gemSlots),
-          eq.isAppraisal, raw(eq.appraisalStats), raw(eq.extraStats), eq.quality,
+          eq.isAppraisal, raw(eq.appraisalStats), raw(eq.extraStats), eq.quality, raw(eq.qinwu),
+          raw(eq.affixData), eq.artifactSkillSource, eq.sectEffect?.effectId,
           t.id, t.slotType, t.reqLevel, raw(t.baseStats), raw(t.extraStats), t.qualityBase, !!eq.inscribed, raw(eq.bloodJade)]);
       }
       static prepare(owner, state, prefs, mode = prefs.market.sort) {
@@ -850,10 +869,11 @@ import { TLRuntime } from '../core/runtime.mjs';
       read(row) {
         const own = (el) => Array.from(el?.childNodes || []).filter((n) => n.nodeType === 3).map((n) => n.textContent).join('').trim();
         const info = row.querySelector('.product-info'), strong = info?.querySelector('strong'),
-          owner = String(info?.getAttribute?.('title') || '').match(/ · #(\d+) · /),
+          owner = row.querySelector('.seller[title]')?.getAttribute('title') ||
+            String(info?.getAttribute?.('title') || '').match(/ · #(\d+) · /)?.[1],
           shown = Array.from(row.querySelector('.price')?.children || []).find((n) => n.tagName === 'SPAN'),
           [price, currency] = MarketScore.price(shown?.textContent.trim() || '');
-        return { title: own(strong), owner: owner ? owner[1] : '', price, currency };
+        return { title: own(strong), owner: owner || '', price, currency };
       }
       // A price as the client shows it since 2026-11-30: money as "12金 3银 4铜" (1 金 = 100 银 = 10000 铜, the server's
       // unit; zero parts are left out) and 元宝 as "1,100 元宝". Returns [price, currency], or [-1, 0] for other text.
@@ -1149,7 +1169,7 @@ import { TLRuntime } from '../core/runtime.mjs';
         const tipSet = prefs.market.tipSet && state?.equipSets?.length;
         const scanTips = tips.length && (tipScore || tipBound || tipSet),
           scoreProfiles = profiles.length && state && tipScore,
-          instances = scanTips || scoreProfiles ? Array.from(this.controller.bridge.components()) : [],
+          instances = scanTips || scoreProfiles || grids.length ? Array.from(this.controller.bridge.components()) : [],
           profileInstances = instances.filter((vm) => vm.type?.__name === 'CharacterProfile' && vm.props?.modelValue),
           entries = this.controller.bridge.cache?.viewedPlayers;
         if (tips.length && !tipSet)
@@ -1178,7 +1198,7 @@ import { TLRuntime } from '../core/runtime.mjs';
         }
         if (scoreProfiles) for (const el of profiles) this.drawProfile(el, profileInstances, state, entries, prefs);
         if (cards.length) this.scanMarket(Array.from(cards), prefs.market?.showScore !== false ? state : null, prefs);
-        if (grids.length) this.scanBag(grids, state, prefs, getCollection);
+        if (grids.length) this.scanBag(grids, state, prefs, getCollection, renderedItems(instances));
       }
       // White "ID:<id>" in the bottom right corner of a character window, because 商会 trades name buyers by role id
       // and the game shows none. A viewed window (class character-window-center) takes the id of its own component.
@@ -1306,12 +1326,12 @@ import { TLRuntime } from '../core/runtime.mjs';
         style.textContent = `
 .tl-bag-set{position:absolute;top:0;left:0;padding:0 2px;font:bold 9px/12px sans-serif;pointer-events:none;background:#121821dc;color:#ddd;z-index:1}
 .tl-bag-set.tl-bag-complete{color:#f0d684}
-.tl-bag-bar,.tl-bag-sets{position:absolute;top:40px;background:#121821f5;color:#f0d684;border:1px solid #5a4d38;border-radius:4px;box-sizing:border-box;z-index:5;font:12px/1.5 sans-serif}
+.tl-bag-bar,.tl-bag-sets{position:absolute;top:40px;background:#1e1813 url('/appearance/v1/ui/window-background.png');color:#f0d684;border:1px solid #806238;box-sizing:border-box;z-index:5;font:12px/1.5 sans-serif}
 .tl-bag-bar{right:100%;margin-right:4px;display:flex;flex-direction:column;gap:2px;padding:2px}
 .tl-bag-bar.tl-bag-right{left:100%;right:auto;margin:0 0 0 4px}
 .tl-bag-sets{right:calc(100% + 36px);width:250px;max-height:420px;overflow:auto;padding:6px}
 .tl-bag-sets.tl-bag-right{right:auto;left:calc(100% + 36px)}
-.tl-bag-bar button,.tl-bag-sets button{color:inherit;background:#202733;border:1px solid #5a4d38;border-radius:3px;cursor:pointer}
+.tl-bag-bar button,.tl-bag-sets button{color:inherit;background:#2a2118;border:1px solid #665030;border-radius:2px;cursor:pointer}
 .tl-bag-bar button{width:22px;height:22px;padding:0;font-size:12px}
 .tl-bag-bar button[aria-pressed=true],.tl-bag-sets button[aria-pressed=true]{background:#4b4029;border-color:#f0d684}
 .tl-bag-separator{border-top:1px solid #5a4d38}
@@ -1500,11 +1520,15 @@ import { TLRuntime } from '../core/runtime.mjs';
         }
         return tab ? tab.textContent.trim() : null;
       }
-      // The inventory grid renders unequipped equipment in filtered store order.
-      bagList(grid, state, frame, tab = this.bagTab(grid, frame)) {
+      bagList(grid, state, frame, tab = this.bagTab(grid, frame), rendered) {
         if (!state || tab !== '装备') return null;
         const slots = Array.from(grid.children).filter((n) => n.classList?.contains('grid-slot'));
         if (!slots.length) return null;
+        if (grid.classList.contains('is-editing-order')) return null;
+        if (rendered && (slots.some(slot => rendered.has(slot)) || grid.closest('.inventory-window')?.querySelector('.bag-filters'))) {
+          const items = slots.map(slot => raw(rendered.get(slot)));
+          return { slots, items };
+        }
         const warehouse = grid.classList.contains('warehouse-grid'),
           bound = warehouse ? 'all' : grid.closest?.('.inventory-window')?.querySelector(BAG_BOUND_SELECT)?.value,
           items = P.array(warehouse ? state.warehouseEquips : state.equipments)
@@ -1529,12 +1553,12 @@ import { TLRuntime } from '../core/runtime.mjs';
           gain: MarketScore.gain(entry, prefs.market.bagScoreType, view),
         });
       }
-      scanBag(grids, state, prefs, getCollection = () => this.inventoryCollection(state)) {
+      scanBag(grids, state, prefs, getCollection = () => this.inventoryCollection(state), rendered) {
         const scoring = prefs.market.bagScore !== false;
         const filter = this.bagFilter ||= { slot: 0, setId: 0, upgrade: false, bound: '' };
         if (!scoring) filter.upgrade = false;
         const view = state && scoring ? MarketScore.prepare(this, state, prefs) : null;
-        for (const grid of grids) this.scanBagGrid(grid, state, prefs, view, getCollection);
+        for (const grid of grids) this.scanBagGrid(grid, state, prefs, view, getCollection, rendered);
       }
       watchBagGrid(grid, frame, host) {
         if (!frame) {
@@ -1549,15 +1573,15 @@ import { TLRuntime } from '../core/runtime.mjs';
         grid._tlBagObserver.observe(frame.closest('.inventory-window, .warehouse-window') || frame,
           { subtree: true, attributes: true, attributeFilter: ['class', 'style', 'aria-pressed'] });
       }
-      scanBagGrid(grid, state, prefs, view, getCollection) {
+      scanBagGrid(grid, state, prefs, view, getCollection, rendered) {
         const { bagFilter, setTag } = prefs.market, filter = this.bagFilter;
         const frame = grid.closest?.('.game-window-shell__frame'), tab = this.bagTab(grid, frame);
         // The frame clips its children (overflow: hidden); the strip and the list hang outside it, on the shell.
         const host = frame?.closest?.('.game-window-shell') || frame;
         const stackTab = grid.classList.contains('warehouse-grid') && (tab === '道具' || tab === '材料');
-        const list = this.bagList(grid, state, frame, tab);
+        const list = this.bagList(grid, state, frame, tab, rendered);
         const slots = list?.slots || Array.from(grid.children).filter(node => node.classList?.contains('grid-slot'));
-        const data = state && ((bagFilter && host && tab === '装备') || (setTag && list)) ? getCollection() : null;
+        const data = state && list && (bagFilter && host || setTag) ? getCollection() : null;
         const stacks = stackTab && bagFilter && state && filter.bound ? this.warehouseStackList(slots, state, tab) : null;
         this.watchBagGrid(grid, bagFilter || setTag ? frame : null, host);
         if (bagFilter && host && (data || stackTab)) this.drawBagBar(host, data, prefs.market.bagScore !== false);
@@ -1673,6 +1697,9 @@ import { TLRuntime } from '../core/runtime.mjs';
         const win = target?.closest?.('.inventory-window, .warehouse-window');
         return win?.matches('.inventory-window') ? win : null;
       }
+      canDeposit(grid = this.doc.querySelector('.inventory-window .inventory-grid')) {
+        return !!grid && !grid.matches(BLOCKED_DEPOSIT_MODES) && !this.bridge.stores().get('shop')?.batchSellMode;
+      }
       toast(message, level) {
         this.bridge.stores().get('ui')?.showMessage(message, level);
       }
@@ -1683,13 +1710,18 @@ import { TLRuntime } from '../core/runtime.mjs';
         // Only a deposit run is waited for: sorting during a sale or withdrawal could put items straight back.
         if (this.sorting || (this.runKind && this.runKind !== 'deposit') || !this.controller.prefs.convenience.sortDeposit) return;
         const button = event.target?.closest?.('.btn-sort-bag, .btn-sort-bag-small');
-        if (!this.bagWindow(button) || !this.open()) return;
+        if (!this.bagWindow(button) || button.disabled || !this.open()) return;
         this.sorting = true;
         try {
-          // The game's click handler sorts the character store before the plan is built.
           await this.delay(0);
+          const until = Date.now() + 10000;
+          while (button.disabled && button.isConnected && Date.now() < until) await this.delay(100);
+          if (!button.isConnected || button.disabled || !this.open()) return;
           if (this.run) await this.run;
           const character = this.bridge.character();
+          const category = { '装备': 'equip', '道具': 'prop', '材料': 'mat' }[
+            this.bagWindow(button)?.querySelector(ACTIVE_TAB)?.textContent.trim()];
+          if (P.parse(character?.role?.settings, {})?.inventoryOrder?.[category]) return;
           const plan = P.sortDepositPlan(character?.bagItems, character?.warehouseItems);
           let count = 0;
           for (const entry of plan) {
@@ -1697,7 +1729,7 @@ import { TLRuntime } from '../core/runtime.mjs';
             if (result === null) return;
             if (result) count++;
           }
-          if (!count || !this.open()) return;
+          if (!count || !this.open() || !this.canDeposit()) return;
           this.bridge.character()?.sortBagNow?.();
           this.toast('已存入仓库 ' + count + ' 种物品', 'success');
         } finally { this.sorting = false; }
@@ -1708,8 +1740,13 @@ import { TLRuntime } from '../core/runtime.mjs';
         // The game marks every cell without a quality as empty-slot, which includes all items and materials:
         // a filled cell is one that holds an icon.
         const filled = (node) => !!node.querySelector('.v-img, img');
-        if (!win || !grid?.matches('.inventory-grid') || !filled(cell)) return null;
+        if (!win || !grid?.matches('.inventory-grid') || !filled(cell) || !this.canDeposit(grid)) return null;
         const tab = win.querySelector(ACTIVE_TAB)?.textContent.trim();
+        if (win.querySelector('.bag-filters')) {
+          const item = renderedItems(this.bridge.components()).get(cell);
+          return item && P.bagTabItems(tab, this.bridge.character()).find(entry =>
+            String(instanceId(entry)) === String(instanceId(item))) || null;
+        }
         const bound = win.querySelector(BAG_BOUND_SELECT)?.value || 'all';
         const cells = Array.from(grid.children).filter(node => node.matches('.grid-slot'));
         const character = this.bridge.character(), count = P.bagTabItems(tab, character, bound).length;
@@ -1727,6 +1764,8 @@ import { TLRuntime } from '../core/runtime.mjs';
         const tab = this.warehouseTab(grid), character = this.bridge.character();
         const list = tab === '装备' ? P.array(character?.warehouseEquips).filter(e => e?.equipTmpl) :
           P.warehouseTabItems(tab, character);
+        const rendered = renderedItems(this.bridge.components()).get(cell);
+        if (rendered) return list.find(item => String(instanceId(item)) === String(instanceId(rendered)));
         const cells = Array.from(grid.children).filter(node => node.matches('div.grid-slot'));
         if (cells.filter(node => node.querySelector('.v-img')).length !== Math.min(P.WAREHOUSE_CAPACITY, list.length)) return;
         const index = cells.indexOf(cell);
@@ -1751,7 +1790,7 @@ import { TLRuntime } from '../core/runtime.mjs';
         if (item?.id == null || (stack && !(item.count >= 1))) return;
         event.preventDefault();
         event.stopPropagation();
-        this.queue.push(item.id);
+        this.queue.push(instanceId(item));
         if (!this.run) this.run = this.drain(kind);
         await this.run;
       }
@@ -1797,7 +1836,8 @@ import { TLRuntime } from '../core/runtime.mjs';
       async moveStack(type, list, field, id, timeout) {
         if (this.busy(type) && !await this.waitReady(type, timeout)) return null;
         if (!this.open() || !this.bridge.connected) return null;
-        const stack = this.bridge.character()?.[list]?.find(item => item?.id === id);
+        if (type === 'WAREHOUSE_DEPOSIT' && !this.canDeposit()) return null;
+        const stack = this.bridge.character()?.[list]?.find(item => instanceId(item) === id);
         if (!(stack?.count >= 1)) return false;
         const packet = await this.send(type, { [field]: id, count: stack.count });
         if (!this.open() || packet === false) return null;
@@ -1820,7 +1860,7 @@ import { TLRuntime } from '../core/runtime.mjs';
       withdrawnItem(equip, oldIds) {
         const templateId = e => e.tmplId || e.equipTmpl?.id;
         if (!templateId(equip)) return;
-        const candidates = this.bagEquipment().filter(e => !oldIds.has(e.id) && templateId(e) === templateId(equip));
+        const candidates = this.bagEquipment().filter(e => !oldIds.has(instanceId(e)) && templateId(e) === templateId(equip));
         if (candidates.length === 1) return candidates[0];
         const matches = candidates.filter(e => e.enhanceLevel === equip.enhanceLevel && e.quality === equip.quality &&
           JSON.stringify(e.extraStats) === JSON.stringify(equip.extraStats));
@@ -1833,7 +1873,9 @@ import { TLRuntime } from '../core/runtime.mjs';
           gearProfile: this.controller.gearProfile };
         if (equip.gemSlots && equip.gemSlots !== '[]' && equip.gemSlots.length > 2) reasons.push('带宝石');
         if (equip.enhanceLevel > 0) reasons.push('强化 +' + equip.enhanceLevel);
-        if (P.smeltProtected(equip, state) === '神器') reasons.push('神器');
+        const protection = P.specialEquipment(equip);
+        if (protection) reasons.push(protection);
+        else if (P.smeltProtected(equip, state) === '神器') reasons.push('神器');
         const profile = P.loadoutProtection(state).get(Number(equip.id));
         if (profile) reasons.push(profile);
         if (!reasons.length) return true;
@@ -1868,7 +1910,7 @@ import { TLRuntime } from '../core/runtime.mjs';
         const timeout = '仓库操作没有回应，已停止', withdraw = 'WAREHOUSE_WITHDRAW';
         this.pause(5000);
         if (!this.saleActive()) return null;
-        const lookup = () => this.bridge.character()?.warehouseEquips?.find(e => e?.id === id);
+        const lookup = () => this.bridge.character()?.warehouseEquips?.find(e => instanceId(e) === id);
         const equip = lookup();
         if (!equip?.equipTmpl) return false;
         if (this.refuseLocked(equip)) return false;
@@ -1882,18 +1924,18 @@ import { TLRuntime } from '../core/runtime.mjs';
         const current = lookup();
         if (!current) return false;
         if (this.refuseLocked(current)) return false;
-        const oldIds = new Set(this.bagEquipment().map(e => e.id));
+        const oldIds = new Set(this.bagEquipment().map(instanceId));
         const packet = await this.send(withdraw, { roleEquipId: id });
         if (!this.saleActive() || packet === false) return null;
         if (!packet?.success) return this.stop(packet?.message || timeout);
         const item = this.withdrawnItem(equip, oldIds);
         if (!item) return this.stop('已取出到背包，但没找到这件装备，未出售');
-        return this.sellFromBag(item.id, equip.equipTmpl.name);
+        return this.sellFromBag(instanceId(item), equip.equipTmpl.name);
       }
       async sellFromBag(id, name) {
         if (this.busy('SHOP_SELL') && !await this.waitReady('SHOP_SELL', '仓库操作没有回应，已停止')) return null;
         if (!this.saleActive()) return null;
-        const item = this.bagEquipment().find(e => e.id === id);
+        const item = this.bagEquipment().find(e => instanceId(e) === id);
         if (!item) return false;
         if (this.refuseLocked(item)) return false;
         const money = () => P.num(this.bridge.character()?.role?.money), before = money();
@@ -1935,7 +1977,7 @@ import { TLRuntime } from '../core/runtime.mjs';
         this.doc.addEventListener('keydown', (e) => { if (e.key === 'Escape') this.closePicker(); });
         this.watch = setInterval(() => { this.subscribe(); this.checkPicker(); }, 300);
         this.observer = new MutationObserver(() => this.schedule());
-        this.observer.observe(this.doc.documentElement, { subtree: true, childList: true });
+        this.observer.observe(this.doc.documentElement || this.doc, { subtree: true, childList: true });
         this.scan();
       }
       schedule() {
@@ -1953,7 +1995,7 @@ import { TLRuntime } from '../core/runtime.mjs';
       }
       insert(root) {
         const header = root.querySelector('div.game-header > div.d-flex.align-center') || root.closest('[class*="window"]')?.querySelector('div.game-header > div.d-flex.align-center') ||
-          root.querySelector('nav.workshop-tabs');
+          root.querySelector('nav.workshop-tabs, .service-tabs[aria-label="珍兽服务"]');
         if (!header || header.querySelector('[data-tl-fill]')) return;
         const button = this.doc.createElement('button');
         button.type = 'button';

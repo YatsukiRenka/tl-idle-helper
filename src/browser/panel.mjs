@@ -26,7 +26,7 @@ import { TLUpdates } from './updates.mjs';
       cur[ks.at(-1)] = value;
     };
     const HELP = {
-      gearAdvice: '提升指实战评分的变化（输出 × 生存^权重），怪物和生存权重同评分设置。四件神器基础属性相同（外攻、内攻 543），只差技能。燕侯每条词条在数值范围内随机，范围按 54 件实物估计。“洗炼期望”是把这一条洗成其他词条（不会与另外四条重复）后的平均变化，正数才值得洗；只看已穿戴的燕侯装备。',
+      gearAdvice: '提升指实战评分的变化（输出 × 生存^权重），怪物和生存权重同评分设置。神器建议只比较技能收益，换装还需考虑基础属性。燕侯每条词条在数值范围内随机，范围按 54 件实物估计。“洗炼期望”是把这一条洗成其他词条（不会与另外四条重复）后的平均变化，正数才值得洗；只看已穿戴的燕侯装备。',
       budgetStatus: "默认保留强化、镶宝、星级、鉴定装备和套装部件；自动回收品质1的普通装备。宝石默认目标3级，强化默认目标+3。",
       activities: "珍珑需15级，伪宋军与熊林需30级。令牌、每日次数会结合游戏返回的资格数据核对。",
       arena: "比武 30 级开放。挑战和领奖需要回洛阳找比武校尉，会中断挂机。点赞不中断。每天 0 点（东八区）结算前的这段时间，托管回洛阳驻守并连续挑战：榜单每 30 秒刷新一次，不受每日挑战次数上限限制，期间不进副本。输给某位玩家后，自身战力比当时高 3% 之前不再挑战他，跨天有效。",
@@ -37,7 +37,7 @@ import { TLUpdates } from './updates.mjs';
       pets: "孵蛋、出战、喂养、领取、放生都要先停止战斗（不用回城）；鉴定要回苏州找云飘飘。孵蛋筛选只放生脚本自己刚孵出的、1 级、未锁定、未出战、资质均值低于设定值的普通宝宝。珍兽栏满了（含繁殖预留位）时跳过孵蛋和繁殖领取，其他照常托管；栏位空出或过 1 小时后再试。「自动放生」按所选条件放生，出战中和繁殖中的不放。放生不可恢复。",
       fill: "宝石、铁匠、裁缝窗口和云飘飘珍兽面板的标题栏出现“一键放入”：按当前功能页把最合适的装备、宝石、符和材料放进槽位，执行仍需自己点。镶嵌、打孔、合成、摘除、雕琢成功后，自动从背包补回刚用掉的同种符、打孔材料和宝石（合成、雕琢），直到用完。",
       sellAppraised: "不勾选时，资质不是外攻、内攻双完美（都高于 1500）的已鉴定武器按其余规则出售；品质上限、强化、套装等保护照常生效。",
-      sell: "穿戴、强化、镶宝和星级装备始终保留。材料仅按填写的模板ID处理。",
+      sell: "穿戴、强化、镶宝、星级、秦武、66 级神器、带门派特效或已萃取的装备始终保留。材料仅按填写的模板ID处理，萃取符不自动出售。",
       trade: '查询商会（搜索商品、看自己的交易和可上架物品）不用停止战斗，也不用打开商会窗口。上架、购买、领取、下架要先停止战斗：只在城里或普通野外挂机图上短暂停一下，办完继续打；珍珑棋局、熊林、伪宋军领地、无相浮屠、新三环、宵小入侵和比武时不交易，结束后再办。只在托管运行时工作。卖出的钱和买到的物品自动领取。',
       tradeSell: '只上架未绑定的道具和材料，每单只用背包里的一组。关闭最大个数时，攒够一单才上架；开启后，扣掉保留数量，达到每单最少个数才上架，最多卖到每单最大个数。从仓库取出时也要够每单最少个数。按物品单价时，整单价向上取整。大类（宝石、棉布、秘银、残页、技能书）必须指定角色ID或玩家名称（二选一，名称要填完整），用于大小号之间转移资源。72 小时没卖掉的自动下架、领回后重新上架。商会收税：金币 5%，元宝 1%，由卖家付。',
       tradeWarehouse: '商会只能上架背包里的物品；开启后，仓库里符合上架规则的未绑定物品会自动取出到背包再上架（战斗中取出，不用停战）',
@@ -67,7 +67,8 @@ import { TLUpdates } from './updates.mjs';
       updates: "自动检查：打开或刷新页面时一次，之后每小时一次；手动检查间隔至少 60 秒。",
       updatesDaily: "自动检查：每天一次；手动检查间隔至少 60 秒。",
     };
-    const CSS = `:host([data-theme="dark"]){--bg:#202020;--surface:#2b2b2b;--surface-alt:#1c1c1c;--control:#2f2f2f;--stroke:#3d3d3d;--stroke-strong:#9d9d9d;--divider:#353535;--text:#ffffff;--text-strong:#ffffff;--text-2:#c8c8c8;--text-3:#9a9a9a;--accent:#e2bd6b;--accent-hover:#edcd85;--on-accent:#2b2100;--accent-text:#e9c97e;--accent-soft:rgba(226,189,107,.14);--ok:#6ccb5f;--warn:#ffb454;--err:#ff99a4;--hover:rgba(255,255,255,.06);--pressed:rgba(255,255,255,.035);--shadow:0 16px 40px rgba(0,0,0,.42);color-scheme:dark}
+    const themes = { game: ['端游', 'light'], light: ['浅色', 'dark'], dark: ['深色', 'game'] };
+    const CSS = `:host([data-theme="dark"]),:host([data-theme="game"]){--bg:#202020;--surface:#2b2b2b;--surface-alt:#1c1c1c;--control:#2f2f2f;--stroke:#3d3d3d;--stroke-strong:#9d9d9d;--divider:#353535;--text:#ffffff;--text-strong:#ffffff;--text-2:#c8c8c8;--text-3:#9a9a9a;--accent:#e2bd6b;--accent-hover:#edcd85;--on-accent:#2b2100;--accent-text:#e9c97e;--accent-soft:rgba(226,189,107,.14);--ok:#6ccb5f;--warn:#ffb454;--err:#ff99a4;--hover:rgba(255,255,255,.06);--pressed:rgba(255,255,255,.035);--shadow:0 16px 40px rgba(0,0,0,.42);color-scheme:dark}
 .hud.compact,:host([data-theme="light"]){--bg:#f3f3f3;--surface:#ffffff;--surface-alt:#ebebeb;--control:#ffffff;--stroke:#d6d6d6;--stroke-strong:#868686;--divider:#e6e6e6;--text:#1a1a1a;--text-strong:#000000;--text-2:#5a5a5a;--text-3:#767676;--accent:#c99a1c;--accent-hover:#b98a12;--on-accent:#1f1700;--accent-text:#7d5800;--accent-soft:rgba(201,154,28,.16);--ok:#0f7b0f;--warn:#9a5b00;--err:#c42b1c;--hover:rgba(0,0,0,.045);--pressed:rgba(0,0,0,.025);--shadow:0 16px 40px rgba(0,0,0,.16);color-scheme:light}
 :host{all:initial;font-family:"Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI","Microsoft YaHei",sans-serif;color:var(--text);font-size:13px;line-height:1.5;font-variant-numeric:tabular-nums}
 *{box-sizing:border-box}[hidden]{display:none!important}
@@ -132,6 +133,53 @@ textarea{width:100%;background:var(--control);border:1px solid var(--stroke);bor
 @media(max-width:819px){.main{display:flex;flex-direction:column}.side{flex:none}.content{flex:1}.page-tabs{flex-direction:row;overflow-x:auto}.group-heading{white-space:nowrap;align-self:center}.page-tabs button{max-width:none}}
 .hud.compact{left:auto!important;right:12px!important;top:12px!important;height:32px;gap:1px;padding:0 3px;cursor:default;box-shadow:0 1px 4px var(--divider)}
 .hud.compact>:not(.icon-button){display:none!important}.hud.compact .icon-button{color:var(--text-2)}
+:host([data-theme="game"]){
+  --bg:#201b16;--surface:#29221b;--surface-alt:#191511;--control:#16120f;--stroke:#685336;--stroke-strong:#b69a69;
+  --text:#f2e4c8;--text-strong:#f9d890;--text-2:#d7c5a3;--text-3:#b7a68b;--divider:#513f2b;--accent:#ebc278;
+  --accent-text:#ffdc88;--hover:#edc4701c;--pressed:#edc4702e;font-family:"Microsoft YaHei",sans-serif;
+}
+:host([data-theme="game"]) .shell{
+  border:0;border-radius:0;padding:8px 8px 25px 10px;background:
+    url('/appearance/v1/ui/CommonMainFrame3_LT.png') top left no-repeat,
+    url('/appearance/v1/ui/CommonMainFrame3_RT.png') top right no-repeat,
+    url('/appearance/v1/ui/CommonMainFrame3_LB.png') bottom left no-repeat,
+    url('/appearance/v1/ui/CommonMainFrame3_RB.png') bottom right no-repeat,
+    url('/appearance/v1/ui/CommonMainFrame3_T.png') 111px 0 / calc(100% - 139px) 33px no-repeat,
+    url('/appearance/v1/ui/CommonMainFrame3_B.png') 20px bottom / calc(100% - 30px) 26px no-repeat,
+    url('/appearance/v1/ui/CommonMainFrame3_L.png') 0 40px / 10px calc(100% - 70px) no-repeat,
+    url('/appearance/v1/ui/CommonMainFrame3_R.png') right 34px / 6px calc(100% - 70px) no-repeat,
+    var(--bg) url('/appearance/v1/ui/window-background.png');
+}
+:host([data-theme="game"]) .head{height:28px;padding:0 0 0 99px;border:0;gap:5px;color:#ffebae;text-shadow:1px 1px 2px #000}
+:host([data-theme="game"]) .head-title{flex-wrap:nowrap;white-space:nowrap}
+:host([data-theme="game"]) .head strong{font-family:SimSun,serif;font-size:16px;letter-spacing:2px}
+:host([data-theme="game"]) .head .version{padding:0;font-size:11px;opacity:.85}
+.head .theme{height:23px;font-size:12px;padding:0 5px;white-space:nowrap}
+:host([data-theme="game"]) .head [data-action=close]{background:url('/appearance/v1/ui/BtnClose_Normal.png') center no-repeat;text-shadow:0 1px #17100c;color:#ffedbe;font-size:11px;width:20px}
+:host([data-theme="game"]) .main{background:#130f0bcc;border:1px solid var(--stroke)}
+:host([data-theme="game"]) :is(.summary,.plan,.info-bar,.group,.control-input,.control-select,.update-dialog){border-radius:1px}
+:host([data-theme="game"]) :is(.group-heading,.page-title,.group>summary){color:var(--text-strong)}
+:host([data-theme="game"]) .page-tabs{gap:1px}
+:host([data-theme="game"]) .group-heading{border:solid transparent;border-width:0 10px;border-image:url('/appearance/v1/ui/services/heading.png') 0 10 fill stretch;background:linear-gradient(90deg,#73512244,#31211277);text-align:center;text-shadow:1px 1px #000}
+:host([data-theme="game"]) .page-tabs button{padding-inline:22px}
+:host([data-theme="game"]) .page-tabs button.active{background:linear-gradient(90deg,#86582a99,#4d381e88);color:#ffdf87;border-radius:0}
+:host([data-theme="game"]) .page-tabs button.active::before{inset:10px auto auto 8px;width:7px;height:7px;border-radius:0;transform:rotate(45deg)}
+:host([data-theme="game"]) .hud:not(.compact){border:5px solid #81683d;border-image:url('/appearance/v1/ui/services/lace.png') 5 stretch;background:var(--bg) url('/appearance/v1/ui/window-background.png');border-radius:0;padding:0 4px 0 8px}
+:host([data-theme="game"]) .hud:not(.compact) .icon-button{color:var(--accent-text);background:#17120caa;border-color:var(--stroke)}
+:host([data-theme="game"]) .btn{background:#49321c;border:solid #997947;border-width:4px 10px;border-image:url('/appearance/v1/ui/button-Normal.png') 4 10 fill stretch;border-radius:0;color:#fff0c4;text-shadow:1px 1px #15100b}
+:host([data-theme="game"]) .btn:is(:hover,.primary,[data-action=save]){border-image-source:url('/appearance/v1/ui/button-Hover.png')}
+:host([data-theme="game"]) .btn:active{border-image-source:url('/appearance/v1/ui/button-Pushed.png')}
+:host([data-theme="game"]) .btn.warn{color:#ffb197}
+.hud:not(.compact){top:54px}
+.shell:not([hidden]){z-index:2}
+@media(max-width:480px){
+  .hud:not(.compact){top:84px;gap:3px}.hud-income,.income-sep{display:none}
+  :host([data-theme="game"]) .head .version{display:none}
+  :host([data-theme="game"]) .head strong{font-size:13px;letter-spacing:0}
+  :host([data-theme="game"]) .head{padding-left:min(99px,23vw)}
+  :host([data-theme="game"]) .page-tabs button{padding-inline:14px}
+  :host([data-theme="game"]) .page-tabs button.active::before{left:3px}
+}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}`;
     const disguiseSession = 'tl-autopilot-v1:disguise';
     const disguiseTitles = { baidu: '百度一下，你就知道', google: 'Google', blank: '新标签页' };
@@ -421,15 +469,15 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         });
         document.documentElement.appendChild(this.host);
         this.root = this.host.attachShadow({ mode: 'open' });
-        const light = this.uiState().theme === 'light';
         const icon = (action, glyph, label) => `<button type="button" class="icon-button" data-action="${action}" aria-label="${label}" title="${label}">${glyph}</button>`;
         this.root.innerHTML = `<style>${CSS}</style><div class="hud"><span class="dot"></span><span class="hud-reason" role="button" tabindex="0"></span><button type="button" class="chip hud-update" data-action="showUpdates" hidden></button><span class="sep income-sep" hidden></span><span class="hud-income" hidden></span><span class="sep"></span>${icon('toggleRun','▶','开始托管')}${icon('stopBattle','■','停止战斗')}${icon('toggleDisguise','◐','开启伪装')}${icon('settingsWindow','⚙','打开设置')}</div>
-          <section class="shell" role="dialog" tabindex="-1" aria-label="TL挂机助手设置" hidden><header class="head"><div class="head-title"><strong>TL挂机助手</strong><button type="button" class="version" data-action="showUpdates" disabled>v2.3.5</button></div><button type="button" class="icon-button" data-action="theme" aria-label="切换浅色 / 深色主题" title="${light ? '切换深色主题' : '切换浅色主题'}">${light ? '☀' : '☾'}</button>${icon('close','✕','关闭设置')}</header>
+          <section class="shell" role="dialog" tabindex="-1" aria-label="TL挂机助手设置" hidden><header class="head"><div class="head-title"><strong>TL挂机助手</strong><button type="button" class="version" data-action="showUpdates" disabled>v2.3.7</button></div><button type="button" class="text-button theme" data-action="theme"></button>${icon('close','✕','关闭设置')}</header>
           <div class="main"><aside class="side"><div class="search-box"><input class="search control-input" aria-label="搜索设置" placeholder="搜索设置…">${icon('clearSearch','✕','清除搜索')}</div>${this.navigationHTML()}</aside><div class="content"><header class="page-header"><strong class="page-title"></strong><span class="dirty"></span></header><div class="body"></div><footer class="footer"><button type="button" class="btn subtle" data-action="revert" hidden>撤销</button><button type="button" class="btn" data-action="save">保存策略</button></footer></div></div></section>`;
         this.hud = this.root.querySelector('.hud');
         if (this.cover) this.hud.classList.toggle('compact', true);
         this.paintDisguiseButton();
         this.shell = this.root.querySelector('.shell');
+        this.paintTheme();
         this.root.addEventListener('pointerdown', (event) => {
           if (event.target.closest('.shell') !== this.shell) return;
           const control = event.target.closest('button,input,textarea,select,summary,a[href],[tabindex],[contenteditable]');
@@ -440,6 +488,9 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         this.clearSearch.hidden = true;
         this.bindDrag('hud', this.hud, this.hud);
         this.bindDrag('window', this.shell, this.root.querySelector('.head'));
+        window.addEventListener('resize', () => {
+          if (this.windowOpen) this.revealPage();
+        });
         this.tooltip = document.createElement('div');
         this.tooltip.id = 'tl-panel-tooltip';
         this.tooltip.className = 'tooltip';
@@ -482,11 +533,10 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
           if (action === 'tryDisguise') { this.toggleDisguise(this.pending.disguise); return; }
           if (action === 'toggleDisguise') { this.toggleDisguise(); return; }
           if (action === 'theme') {
-            const state = this.uiState(), light = state.theme !== 'light';
-            state.theme = light ? 'light' : 'dark';
-            this.host.setAttribute('data-theme', state.theme);
-            b.textContent = light ? '☀' : '☾';
-            b.title = light ? '切换深色主题' : '切换浅色主题';
+            const state = this.uiState();
+            state.theme = themes[state.theme][1];
+            this.paintTheme();
+            this.place('window', this.shell);
             this.savePanelState();
             return;
           }
@@ -820,12 +870,20 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         this.bodyDirty = true;
         this.controller.paint();
       }
+      paintTheme() {
+        const theme = this.uiState().theme, [label, next] = themes[theme];
+        this.host.setAttribute('data-theme', theme);
+        const button = this.root.querySelector('[data-action="theme"]');
+        button.textContent = label + ' ◇';
+        button.title = `切换到${themes[next][0]}主题`;
+        button.setAttribute('aria-label', `当前${label}主题，${button.title}`);
+      }
       loadPanelState() {
         let saved;
         try { saved = JSON.parse(localStorage.getItem(PANEL_KEY)); } catch {}
         const pages = groups.flatMap(([, , items]) => items.map(([id]) => id));
         this.panelState = { page: pages.includes(saved?.page) ? saved.page : 'status', last: {}, sections: {},
-          theme: saved?.theme === 'dark' ? 'dark' : 'light',
+          theme: Object.hasOwn(themes, saved?.theme) ? saved.theme : 'game',
           includeLogs: saved?.includeLogs === true,
           range: ['recent', 'previous', 'today', 'day24'].includes(saved?.range) ? saved.range : 'recent',
           metric: ['exp', 'net', 'kills'].includes(saved?.metric) ? saved.metric : 'exp' };
@@ -868,10 +926,19 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
           `<strong class="group-heading" data-group="${group}">${name}</strong>` + items.map(([id, title]) =>
             `<button type="button" role="tab" data-tab="${id}" aria-selected="false" tabindex="-1">${title}</button>`).join('')).join('') + '</nav>';
       }
+      revealPage() {
+        const nav = this.root.querySelector('.page-tabs');
+        const horizontal = getComputedStyle(nav).flexDirection === 'row';
+        nav.setAttribute('aria-orientation', horizontal ? 'horizontal' : 'vertical');
+        nav.querySelector(`[data-tab="${this.section}"]`)?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      }
       paintNavigation() {
         this.root.querySelectorAll('[data-tab]').forEach((button) => {
           const active = button.dataset.tab === this.section;
-          if (button.classList.contains('active') !== active) button.classList.toggle('active', active);
+          if (button.classList.contains('active') !== active) {
+            button.classList.toggle('active', active);
+            if (active) this.revealPage();
+          }
           if (button.getAttribute('aria-selected') !== String(active)) button.setAttribute('aria-selected', String(active));
           if (button.tabIndex !== (active ? 0 : -1)) button.tabIndex = active ? 0 : -1;
         });
@@ -2607,11 +2674,11 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
           current && !row.current ? this.advicePercent(versus(row)) : '—',
         ]);
         const named = row => '「' + row.name + '」（' + row.skillName + '）';
-        const verdict = current === best ? '结论：现在用的' + named(best) + '已是最好，不用换' :
-          current ? '结论：换成' + named(best) + '最好，比现在强 ' + this.advicePercent(versus(best)) : '结论：' + named(best) + '最好';
+        const verdict = current === best ? '当前神器技能收益最高' :
+          named(best) + '的技能收益最高' + (current ? '，比当前技能高 ' + this.advicePercent(versus(best)) : '');
         return this.infoBar(verdict, 'ok') +
           this.scoreTableHTML(['神器', '技能', '技能生效时间', '比没技能强', '比现在'], table) +
-          this.infoBar('四件神器属性一样，只差技能');
+          this.infoBar('仅比较技能收益，换装时还需考虑神器的基础属性和词条。');
       }
       affixAdviceHTML(rows) {
         const useless = rows.filter(row => this.advicePercent(row.average) === '0.00%').map(row => row.name);
@@ -2856,7 +2923,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
       paintUpdates(u) {
         const chip = this.versionChip, newer = !!u?.newer;
         if (chip) {
-          const text = newer ? '可更新 v' + u.latestVersion : 'v' + (u?.currentVersion || '2.3.5'),
+          const text = newer ? '可更新 v' + u.latestVersion : 'v' + (u?.currentVersion || '2.3.7'),
             title = newer ? '点击查看更新内容' : '';
           if (chip.textContent !== text) chip.textContent = text;
           if (chip.classList.contains('has-update') !== newer) chip.classList.toggle('has-update', newer);

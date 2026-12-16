@@ -303,7 +303,7 @@ export function itemDetailLines(item, { width = 80 } = {}) {
         lines.push('随机词条', ...statLines('', enhancedRandom, lineWidth).slice(1));
       }
     } else {
-      lines.push(...statLines('随机属性', enhancedRandom, lineWidth));
+      lines.push(...statLines(item.qinwu ? '秦武属性（含强化）' : '随机属性', enhancedRandom, lineWidth));
     }
     lines.push(...appraisalLines(item, lineWidth));
     const gems = parseGemSlots(item);
@@ -325,6 +325,8 @@ export function itemDetailLines(item, { width = 80 } = {}) {
     }
   }
 
+  if (item.sectEffect) lines.push(...wrapDisplay(`门派特效 ${item.sectEffect.description || item.sectEffect.skillName}`, lineWidth));
+  else if (item.sectEffectExtracted) lines.push('门派特效已萃取');
   const price = priceText(item);
   if (price) lines.push(...wrapDisplay(price, lineWidth));
   const description = descriptionText(item.description || item.descTpl || item.desc);
