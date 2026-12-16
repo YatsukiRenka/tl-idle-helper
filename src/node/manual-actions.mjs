@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { TLPolicy } from '../core/policy.mjs';
 import { legacySkillCost, legacySkillCanUpgrade } from './skill-cost.mjs';
 import { levelUpThreshold } from './leveling.mjs';
-import { petActions, petPlan } from './pets.mjs';
+import { petActions, petFromReply, petPlan } from './pets.mjs';
 
 export const MANUAL_COMMAND_TYPES = Object.freeze([
   'COMBAT_START', 'COMBAT_STOP', 'COMBAT_QUEUE_SKILL', 'ENTER_MAP', 'GET_MONSTER_TMPL',
@@ -896,14 +896,12 @@ export class ManualActions {
     while (!job.cancelled && !this.closed) {
       const result = await this.runPlan(plan, 'feedPet', current);
       if (!result.ok) return result;
-      spent += result.data?.spentExp || 0;
-      const pet = this.state.petRoster?.pets.find((item) => String(item.id) === String(args.petId));
+      const { pet, spentExp, remainingExp } = result.data;
+      spent += spentExp;
       if (job.cancelled || this.closed) break;
-      if (!pet || !(pet.level > current.expectedLevel))
-        return { ok: false, message: '等级未提升，已停止连续喂养，请刷新核对经验' };
       if (pet.level >= target) return { ok: true, message: pet.name + ' 已升至 ' + pet.level + ' 级' +
         (spent ? '，使用经验 ' + spent.toLocaleString('zh-CN') : '') };
-      current = { ...current, expectedLevel: pet.level, expectedExp: pet.exp };
+      current = { ...current, expectedLevel: pet.level, expectedExp: pet.exp, remainingExp };
       await new Promise((resolve) => setTimeout(resolve, 280));
       plan = petPlan('feedPet', current, this.state);
       if (!job.cancelled && plan.error) return { ok: false, message: '连续喂养已停止：' + plan.error };
@@ -1107,18 +1105,24 @@ export class ManualActions {
         const data = packet.data;
         const spentExp = Number(data?.spentExp) || 0;
         if (!Array.isArray(data?.state?.pets) || !this.state.petRoster) {
-          this.state.petRoster = null;
           return { ok: false, message: '服务器已回复但缺少珍兽状态，请先刷新核对', data: null };
         }
-        const entry = this.state.petRoster.pets.find((p) => String(p.id) === String(args.petId));
+        const entry = name === 'listPets' ? null : petFromReply(data, plan.payload.petId, this.state.petRoster);
         if ((name === 'appraisePet' && !entry?.appraised) ||
             (name === 'setPetLock' && entry?.locked !== args.locked) ||
             (name === 'setPetActive' && entry?.active !== args.active) ||
-            (name === 'feedPet' && !(entry?.level > args.expectedLevel || entry?.exp > args.expectedExp))) {
+            (name === 'feedPet' && !(entry?.level > args.expectedLevel ||
+              (args.mode === 'max' && entry?.exp > args.expectedExp)))) {
           return { ok: false, message: '未确认珍兽状态变化，请刷新核对后再操作', data: null };
         }
-        if (name === 'feedPet' && spentExp > 0)
-          return { ok: true, message: '已喂养 ' + spentExp.toLocaleString('zh-CN') + ' 经验', data: { spentExp } };
+        if (name === 'feedPet') {
+          const { name: petName, level, exp } = entry;
+          const message = spentExp > 0 ? '已喂养 ' + spentExp.toLocaleString('zh-CN') + ' 经验' : plan.success;
+          if (args.mode !== 'to30') return { ok: true, message, data: { spentExp } };
+          // A pet update may arrive without a refreshed character balance.
+          const remainingExp = data.roleInfo?.role?.currentExp ?? plan.expBefore - (spentExp || plan.levelCost);
+          return { ok: true, message, data: { spentExp, remainingExp, pet: { name: petName, level, exp } } };
+        }
         if (name === 'appraisePet' && entry?.appraised)
           return { ok: true, message: entry.name + ' 鉴定结果：' + entry.quality };
       }

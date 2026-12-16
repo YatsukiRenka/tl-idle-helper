@@ -39,9 +39,11 @@ function setup({ timeout = 500, approve = true } = {}) {
     pets: [pet(), pet('bird', { name: '白鸟', locked: true, level: 62, appraised: true }),
       pet('away', { status: 'BREEDING' })] };
   const sent = [];
+  const firstRequest = Promise.withResolvers();
   const controller = { busy: false, manualUntil: 0, log() {} };
   const connection = { state: 'online', send(type, payload) {
     sent.push({ type, ...payload });
+    firstRequest.resolve(payload);
     if (!approve) return;
     const item = roster.pets.find((e) => e.pet.id === payload.petId)?.pet;
     if (payload.action === 'lock') item.locked = payload.locked;
@@ -61,7 +63,8 @@ function setup({ timeout = 500, approve = true } = {}) {
   refresh();
   const view = () => buildGameView('pets', { state, controller, status: { connection }, manual });
   const args = { roleId: owner, petId: first, expectedLevel: 28, expectedExp: 20, confirmed: true };
-  return { state, role, roster, connection, controller, sent, manual, args, view, refresh, receive };
+  return { state, role, roster, connection, controller, sent, manual, args, view, refresh, receive,
+    firstSent: firstRequest.promise };
 }
 
 test('pet view is a role-scoped snapshot with stats, aptitudes and skills, without unappraised quality', () => {
@@ -115,6 +118,71 @@ test('feeding one, max and to 30 use server levels and the budget shown at confi
   }
 });
 
+for (const [description, reply] of [
+  ['older empty reply after a newer list', { state: { serverTime: 99, pets: [] } }],
+  ['older reply even with a level gain', { state: { serverTime: 99, pets: [pet(first, { level: 29 })] } }],
+  ['another pet in the response', { petId: 'bird', state: { serverTime: 101, pets: [pet(first, { level: 29 })] } }],
+  ['target absent from the roster', { state: { serverTime: 101, pets: [pet('bird', { level: 29 })] } }],
+  ['experience gain without level gain', { state: { serverTime: 101, pets: [pet(first, { exp: 90 })] } }],
+]) {
+  test('continuous feeding stops after one request: ' + description, async () => {
+    const { manual, args, sent, receive, firstSent, view } = setup({ approve: false });
+    const run = manual.execute('feedPet', { ...args, mode: 'to30' });
+    const request = await firstSent;
+    receive({ action: 'list', state: { serverTime: 100, pets: [pet(first, { level: 29, exp: 0 })] } });
+    receive({ action: 'feed', petId: first, requestId: request.requestId, spentExp: 80, ...reply });
+    const result = await run;
+    assert.equal(sent.filter((p) => p.action === 'feed').length, 1);
+    assert.equal(result.ok, false);
+    if (reply.state.serverTime < 100) assert.equal(view().pets[0].level, 29);
+  });
+}
+
+test('an 80-exp level requires the full difference before one or to30 can send', async () => {
+  const { manual, args, sent, role, view } = setup();
+  for (const available of [1, 79]) {
+    role.currentExp = available;
+    for (const mode of ['one', 'to30']) {
+      const result = await manual.execute('feedPet', { ...args, mode });
+      assert.equal(sent.length, 0);
+      assert.equal(result.ok, false);
+      assert.match(result.message, /经验不足/);
+      assert.equal(view().pets[0].disabled[mode === 'one' ? 'feed' : 'to30'], result.message);
+    }
+  }
+  // 'max' is a separate native command and can accept a partial level.
+  assert.equal(view().pets[0].disabled.max, '');
+  role.currentExp = 80;
+  assert((await manual.execute('feedPet', { ...args, mode: 'one' })).ok);
+  assert.equal(sent.length, 1);
+});
+
+test('continuous feeding rechecks the next level cost against the updated balance', async () => {
+  const { manual, args, role, sent, firstSent, receive } = setup({ approve: false });
+  role.currentExp = 180;
+  const run = manual.execute('feedPet', { ...args, mode: 'to30' });
+  const { requestId } = await firstSent;
+  receive({ action: 'feed', requestId, petId: first, spentExp: 80,
+    roleInfo: { role: { ...role, currentExp: 100 } },
+    state: { pets: [{ ...pet(first, { level: 29, exp: 0 }), nextExp: 120 }] } });
+  const result = await run;
+  assert.equal(sent.length, 1);
+  assert.equal(result.ok, false);
+  assert.match(result.message, /经验不足/);
+});
+
+test('a feed receipt must not spend the old balance twice when role info is delayed', async () => {
+  const { manual, args, role, sent, firstSent, receive } = setup({ approve: false });
+  role.currentExp = 150;
+  const run = manual.execute('feedPet', { ...args, mode: 'to30' });
+  const { requestId } = await firstSent;
+  receive({ action: 'feed', requestId, petId: first, spentExp: 80,
+    state: { pets: [pet(first, { level: 29, exp: 0 })] } });
+  const result = await run;
+  assert.equal(sent.length, 1);
+  assert.match(result.message, /经验不足/);
+});
+
 test('unavailable, disconnected, stale or unconfirmed actions never write', async () => {
   const { manual, role, connection, args, roster, sent, refresh } = setup();
   const reject = async (name, patch) => assert.equal((await manual.execute(name, { ...args, ...patch })).ok, false);
@@ -156,9 +224,9 @@ test('appraisal requires the pet keeper and 10 silver and only charges once', as
 });
 
 test('stopping a batch while waiting for the server sends no next level', async () => {
-  const { manual, sent, args, receive, roster } = setup({ approve: false });
+  const { manual, sent, args, receive, roster, firstSent } = setup({ approve: false });
   const run = manual.execute('feedPet', { ...args, mode: 'to30' });
-  await wait(12);
+  await firstSent;
   assert.equal(sent.length, 1);
   assert.equal((await manual.execute('feedPet', { ...args, mode: 'one' })).ok, false);
   assert((await manual.execute('stopPetFeed')).ok);
@@ -170,9 +238,9 @@ test('stopping a batch while waiting for the server sends no next level', async 
 
 test('timeout, no progress and disconnect do not retry an experience spend', async () => {
   for (const mode of ['timeout', 'no progress', 'disconnect']) {
-    const { manual, sent, args, receive, roster } = setup({ approve: false, timeout: 65 });
+    const { manual, sent, args, receive, roster, firstSent } = setup({ approve: false, timeout: 65 });
     const run = manual.execute('feedPet', { ...args, mode: 'to30' });
-    await wait(10);
+    await firstSent;
     assert.equal(sent.length, 1);
     if (mode === 'no progress') receive({ action: 'feed', state: roster, requestId: sent[0].requestId });
     if (mode === 'disconnect') manual.clearPending();
@@ -185,9 +253,9 @@ test('timeout, no progress and disconnect do not retry an experience spend', asy
 
 test('a mismatching confirmation cannot report an appraisal or lock as successful', async () => {
   for (const name of ['appraisePet', 'setPetLock', 'setPetActive']) {
-    const { manual, sent, args, receive, roster } = setup({ approve: false });
+    const { manual, sent, args, receive, roster, firstSent } = setup({ approve: false });
     const pending = manual.execute(name, { ...args, locked: true, active: true });
-    await wait(10);
+    await firstSent;
     receive({ action: sent[0].action, requestId: sent[0].requestId, state: roster, petId: first });
     const result = await pending;
     assert.equal(result.ok, false, name);

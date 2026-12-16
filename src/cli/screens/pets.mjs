@@ -186,7 +186,7 @@ export function PetsScreen({ model = {}, status, columns, rows, onAction, onToas
     { key: 's', label: item?.active ? '收回' : '出战', reason: blocked || item?.disabled.summon,
       run: () => act('setPetActive', { active: !item.active, expectedActiveId: model.activeId }) },
     { key: 'f', label: '升一级', reason: blocked || item?.disabled.feed, run: () => feed('one') },
-    { key: 'm', label: '喂到上限', reason: blocked || item?.disabled.feed, run: () => feed('max') },
+    { key: 'm', label: '喂到上限', reason: blocked || item?.disabled.max, run: () => feed('max') },
     busy ? { key: 't', label: '停止喂养', reason: model.stopping ? '正在停止' : '',
       run: () => onAction({ name: 'stopPetFeed' }) } :
       { key: 't', label: '升到30级', reason: blocked || item?.disabled.to30, run: () => feed('to30') },

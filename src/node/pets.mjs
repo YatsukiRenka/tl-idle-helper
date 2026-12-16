@@ -39,6 +39,19 @@ function petEntry(entry, activeId) {
   };
 }
 
+function olderThanRoster(raw, roster) {
+  const time = number(raw?.serverTime);
+  return time != null && roster?.serverTime != null && time < roster.serverTime;
+}
+
+// An unsolicited list can replace the roster before this command's reply arrives.
+// Use the roster only as a freshness check, never as proof that a write succeeded.
+export function petFromReply(data, petId, roster) {
+  if (olderThanRoster(data.state, roster) || (data.petId != null && !same(data.petId, petId))) return null;
+  const row = data.state.pets.find((item) => item?.pet?.status === 'OWNED' && same(item.pet.id, petId));
+  return row ? petEntry(row, data.state.activePetId) : null;
+}
+
 // Accept the same snapshots for automatic and manual operations. Keep public display fields only.
 export function recordPetRoster(state, packet) {
   const { data } = packet;
@@ -46,13 +59,13 @@ export function recordPetRoster(state, packet) {
   const roleId = state.character.role?.id;
   const from = data?.roleInfo?.role?.id ?? data?.roleId ?? packet.roleId;
   if (roleId == null || (from != null && !same(from, roleId))) return;
+  if (olderThanRoster(raw, state.petRoster)) return;
   if (!Array.isArray(raw?.pets)) {
     if (packet.type === 'PET_RESPONSE' && packet.success &&
         ['feed', 'lock', 'summon', 'appraise'].includes(data?.action)) state.petRoster = null;
     return;
   }
   const serverTime = number(raw.serverTime);
-  if (serverTime && state.petRoster?.serverTime > serverTime) return;
   const owned = raw.pets.filter((row) => row?.pet?.status === 'OWNED' && row.pet.id != null && row.pet.id !== '');
   state.petRoster = {
     roleId, serverTime, activeId: raw.activePetId ?? null, capacity: number(raw.capacity),
@@ -74,12 +87,15 @@ function ownerInfo(state) {
 }
 
 function disabledActions(owner, pet) {
-  const feed = !pet.nextExp ? '已达本期等级上限' :
+  const max = !pet.nextExp ? '已达本期等级上限' :
     !pet.level || pet.level >= owner.ownerLevel ? '已达人物等级上限' :
     !owner.ownerExp || owner.ownerExp < 0 ? '人物经验不足' : '';
+  const cost = pet.nextExp - pet.exp;
+  const feed = max || (pet.exp == null || pet.exp < 0 || cost <= 0 ? '珍兽经验数据异常，请刷新' :
+    owner.ownerExp < cost ? '人物经验不足，升一级需要 ' + cost.toLocaleString('zh-CN') + ' 经验' : '');
   return {
     summon: !pet.active && owner.ownerLevel < pet.minimumLevel ? '人物达到 ' + pet.minimumLevel + ' 级可出战' : '',
-    feed, to30: pet.level >= 30 ? '珍兽已达到 30 级' : feed,
+    max, feed, to30: pet.level >= 30 ? '珍兽已达到 30 级' : feed,
     appraise: pet.appraised ? '已经鉴定过品质' : !owner.keeper?.here ? '请先前往苏州找云飘飘' :
       owner.money < appraisalFee ? '鉴定需要 ' + owner.fee : '',
   };
@@ -112,6 +128,8 @@ export function petPlan(name, args, state) {
     return { error: '角色或珍兽列表已变化，请刷新' };
   const pet = roster.pets.find((row) => same(row.id, args.petId));
   if (!pet) return { error: '珍兽已不在随身列表，请重新选择' };
+  if (name === 'feedPet' && args.mode === 'to30' && args.remainingExp != null)
+    owner.ownerExp = Math.min(owner.ownerExp, args.remainingExp);
   const disabled = disabledActions(owner, pet);
   const petId = pet.id;
   if (name === 'setPetActive') {
@@ -132,11 +150,16 @@ export function petPlan(name, args, state) {
   }
   if (name === 'feedPet') {
     if (!['one', 'max', 'to30'].includes(args.mode)) return { error: '未知喂养方式' };
-    const error = args.mode === 'to30' ? disabled.to30 : disabled.feed;
+    const error = args.mode === 'one' ? disabled.feed : disabled[args.mode];
     if (error) return { error };
     if (args.expectedExp !== pet.exp || (args.ownerLevel != null && args.ownerLevel !== owner.ownerLevel))
       return { error: '人物等级或珍兽经验已变化，请重新确认喂养' };
-    return send('feed', { petId, mode: args.mode === 'max' ? 'max' : 'one' }, '已喂养 ' + pet.name);
+    const plan = send('feed', { petId, mode: args.mode === 'max' ? 'max' : 'one' }, '已喂养 ' + pet.name);
+    if (args.mode === 'to30') {
+      plan.expBefore = owner.ownerExp;
+      plan.levelCost = pet.nextExp - pet.exp;
+    }
+    return plan;
   }
   return { error: '未知珍兽操作' };
 }
