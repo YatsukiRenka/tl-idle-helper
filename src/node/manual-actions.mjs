@@ -49,6 +49,9 @@ const ACTION_LABELS = Object.freeze({
   onlineList: '刷新在线列表', leaderboard: '刷新排行榜', playerDetail: '查看玩家资料',
 });
 
+const finiteNumber = (value) => value != null && value !== '' && Number.isFinite(Number(value))
+  ? Number(value) : null;
+
 function role(state) {
   return state?.character?.role ?? null;
 }
@@ -825,6 +828,7 @@ export class ManualActions {
     this.activeTasks = 0;
     this.activeGameTasks = 0;
     this.qinhuangPending = false;
+    this.queuedPetJob = null;
     this.lateReservations = new Map();
     this.closed = false;
     this.preparing = false;
@@ -865,8 +869,9 @@ export class ManualActions {
   }
 
   cancelPetFeeding() {
-    if (!this.petJob?.batch) return false;
-    this.petJob.cancelled = true;
+    const target = this.petJob?.batch ? this.petJob : (this.queuedPetJob?.batch ? this.queuedPetJob : null);
+    if (!target) return false;
+    target.cancelled = true;
     return true;
   }
 
@@ -876,8 +881,37 @@ export class ManualActions {
       return { ok: stopping, message: stopping ? '已请求停止，等待本次喂养完成' : '当前没有连续喂养' };
     }
     if (!petActions.has(name)) return this.executeSingle(name, args);
-    if (this.petJob) return { ok: false, message: '正在处理珍兽操作，请稍候', data: null };
-    const job = { name, petId: args.petId, batch: name === 'feedPet' && args.mode === 'to30' };
+    const finishJob = Promise.withResolvers();
+    const job = { name, petId: args.petId, batch: name === 'feedPet' && args.mode === 'to30',
+      cancelled: false, abortedMessage: '', done: finishJob.promise };
+    if (name !== 'listPets' && this.petJob?.name === 'listPets' && this.petJob.done) {
+      if (this.queuedPetJob) {
+        finishJob.resolve();
+        return { ok: false, message: '正在处理珍兽操作，请稍候', data: null };
+      }
+      this.queuedPetJob = job;
+      try {
+        await this.petJob.done;
+      } finally {
+        if (this.queuedPetJob === job) this.queuedPetJob = null;
+      }
+      if (this.closed) {
+        finishJob.resolve();
+        return { ok: false, message: '手动操作已关闭', data: null };
+      }
+      if (job.abortedMessage) {
+        finishJob.resolve();
+        return { ok: false, message: job.abortedMessage, data: null };
+      }
+      if (job.cancelled) {
+        finishJob.resolve();
+        return { ok: true, message: '已停止连续喂养', data: null };
+      }
+    }
+    if (this.petJob) {
+      finishJob.resolve();
+      return { ok: false, message: '正在处理珍兽操作，请稍候', data: null };
+    }
     this.petJob = job;
     try {
       const result = await this.executeSingle(name, args);
@@ -885,6 +919,7 @@ export class ManualActions {
       return result;
     } finally {
       this.petJob = null;
+      finishJob.resolve();
     }
   }
 
@@ -1008,6 +1043,8 @@ export class ManualActions {
 
   clearPending(message = '手动操作已取消') {
     this.cancelPetFeeding();
+    if (this.queuedPetJob)
+      this.queuedPetJob.abortedMessage = message instanceof Error ? message.message : String(message);
     const error = message instanceof Error ? message : new Error(String(message));
     for (const entry of [...this.responseRegistry.entries]) {
       if (entry.source !== 'manual' || !entry.waiter || this.lateReservations.has(entry)) continue;
@@ -1052,6 +1089,7 @@ export class ManualActions {
       plan.responseType, requestId, 'manual', () => this.closed, this.handoffTimeout,
       { commandType: plan.type, activeTimeoutMs: this.timeout },
     );
+    let feedFlight = null;
     try {
       if (this.closed) throw new Error('手动操作已关闭');
       if (!(await this.waitForAutopilotStep()))
@@ -1088,6 +1126,22 @@ export class ManualActions {
           manualLockResponse(packet);
         } }
         : plan;
+      const rosterAtSend = plan.type === 'PET_COMMAND' ? this.state.petRoster : null;
+      const viewVersionAtSend = plan.type === 'PET_COMMAND'
+        ? Number(this.state.character?.viewVersion) || 0 : 0;
+      const baseVerAtSend = Math.max(
+        Number(this.state.character?.viewVersion) || 0,
+        Number(this.state.petMinSyncedVer) || 0,
+      );
+      feedFlight = plan.type === 'PET_COMMAND' && name === 'feedPet'
+        ? {
+            roleId: this.state.character.role?.id,
+            preFeedEffectiveExp: plan.expBefore,
+            absorbedDrop: 0,
+            minSyncedVer: baseVerAtSend > 0 ? baseVerAtSend + 1 : 0,
+          }
+        : null;
+      if (feedFlight) this.state.inFlightPetFeed = feedFlight;
 
       let packet;
       try {
@@ -1104,6 +1158,23 @@ export class ManualActions {
       if (ok && plan.type === 'PET_COMMAND') {
         const data = packet.data;
         const spentExp = Number(data?.spentExp) || 0;
+        if (name !== 'listPets') {
+          if (this.state.lastAcceptedPetPacket !== packet)
+            return { ok: false, message: '未确认珍兽状态变化，请刷新核对后再操作', data: null };
+          if (this.state.petRoster &&
+              this.state.petRoster.prevSeq !== (rosterAtSend?.seq ?? 0)) {
+            const incomingViewVersion = finiteNumber(packet.data?.roleInfo?.viewVersion);
+            const incomingServerTime = finiteNumber(packet.data?.state?.serverTime);
+            const previousViewVersion = Number(this.state.petRoster.prevViewVersion) || 0;
+            const previousServerTime = finiteNumber(this.state.petRoster.prevServerTime);
+            const provesFresh = (incomingViewVersion != null &&
+              incomingViewVersion > Math.max(previousViewVersion, viewVersionAtSend)) ||
+              (incomingServerTime != null && previousServerTime != null &&
+                incomingServerTime > previousServerTime);
+            if (!provesFresh)
+              return { ok: false, message: '未确认珍兽状态变化，请刷新核对后再操作', data: null };
+          }
+        }
         if (!Array.isArray(data?.state?.pets) || !this.state.petRoster) {
           return { ok: false, message: '服务器已回复但缺少珍兽状态，请先刷新核对', data: null };
         }
@@ -1118,9 +1189,43 @@ export class ManualActions {
         if (name === 'feedPet') {
           const { name: petName, level, exp } = entry;
           const message = spentExp > 0 ? '已喂养 ' + spentExp.toLocaleString('zh-CN') + ' 经验' : plan.success;
+          if (feedFlight && this.state.inFlightPetFeed === feedFlight)
+            this.state.inFlightPetFeed = null;
+          if (['one', 'max', 'to30'].includes(args.mode)) {
+            const deduction = spentExp > 0 ? spentExp : (plan.levelCost || 0);
+            const remainingToSync = Math.max(0, deduction - (feedFlight?.absorbedDrop || 0));
+            if (remainingToSync > 0) {
+              const currentVer = Number(this.state.character.viewVersion) || 0;
+              const roleInfoApplied = Boolean(packet.data?.roleInfo) &&
+                currentVer >= (feedFlight?.minSyncedVer || 0);
+              let minSyncedVer = roleInfoApplied
+                ? (currentVer > 0 ? currentVer + 1 : 0)
+                : (feedFlight?.minSyncedVer || 0);
+              const lastVer = [...this.state.pendingPetSpends].reverse()
+                .find((item) => String(item.roleId) === String(this.state.character.role?.id))?.minSyncedVer || 0;
+              if (minSyncedVer > 0 && minSyncedVer <= lastVer) minSyncedVer = lastVer + 1;
+              if (minSyncedVer > 0)
+                this.state.petMinSyncedVer = Math.max(this.state.petMinSyncedVer || 0, minSyncedVer);
+              this.state.pendingPetSpends.push({
+                roleId: this.state.character.role?.id,
+                settledMaxExp: Math.max(0,
+                  (Number(feedFlight?.preFeedEffectiveExp ?? plan.expBefore) || 0) - deduction),
+                minSyncedVer,
+                amount: remainingToSync,
+              });
+            }
+            if (feedFlight?.minSyncedVer > 0)
+              this.state.petMinSyncedVer = Math.max(this.state.petMinSyncedVer || 0,
+                feedFlight.minSyncedVer);
+          }
           if (args.mode !== 'to30') return { ok: true, message, data: { spentExp } };
           // A pet update may arrive without a refreshed character balance.
-          const remainingExp = data.roleInfo?.role?.currentExp ?? plan.expBefore - (spentExp || plan.levelCost);
+          const pending = (this.state.pendingPetSpends || []).reduce((sum, entry) =>
+            String(entry.roleId) === String(this.state.character.role?.id)
+              ? sum + (Number(entry.amount) || 0) : sum, 0);
+          const currentExp = Number(this.state.character.role?.currentExp);
+          const remainingExp = Math.max(0,
+            (Number.isFinite(currentExp) ? currentExp : plan.expBefore) - pending);
           return { ok: true, message, data: { spentExp, remainingExp, pet: { name: petName, level, exp } } };
         }
         if (name === 'appraisePet' && entry?.appraised)
@@ -1133,6 +1238,8 @@ export class ManualActions {
     } catch (error) {
       throw error;
     } finally {
+      if (feedFlight && this.state.inFlightPetFeed === feedFlight)
+        this.state.inFlightPetFeed = null;
       if (!this.lateReservations.has(reservation.entry)) reservation.release();
     }
   }

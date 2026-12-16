@@ -39,15 +39,43 @@ function petEntry(entry, activeId) {
   };
 }
 
-function olderThanRoster(raw, roster) {
+function olderThanRoster(raw, roster, viewVersion = null) {
   const time = number(raw?.serverTime);
-  return time != null && roster?.serverTime != null && time < roster.serverTime;
+  if (viewVersion != null && roster?.viewVersion != null && viewVersion < roster.viewVersion) return true;
+  if (time != null && roster?.serverTime != null && time < roster.serverTime) return true;
+  if (roster?.serverTime != null && time == null &&
+      !(viewVersion != null && roster?.viewVersion != null && viewVersion > roster.viewVersion)) return true;
+  return false;
+}
+
+function stalePetRoster(packet, raw, roster, { viewVersion, serverTime, currentViewVersion }) {
+  if (viewVersion != null && currentViewVersion > 0 && viewVersion < currentViewVersion) return true;
+  if (serverTime != null && roster?.serverTime != null && serverTime < roster.serverTime) return true;
+  if (roster?.serverTime != null && serverTime == null &&
+      !(viewVersion != null && viewVersion > currentViewVersion)) return true;
+  if (roster && serverTime === roster.serverTime &&
+      (viewVersion == null || viewVersion === currentViewVersion)) {
+    const action = packet?.data?.action;
+    for (const row of raw?.pets || []) {
+      if (row?.pet?.status !== 'OWNED' || row.pet.id == null || row.pet.id === '') continue;
+      const previous = roster.pets?.find((item) => same(item.id, row.pet.id));
+      if (!previous || action === 'rebirth') continue;
+      const level = number(row.pet.level);
+      const exp = number(row.pet.exp);
+      if (level != null && previous.level != null && level < previous.level) return true;
+      if (level != null && previous.level != null && level === previous.level &&
+          exp != null && previous.exp != null && exp < previous.exp) return true;
+    }
+  }
+  return false;
 }
 
 // An unsolicited list can replace the roster before this command's reply arrives.
 // Use the roster only as a freshness check, never as proof that a write succeeded.
 export function petFromReply(data, petId, roster) {
-  if (olderThanRoster(data.state, roster) || (data.petId != null && !same(data.petId, petId))) return null;
+  const viewVersion = number(data?.roleInfo?.viewVersion);
+  if (olderThanRoster(data.state, roster, viewVersion) ||
+      (data.petId != null && !same(data.petId, petId))) return null;
   const row = data.state.pets.find((item) => item?.pet?.status === 'OWNED' && same(item.pet.id, petId));
   return row ? petEntry(row, data.state.activePetId) : null;
 }
@@ -58,29 +86,46 @@ export function recordPetRoster(state, packet) {
   const raw = data?.state;
   const roleId = state.character.role?.id;
   const from = data?.roleInfo?.role?.id ?? data?.roleId ?? packet.roleId;
-  if (roleId == null || (from != null && !same(from, roleId))) return;
-  if (olderThanRoster(raw, state.petRoster)) return;
+  if (roleId == null || (from != null && !same(from, roleId))) return true;
+  const roster = state.petRoster;
+  const viewVersion = number(data?.roleInfo?.viewVersion);
+  const serverTime = number(raw?.serverTime);
+  const currentViewVersion = Math.max(number(state.character?.viewVersion) || 0,
+    number(roster?.viewVersion) || 0);
+  if (stalePetRoster(packet, raw, roster, { viewVersion, serverTime, currentViewVersion })) return false;
   if (!Array.isArray(raw?.pets)) {
     if (packet.type === 'PET_RESPONSE' && packet.success &&
         ['feed', 'lock', 'summon', 'appraise'].includes(data?.action)) state.petRoster = null;
-    return;
+    return true;
   }
-  const serverTime = number(raw.serverTime);
   const owned = raw.pets.filter((row) => row?.pet?.status === 'OWNED' && row.pet.id != null && row.pet.id !== '');
+  state.petRosterSeq = (state.petRosterSeq || 0) + 1;
+  state.lastAcceptedPetPacket = packet;
   state.petRoster = {
-    roleId, serverTime, activeId: raw.activePetId ?? null, capacity: number(raw.capacity),
+    seq: state.petRosterSeq,
+    prevSeq: roster?.seq ?? 0,
+    prevServerTime: roster?.serverTime ?? null,
+    prevViewVersion: roster?.viewVersion ?? null,
+    serverTime,
+    viewVersion: viewVersion ?? (currentViewVersion || null),
+    roleId, activeId: raw.activePetId ?? null, capacity: number(raw.capacity),
     reserved: number(raw.reserved) || 0, boarded: (raw.boardedPets?.length || 0) + raw.pets.length - owned.length,
     marketCount: raw.marketPets?.length || 0, autoPotion: raw.autoPotion,
     potionThreshold: number(raw.potionThreshold), pendingRewards: number(raw.pendingRewards),
     pets: owned.map((entry) => petEntry(entry, raw.activePetId)),
   };
+  return true;
 }
 
 function ownerInfo(state) {
   const { role } = state.character;
   const town = role && TLPolicy.townFor(state.character, TLPolicy.NPC.petKeeper);
+  const rawExp = number(role?.currentExp);
+  const pending = (state.pendingPetSpends || []).reduce((sum, entry) =>
+    same(entry.roleId, role?.id) ? sum + (Number(entry.amount) || 0) : sum, 0);
   return {
-    roleId: role?.id, ownerLevel: number(role?.level), ownerExp: number(role?.currentExp),
+    roleId: role?.id, ownerLevel: number(role?.level),
+    ownerExp: rawExp == null ? null : Math.max(0, rawExp - pending),
     money: number(role?.moneyCopper ?? role?.money), fee: TLPolicy.coins(appraisalFee),
     keeper: town ? { id: town.id, name: text(town.name) || '苏州', here: same(role.mapId, town.id) } : null,
   };
@@ -105,10 +150,12 @@ export function buildPetView({ state, manual }) {
   const owner = ownerInfo(state);
   const snapshot = state.petRoster;
   const roster = snapshot && same(snapshot.roleId, owner.roleId) ? snapshot : null;
+  const batchJob = manual?.petJob?.batch ? manual.petJob
+    : (manual?.queuedPetJob?.batch ? manual.queuedPetJob : null);
   return {
     ...roster, ...owner, ready: Boolean(roster), loading: manual?.petJob?.name === 'listPets',
-    loadingError: manual?.petReadError || '', feedingId: manual?.petJob?.batch ? manual.petJob.petId : null,
-    stopping: Boolean(manual?.petJob?.cancelled),
+    loadingError: manual?.petReadError || '', feedingId: batchJob ? batchJob.petId : null,
+    stopping: Boolean(batchJob?.cancelled),
     pets: (roster?.pets || []).map((pet) => ({ ...pet, disabled: disabledActions(owner, pet) })),
   };
 }
@@ -128,8 +175,6 @@ export function petPlan(name, args, state) {
     return { error: '角色或珍兽列表已变化，请刷新' };
   const pet = roster.pets.find((row) => same(row.id, args.petId));
   if (!pet) return { error: '珍兽已不在随身列表，请重新选择' };
-  if (name === 'feedPet' && args.mode === 'to30' && args.remainingExp != null)
-    owner.ownerExp = Math.min(owner.ownerExp, args.remainingExp);
   const disabled = disabledActions(owner, pet);
   const petId = pet.id;
   if (name === 'setPetActive') {
@@ -155,10 +200,8 @@ export function petPlan(name, args, state) {
     if (args.expectedExp !== pet.exp || (args.ownerLevel != null && args.ownerLevel !== owner.ownerLevel))
       return { error: '人物等级或珍兽经验已变化，请重新确认喂养' };
     const plan = send('feed', { petId, mode: args.mode === 'max' ? 'max' : 'one' }, '已喂养 ' + pet.name);
-    if (args.mode === 'to30') {
-      plan.expBefore = owner.ownerExp;
-      plan.levelCost = pet.nextExp - pet.exp;
-    }
+    plan.levelCost = args.mode === 'max' ? 0 : (pet.nextExp - pet.exp);
+    plan.expBefore = owner.ownerExp;
     return plan;
   }
   return { error: '未知珍兽操作' };

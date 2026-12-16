@@ -8,6 +8,8 @@ import React from 'react';
 import { render } from 'ink-testing-library';
 import { TLRuntime } from '../src/core/runtime.mjs';
 import { TLPolicy } from '../src/core/policy.mjs';
+import { SETTING_CHOICES } from '../src/core/settings.mjs';
+import { writeRoleConfig } from '../src/cli/config-export.mjs';
 import { accountPaths } from '../src/node/accounts.mjs';
 import { parseConfigImport, previewConfigImport } from '../src/node/config-import.mjs';
 import { main } from '../src/cli/main.mjs';
@@ -84,6 +86,61 @@ test('offline export, preview, import to another site and re-export preserve tar
     assert.equal((await run('export', id, again)).code, 0);
     assert.deepEqual(JSON.parse(await readFile(again, 'utf8')), config);
   }
+});
+
+test('malformed nested sensitive fields are rejected on export without writing secrets', async (t) => {
+  const { home, run, read } = await fixture(t);
+  const saved = JSON.parse(await read('one'));
+  const baseConfig = JSON.parse(saved[key + ':910001']);
+  const variants = [
+    ['nested-array', (config) => {
+      config.growth.skillPriority = [5, {
+        password: 'fixture-pass', sessionToken: 'fixture-token',
+        logs: ['fixture-log'], stats: { a: 1 },
+      }];
+    }],
+    ['nested-string', (config) => {
+      config.gear.profile = { password: 'fixture-pass', sessionToken: 'fixture-token' };
+    }],
+  ];
+  for (const [name, corrupt] of variants) {
+    const config = structuredClone(baseConfig);
+    corrupt(config);
+    const storage = structuredClone(saved);
+    storage[key + ':910001'] = JSON.stringify(config);
+    await writeFile(accountPaths(home, 'one').storage, JSON.stringify(storage));
+    const destination = path.join(home, 'malformed-' + name + '.json');
+    const result = await run('export', 'one', destination);
+    assert.equal(result.code, 1, result.output);
+    assert.match(result.output, /无效字段/);
+    assert.doesNotMatch(result.output, /fixture-pass|fixture-token/);
+    await assert.rejects(readFile(destination, 'utf8'), { code: 'ENOENT' });
+  }
+  const onlineConfig = structuredClone(baseConfig);
+  onlineConfig.growth.skillPriority = [5, { password: 'fixture-pass', sessionToken: 'fixture-token' }];
+  const cmd = createConfigImportCommand(async () => onlineConfig);
+  const onlineFile = path.join(home, 'malformed-online.json');
+  await assert.rejects(cmd('one', 'exportConfig', { path: onlineFile }), /无效字段/);
+  await assert.rejects(readFile(onlineFile, 'utf8'), { code: 'ENOENT' });
+});
+
+test('every exported setting choice passes strict portable config validation', async (t) => {
+  const { home } = await fixture(t);
+  const lockChoices = [];
+  let index = 0;
+  for (const [settingPath, entries] of Object.entries(SETTING_CHOICES)) {
+    if (settingPath === 'roleConfig') continue;
+    const [section, key] = settingPath.split('.');
+    for (const [choiceValue] of entries) {
+      const config = TLPolicy.config(prefs);
+      config[section][key] = choiceValue;
+      const destination = path.join(home, `choice-${++index}.json`);
+      const result = await writeRoleConfig(config, destination);
+      assert.equal(result.ok, true, `${settingPath}=${String(choiceValue)}`);
+      if (settingPath === 'lock.minQuality') lockChoices.push(choiceValue);
+    }
+  }
+  assert.deepEqual(lockChoices, ['off', 1, 2, 3, 4, 5]);
 });
 
 test('live export never sends file paths to the worker and changed files require another preview', async (t) => {

@@ -107,7 +107,7 @@ export function petListLabel(pet) {
   const color = pet.active ? 'greenBright' : qualityColors.get(pet.quality) ?? 'gray';
   const description = pet.form === '二代' || pet.form === '变异'
     ? '变异' + number(pet.mutationTier) + '级'
-    : pet.breedingUsed ? '已繁殖' : '未繁殖';
+    : pet.form === '宝宝' ? (pet.breedingUsed ? '已繁殖' : '未繁殖') : '不可繁殖';
   return { color, description };
 }
 

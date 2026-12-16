@@ -127,6 +127,33 @@ test('pet list shows breeding or mutation alongside the score, keeping quality i
   assert.match(frame, /Lv\.28[^\n]*完美/);
 });
 
+test('adult pets are labeled not breedable while baby and mutation labels stay unchanged', async (t) => {
+  assert.equal(petListLabel({ form: '成年', quality: '普通' }).description, '不可繁殖');
+  assert.equal(petListLabel({ form: '成年', quality: '普通', breedingUsed: true }).description, '不可繁殖');
+  assert.equal(petListLabel({ form: 'ADULT', quality: '普通' }).description, '不可繁殖');
+  assert.equal(petListLabel({ form: '宝宝', quality: '普通', breedingUsed: false }).description, '未繁殖');
+  assert.equal(petListLabel({ form: '宝宝', quality: '普通', breedingUsed: true }).description, '已繁殖');
+  assert.equal(petListLabel({ form: '二代', quality: '普通', mutationTier: 2 }).description, '变异2级');
+  assert.equal(petListLabel({ form: '变异', quality: '普通', mutationTier: 4 }).description, '变异4级');
+  const { view, roster, refresh } = setup();
+  roster.pets = [
+    pet('baby', { form: 'BABY', mutationTier: 0, breedingUsed: false }),
+    pet('adult', { form: 'ADULT', mutationTier: 0, breedingUsed: false }),
+    pet('second', { form: 'SECOND', mutationTier: 2 }),
+    pet('mutant', { form: 'MUTANT', mutationTier: 4 }),
+  ];
+  refresh();
+  const ui = render(React.createElement(ClientApp, {
+    roles: [{ account: { id: 'a' }, status: { role: { id: owner }, connection: { state: 'online' } },
+      models: { pets: view() } }], selectedRoleId: 'a', screen: 'pets', columns: 128, rows: 36,
+  }));
+  t.after(() => { ui.unmount(); ui.cleanup(); });
+  for (let i = 0; i < 100 && !ui.lastFrame()?.includes('珍兽详情'); i++) await wait(25);
+  const frame = stripVTControlCharacters(ui.lastFrame());
+  const list = frame.split('\n').map((line) => line.split('│')[2]?.trim()).filter((cell) => cell?.endsWith('22,323'));
+  assert.deepEqual(list, ['未繁殖 · 22,323', '不可繁殖 · 22,323', '变异2级 · 22,323', '变异4级 · 22,323']);
+});
+
 test('list is read-only, set active and lock send exact pet id and explicit next state', async () => {
   const { manual, args, sent, controller, view } = setup();
   assert((await manual.execute('listPets')).ok);
@@ -219,6 +246,301 @@ test('a feed receipt must not spend the old balance twice when role info is dela
   const result = await run;
   assert.equal(sent.length, 1);
   assert.match(result.message, /经验不足/);
+});
+
+for (const [description, serverTime] of [
+  ['missing serverTime', null],
+  ['equal serverTime', 100],
+]) {
+  test('a stale feed reply after a newer list is rejected: ' + description, async () => {
+    const { manual, args, role, state, sent, firstSent, receive, view } = setup({ approve: false });
+    state.character.viewVersion = 10;
+    const run = manual.execute('feedPet', { ...args, mode: 'to30' });
+    const { requestId } = await firstSent;
+    const listState = { pets: [pet(first, { level: 30, exp: 0 })] };
+    if (serverTime != null) listState.serverTime = serverTime;
+    receive({ action: 'list', roleInfo: { role: { ...role }, viewVersion: 12 }, state: listState });
+    const replyState = { pets: [pet(first, { level: 29, exp: 0 })] };
+    if (serverTime != null) replyState.serverTime = serverTime;
+    receive({ action: 'feed', petId: first, requestId, spentExp: 80,
+      roleInfo: { role: { ...role }, viewVersion: 11 }, state: replyState });
+    const result = await run;
+    assert.equal(sent.filter((p) => p.action === 'feed').length, 1);
+    assert.equal(result.ok, false);
+    assert.equal(view().pets[0].level, 30);
+  });
+
+  test('an equal-time reply cannot roll a pet level or exp backward: ' + description, async () => {
+    const { manual, args, sent, firstSent, receive, view } = setup({ approve: false });
+    const run = manual.execute('feedPet', { ...args, mode: 'to30' });
+    const { requestId } = await firstSent;
+    const base = serverTime == null ? {} : { serverTime };
+    receive({ action: 'list', state: { ...base, pets: [pet(first, { level: 30, exp: 40 })] } });
+    receive({ action: 'feed', petId: first, requestId, spentExp: 80,
+      state: { ...base, pets: [pet(first, { level: 30, exp: 10 })] } });
+    const result = await run;
+    assert.equal(sent.filter((p) => p.action === 'feed').length, 1);
+    assert.equal(result.ok, false);
+    assert.equal(view().pets[0].level, 30);
+    assert.equal(view().pets[0].exp, 40);
+  });
+}
+
+test('a lagging roleInfo balance cannot spend the same experience on the next level', async () => {
+  const { manual, args, role, state, sent, firstSent, receive } = setup({ approve: false });
+  role.currentExp = 150;
+  state.character.viewVersion = 10;
+  const run = manual.execute('feedPet', { ...args, mode: 'to30' });
+  const { requestId } = await firstSent;
+  receive({ action: 'feed', petId: first, requestId, spentExp: 80,
+    roleInfo: { viewVersion: 10, role: { ...role, currentExp: 150 } },
+    state: { pets: [pet(first, { level: 29, exp: 0 })] } });
+  const result = await run;
+  assert.equal(sent.filter((p) => p.action === 'feed').length, 1);
+  assert.equal(result.ok, false);
+  assert.match(result.message, /经验不足/);
+});
+
+test('two single-level feeds do not spend a lagging balance twice when roleInfo is missing', async () => {
+  const { manual, args, role, state, sent, firstSent, receive } = setup({ approve: false });
+  role.currentExp = 150;
+  state.character.viewVersion = 10;
+  const firstRun = manual.execute('feedPet', { ...args, mode: 'one' });
+  const { requestId } = await firstSent;
+  receive({ action: 'feed', petId: first, requestId, spentExp: 80,
+    state: { pets: [pet(first, { level: 29, exp: 0 })] } });
+  const firstResult = await firstRun;
+  assert(firstResult.ok, firstResult.message);
+  const secondResult = await manual.execute('feedPet',
+    { ...args, mode: 'one', expectedLevel: 29, expectedExp: 0 });
+  assert.equal(secondResult.ok, false);
+  assert.match(secondResult.message, /经验不足/);
+  assert.equal(sent.filter((p) => p.action === 'feed').length, 1);
+});
+
+test('a newer authoritative snapshot allows feeding with post-spend experience', async () => {
+  const { manual, args, role, state, sent, firstSent, receive, view } = setup({ approve: false });
+  role.currentExp = 150;
+  state.character.viewVersion = 10;
+  const run = manual.execute('feedPet', { ...args, mode: 'to30' });
+  const { requestId } = await firstSent;
+  receive({ action: 'feed', petId: first, requestId, spentExp: 80,
+    state: { pets: [pet(first, { level: 29, exp: 0 })] } });
+  await wait(40);
+  assert.equal(view().ownerExp, 70);
+  state.receive({ type: 'ENTER_GAME_RESPONSE', success: true,
+    data: { viewVersion: 11, role: { ...role, currentExp: 120 } } });
+  for (let i = 0; i < 100 && sent.length < 2; i++) await wait(10);
+  assert.equal(sent.length, 2);
+  const second = sent[1];
+  receive({ action: 'feed', petId: first, requestId: second.requestId, spentExp: 80,
+    state: { pets: [pet(first, { level: 30, exp: 0 })] } });
+  const result = await run;
+  assert.equal(result.ok, true, result.message);
+  assert.equal(sent.filter((p) => p.action === 'feed').length, 2);
+  assert.equal(view().pets[0].level, 30);
+});
+
+test('an in-flight background listPets lets a manual pet write wait and then succeed', async () => {
+  const { manual, args, roster, sent, firstSent, receive } = setup({ approve: false });
+  const listRun = manual.execute('listPets');
+  const writeRun = manual.execute('setPetActive', { ...args, active: true });
+  const listRequest = await firstSent;
+  assert.equal(listRequest.action, 'list');
+  assert.deepEqual(sent.map((p) => p.action), ['list']);
+  receive({ action: 'list', requestId: sent[0].requestId, state: structuredClone(roster) });
+  for (let i = 0; i < 100 && sent.length < 2; i++) await wait(10);
+  assert.equal(sent.length, 2);
+  const summon = sent[1];
+  const summonState = structuredClone(roster);
+  summonState.activePetId = first;
+  receive({ action: 'summon', petId: first, requestId: summon.requestId, state: summonState });
+  const [listResult, writeResult] = await Promise.all([listRun, writeRun]);
+  assert.equal(listResult.ok, true, listResult.message);
+  assert.equal(writeResult.ok, true, writeResult.message);
+  assert.deepEqual(sent.map((p) => p.action), ['list', 'summon']);
+});
+
+test('leaving the pet screen cancels a queued to30 feed while listPets is in flight', async () => {
+  const { manual, args, roster, sent, firstSent, receive, view } = setup({ approve: false });
+  const listRun = manual.execute('listPets');
+  const feedRun = manual.execute('feedPet', { ...args, mode: 'to30' });
+  await firstSent;
+  assert.equal(manual.queuedPetJob?.name, 'feedPet');
+  assert.equal(view().feedingId, first);
+  assert.equal(view().stopping, false);
+  assert.equal(manual.cancelPetFeeding(), true);
+  assert.equal(view().stopping, true);
+  receive({ action: 'list', requestId: sent[0].requestId, state: structuredClone(roster) });
+  const [listResult, feedResult] = await Promise.all([listRun, feedRun]);
+  assert.equal(listResult.ok, true, listResult.message);
+  assert.equal(feedResult.ok, true, feedResult.message);
+  assert.equal(feedResult.message, '已停止连续喂养');
+  assert.deepEqual(sent.map((p) => p.action), ['list']);
+});
+
+test('stopPetFeed cancels a queued to30 feed while listPets is in flight', async () => {
+  const { manual, args, roster, sent, firstSent, receive } = setup({ approve: false });
+  const listRun = manual.execute('listPets');
+  const feedRun = manual.execute('feedPet', { ...args, mode: 'to30' });
+  await firstSent;
+  assert.equal(manual.queuedPetJob?.name, 'feedPet');
+  const stopResult = await manual.execute('stopPetFeed');
+  assert.equal(stopResult.ok, true, stopResult.message);
+  receive({ action: 'list', requestId: sent[0].requestId, state: structuredClone(roster) });
+  const [listResult, feedResult] = await Promise.all([listRun, feedRun]);
+  assert.equal(listResult.ok, true, listResult.message);
+  assert.equal(feedResult.ok, true, feedResult.message);
+  assert.equal(feedResult.message, '已停止连续喂养');
+  assert.deepEqual(sent.map((p) => p.action), ['list']);
+});
+
+test('a feed reply after an external snapshot during flight does not deduct spent experience twice', async () => {
+  const { manual, args, role, state, sent, firstSent, receive, view } = setup({ approve: false });
+  role.currentExp = 180;
+  state.character.viewVersion = 10;
+  const run = manual.execute('feedPet', { ...args, mode: 'to30' });
+  const { requestId } = await firstSent;
+  state.receive({ type: 'ENTER_GAME_RESPONSE', success: true,
+    data: { viewVersion: 11, role: { ...role, currentExp: 100 } } });
+  receive({ action: 'feed', petId: first, requestId, spentExp: 80,
+    state: { pets: [pet(first, { level: 29, exp: 0 })] } });
+  await wait(40);
+  assert.equal(view().ownerExp, 100);
+  for (let i = 0; i < 100 && sent.length < 2; i++) await wait(10);
+  assert.equal(sent.length, 2);
+  assert.equal(view().ownerExp, 100);
+  receive({ action: 'feed', petId: first, requestId: sent[1].requestId, spentExp: 100,
+    state: { pets: [pet(first, { level: 30, exp: 0 })] } });
+  const result = await run;
+  assert.equal(result.ok, true, result.message);
+  assert.equal(sent.filter((p) => p.action === 'feed').length, 2);
+});
+
+test('a list PET_RESPONSE with a newer role snapshot settles completed feed spends', async () => {
+  const { manual, args, role, state, firstSent, receive, view } = setup({ approve: false });
+  role.currentExp = 180;
+  state.character.viewVersion = 10;
+  const run = manual.execute('feedPet', { ...args, mode: 'one' });
+  const { requestId } = await firstSent;
+  receive({ action: 'feed', petId: first, requestId, spentExp: 80,
+    state: { pets: [pet(first, { level: 29, exp: 0 })] } });
+  const result = await run;
+  assert.equal(result.ok, true, result.message);
+  assert.equal(view().ownerExp, 100);
+  receive({ action: 'list', roleInfo: { viewVersion: 11, role: { ...role, currentExp: 100 } },
+    state: { pets: [pet(first, { level: 29, exp: 0 })] } });
+  assert.equal(view().ownerExp, 100);
+  assert.deepEqual(state.pendingPetSpends, []);
+});
+
+test('a lagging feed roleInfo after two spends keeps only the unsynced deduction', async () => {
+  const { manual, args, role, state, roster, refresh, sent, firstSent, receive, view } = setup({ approve: false });
+  role.currentExp = 250;
+  state.character.viewVersion = 10;
+  roster.pets[0] = pet(first, { level: 27, exp: 20 });
+  state.petRoster = null;
+  refresh();
+  const feedArgs = { ...args, mode: 'to30', expectedLevel: 27, expectedExp: 20 };
+  const run = manual.execute('feedPet', feedArgs);
+  const { requestId } = await firstSent;
+  receive({ action: 'feed', petId: first, requestId, spentExp: 80,
+    state: { pets: [pet(first, { level: 28, exp: 0 })] } });
+  for (let i = 0; i < 100 && sent.length < 2; i++) await wait(10);
+  assert.equal(sent.length, 2);
+  receive({ action: 'feed', petId: first, requestId: sent[1].requestId, spentExp: 100,
+    roleInfo: { viewVersion: 11, role: { ...role, currentExp: 170 } },
+    state: { pets: [pet(first, { level: 29, exp: 0 })] } });
+  const result = await run;
+  assert.equal(result.ok, false);
+  assert.match(result.message, /经验不足/);
+  assert.equal(sent.filter((p) => p.action === 'feed').length, 2);
+  assert.equal(view().ownerExp, 70);
+});
+
+for (const [description, delayed] of [
+  ['a delayed stale list', (state, receive, role) => {
+    receive({ action: 'list',
+      roleInfo: { viewVersion: 11, role: { ...role, currentExp: 170 } },
+      state: { serverTime: 150, pets: [pet(first, { level: 28, exp: 0 })] } });
+  }],
+  ['a delayed partial role sync', (state, receive, role) => {
+    state.receive({ type: 'ROLE_SYNC_RESPONSE', success: true,
+      data: { viewVersion: 11, role: { ...role, currentExp: 170 } } });
+  }],
+]) {
+  test('two unconfirmed to30 feeds stay protected after ' + description, async () => {
+    const { manual, args, role, state, roster, refresh, sent, firstSent, receive, view } = setup({ approve: false });
+    role.currentExp = 250;
+    state.character.viewVersion = 10;
+    roster.pets[0] = pet(first, { level: 27, exp: 20 });
+    state.petRoster = null;
+    refresh();
+    const run = manual.execute('feedPet',
+      { ...args, mode: 'to30', expectedLevel: 27, expectedExp: 20 });
+    const firstRequest = await firstSent;
+    receive({ action: 'feed', petId: first, requestId: firstRequest.requestId, spentExp: 80,
+      state: { serverTime: 100, pets: [pet(first, { level: 28, exp: 0 })] } });
+    for (let i = 0; i < 100 && sent.length < 2; i++) await wait(10);
+    assert.equal(sent.length, 2);
+    receive({ action: 'feed', petId: first, requestId: sent[1].requestId, spentExp: 100,
+      state: { serverTime: 200, pets: [pet(first, { level: 29, exp: 0 })] } });
+    await wait(40);
+    assert.equal(view().pets[0].level, 29);
+    assert.equal(view().ownerExp, 70);
+    delayed(state, receive, role);
+    assert.equal(view().pets[0].level, 29);
+    assert.equal(view().ownerExp, 70);
+    if (description === 'a delayed stale list') {
+      assert.equal(state.character.viewVersion, 10);
+      assert.equal(state.pendingPetSpends.length, 2);
+    } else {
+      assert.equal(state.petMinSyncedVer, 12);
+      assert.deepEqual(state.pendingPetSpends.map(({ amount, minSyncedVer }) => ({ amount, minSyncedVer })),
+        [{ amount: 100, minSyncedVer: 12 }]);
+    }
+    const result = await run;
+    assert.equal(result.ok, false);
+    assert.match(result.message, /经验不足/);
+    assert.equal(sent.filter((p) => p.action === 'feed').length, 2);
+    assert.equal(view().ownerExp, 70);
+  });
+}
+
+test('a lagging feed roleInfo advances versions so delayed snapshots keep the second deduction', async () => {
+  const { manual, args, role, state, roster, refresh, sent, firstSent, receive, view } = setup({ approve: false });
+  role.currentExp = 250;
+  state.character.viewVersion = 10;
+  roster.pets[0] = pet(first, { level: 27, exp: 20 });
+  state.petRoster = null;
+  refresh();
+  const run = manual.execute('feedPet',
+    { ...args, mode: 'to30', expectedLevel: 27, expectedExp: 20 });
+  const firstRequest = await firstSent;
+  receive({ action: 'feed', petId: first, requestId: firstRequest.requestId, spentExp: 80,
+    roleInfo: { viewVersion: 11, role: { ...role, currentExp: 250 } },
+    state: { serverTime: 100, pets: [pet(first, { level: 28, exp: 0 })] } });
+  for (let i = 0; i < 100 && sent.length < 2; i++) await wait(10);
+  assert.equal(sent.length, 2);
+  assert.deepEqual(state.pendingPetSpends.map(({ amount, minSyncedVer }) => ({ amount, minSyncedVer })),
+    [{ amount: 80, minSyncedVer: 12 }]);
+  receive({ action: 'feed', petId: first, requestId: sent[1].requestId, spentExp: 100,
+    state: { serverTime: 200, pets: [pet(first, { level: 29, exp: 0 })] } });
+  await wait(40);
+  assert.deepEqual(state.pendingPetSpends.map(({ amount, minSyncedVer }) => ({ amount, minSyncedVer })),
+    [{ amount: 80, minSyncedVer: 12 }, { amount: 100, minSyncedVer: 13 }]);
+  assert.equal(view().ownerExp, 70);
+  state.receive({ type: 'ROLE_SYNC_RESPONSE', success: true,
+    data: { viewVersion: 12, role: { ...role, currentExp: 170 } } });
+  assert.equal(view().ownerExp, 70);
+  assert.equal(state.petMinSyncedVer, 13);
+  assert.deepEqual(state.pendingPetSpends.map(({ amount, minSyncedVer }) => ({ amount, minSyncedVer })),
+    [{ amount: 100, minSyncedVer: 13 }]);
+  const result = await run;
+  assert.equal(result.ok, false);
+  assert.match(result.message, /经验不足/);
+  assert.equal(sent.filter((p) => p.action === 'feed').length, 2);
+  assert.equal(view().ownerExp, 70);
 });
 
 test('unavailable, disconnected, stale or unconfirmed actions never write', async () => {

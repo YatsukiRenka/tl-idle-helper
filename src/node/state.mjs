@@ -597,6 +597,9 @@ function snapshotMutableState(state, data) {
     character,
     shop: { ...state.shop },
     petRoster: state.petRoster,
+    petRosterSeq: state.petRosterSeq,
+    petMinSyncedVer: state.petMinSyncedVer,
+    pendingPetSpends: (state.pendingPetSpends || []).map((entry) => ({ ...entry })),
     latestBattleFrame: state.latestBattleFrame,
     battleSessionId: state.battleSessionId,
     battleSequence: state.battleSequence,
@@ -622,6 +625,9 @@ function restoreMutableState(state, snapshot) {
   state.shop = shop;
 
   state.petRoster = snapshot.petRoster;
+  state.petRosterSeq = snapshot.petRosterSeq;
+  state.petMinSyncedVer = snapshot.petMinSyncedVer;
+  state.pendingPetSpends = (snapshot.pendingPetSpends || []).map((entry) => ({ ...entry }));
   state.latestBattleFrame = snapshot.latestBattleFrame;
   state.battleSessionId = snapshot.battleSessionId;
   state.battleSequence = snapshot.battleSequence;
@@ -642,6 +648,12 @@ export class GameState {
     this.character = initialCharacter();
     this.shop = { items: [] };
     this.petRoster = null;
+    this.petRosterSeq = 0;
+    this.lastAcceptedPetPacket = null;
+    this.petMinSyncedVer = 0;
+    this.pendingPetSpends = [];
+    this.inFlightPetFeed = null;
+    this._applyingFeedReply = false;
     this.latestBattleFrame = null;
     this.battleSessionId = null;
     this.battleSequence = null;
@@ -677,6 +689,11 @@ export class GameState {
     Object.assign(this.character, initialCharacter());
     this.shop.items = [];
     this.petRoster = null;
+    this.petRosterSeq = 0;
+    this.lastAcceptedPetPacket = null;
+    this.petMinSyncedVer = 0;
+    this.pendingPetSpends = [];
+    this.inFlightPetFeed = null;
     this.latestBattleFrame = null;
     this.battleSessionId = null;
     this.battleSequence = null;
@@ -761,11 +778,45 @@ export class GameState {
     if (this.character.role?.id !== data.role?.id) this.clearCharacterData();
     if (data.viewVersion && data.viewVersion < this.character.viewVersion) return false;
 
+    const oldRoleId = this.character.role?.id;
+    const oldExp = Number(this.character.role?.currentExp);
+    const newExp = Number(data.role?.currentExp);
+    const newVer = Number(data.viewVersion) || 0;
+    if (newVer > 0) this.petMinSyncedVer = Math.max(this.petMinSyncedVer || 0, newVer);
     if (data.viewVersion) this.character.viewVersion = data.viewVersion;
     if (data.shopItems) this.shop.items = data.shopItems;
     if (data.potionCooldowns) this.updatePotionCooldowns(data.potionCooldowns);
 
     this.character.role = data.role;
+    this.pendingPetSpends = (this.pendingPetSpends || [])
+      .filter((entry) => String(entry.roleId) === String(data.role?.id));
+    if (this.inFlightPetFeed && String(this.inFlightPetFeed.roleId) !== String(data.role?.id))
+      this.inFlightPetFeed = null;
+    if (String(oldRoleId) === String(data.role?.id) && Number.isFinite(oldExp) &&
+        Number.isFinite(newExp) && newExp < oldExp) {
+      let drop = oldExp - newExp;
+      const remaining = [];
+      for (const entry of this.pendingPetSpends) {
+        if (drop <= 0) {
+          remaining.push(entry);
+        } else if (drop >= entry.amount) {
+          drop -= entry.amount;
+        } else {
+          remaining.push({ ...entry, amount: entry.amount - drop });
+          drop = 0;
+        }
+      }
+      this.pendingPetSpends = remaining;
+      if (drop > 0 && this.inFlightPetFeed &&
+          String(this.inFlightPetFeed.roleId) === String(data.role?.id)) {
+        this.inFlightPetFeed.absorbedDrop = (this.inFlightPetFeed.absorbedDrop || 0) + drop;
+      }
+    }
+    if (!this._applyingFeedReply) {
+      this.pendingPetSpends = this.pendingPetSpends.filter((entry) =>
+        !((newVer > 0 && entry.minSyncedVer > 0 && newVer >= entry.minSyncedVer) ||
+          (Number.isFinite(newExp) && newExp <= entry.settledMaxExp)));
+    }
     this.character.combatPower = data.role?.combatPower ?? 0;
     this.character.inventoryCapacity = normalizeCapacity(data.inventoryCapacity);
     this.character.upgradeExp = data.upgradeExp ?? null;
@@ -882,8 +933,8 @@ export class GameState {
     if (!packet || typeof packet !== 'object') return undefined;
     const { type, data } = packet;
 
-    if (type === 'PET_RESPONSE' || (type === 'SYSTEM_MSG' && data?.notificationId))
-      recordPetRoster(this, packet);
+    const petPacketAccepted = (type === 'PET_RESPONSE' || (type === 'SYSTEM_MSG' && data?.notificationId))
+      ? recordPetRoster(this, packet) !== false : true;
 
     if (type === 'CHAT_HISTORY_RESPONSE') {
       if (Array.isArray(data))
@@ -1055,6 +1106,24 @@ export class GameState {
       if (packet.success && currentRole && roleInfo && sameRole) {
         if (role?.id != null) Object.assign(currentRole, role);
         if (Array.isArray(roleInfo.bagItems)) this.character.bagItems = roleInfo.bagItems;
+      }
+      return undefined;
+    }
+
+    if (type === 'PET_RESPONSE') {
+      const roleInfo = data?.roleInfo;
+      if (petPacketAccepted && roleInfo) {
+        const incomingRoleId = roleInfo.role?.id;
+        const currentRoleId = this.character.role?.id;
+        if (incomingRoleId != null && (currentRoleId == null || incomingRoleId === currentRoleId)) {
+          const previousApplying = this._applyingFeedReply;
+          this._applyingFeedReply = data?.action === 'feed';
+          try {
+            this.setCharacterData(roleInfo);
+          } finally {
+            this._applyingFeedReply = previousApplying;
+          }
+        }
       }
       return undefined;
     }
