@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setTimeout as wait } from 'node:timers/promises';
+import { stripVTControlCharacters } from 'node:util';
 import React from 'react';
 import { render } from 'ink-testing-library';
 import { GameState } from '../src/node/state.mjs';
@@ -8,6 +9,7 @@ import { ManualActions } from '../src/node/manual-actions.mjs';
 import { VIEW_SCREENS } from '../src/node/view-publisher.mjs';
 import { buildGameView } from '../src/node/views.mjs';
 import { ClientApp } from '../src/cli/ui.mjs';
+import { petListLabel } from '../src/cli/screens/pets.mjs';
 import { runClient } from '../src/cli/client.mjs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { EventEmitter, once } from 'node:events';
@@ -87,6 +89,42 @@ test('pet view is a role-scoped snapshot with stats, aptitudes and skills, witho
   assert.equal(view().pets.length, 2);
   state.resetForLogin();
   assert.equal(view().pets.length, 0);
+});
+
+test('pet list colors use quality and active status, independent of locks', () => {
+  for (const [quality, color] of [
+    ['普通', 'whiteBright'], ['优秀', 'blueBright'], ['杰出', '#bb80ff'],
+    ['完美', 'redBright'], ['未鉴定', 'gray'],
+  ]) {
+    for (const locked of [true, false]) {
+      const p = { quality, locked, form: '宝宝', breedingUsed: false };
+      assert.equal(petListLabel(p).color, color);
+      assert.equal(petListLabel({ ...p, active: true }).color, 'greenBright');
+    }
+  }
+});
+
+test('pet list shows breeding or mutation alongside the score, keeping quality in details', async (t) => {
+  const { view, roster, refresh } = setup();
+  roster.pets = [
+    pet('a', { form: 'BABY', mutationTier: 0, breedingUsed: false, appraised: true }),
+    pet('b', { form: 'BABY', mutationTier: 0, breedingUsed: true, locked: true }),
+    pet('c', { form: 'SECOND', mutationTier: 0 }),
+    pet('d', { form: 'MUTANT', mutationTier: 4 }),
+    pet('e', { form: 'SECOND', mutationTier: 2 }),
+  ];
+  refresh();
+  const ui = render(React.createElement(ClientApp, {
+    roles: [{ account: { id: 'a' }, status: { role: { id: owner }, connection: { state: 'online' } },
+      models: { pets: view() } }], selectedRoleId: 'a', screen: 'pets', columns: 128, rows: 36,
+  }));
+  t.after(() => { ui.unmount(); ui.cleanup(); });
+  for (let i = 0; i < 100 && !ui.lastFrame()?.includes('珍兽详情'); i++) await wait(25);
+  const frame = stripVTControlCharacters(ui.lastFrame());
+  const list = frame.split('\n').map((line) => line.split('│')[2]?.trim()).filter((cell) => cell?.endsWith('22,323'));
+  assert.deepEqual(list, ['未繁殖 · 22,323', '已繁殖 · 22,323', '变异0级 · 22,323',
+    '变异4级 · 22,323', '变异2级 · 22,323']);
+  assert.match(frame, /Lv\.28[^\n]*完美/);
 });
 
 test('list is read-only, set active and lock send exact pet id and explicit next state', async () => {
@@ -317,7 +355,7 @@ test('terminal pet tab selects by id, displays numbers and keeps spending behind
   roster.activePetId = first;
   refresh();
   ui.rerender(app(80, 24)); await wait(80);
-  assert.match(ui.lastFrame(), /2 广寒灵螳.*战锁/);
+  assert.match(stripVTControlCharacters(ui.lastFrame()), /2 广寒灵螳.*战锁/);
 });
 
 test('two matching names: reordering is safe, a stale confirmation never applies to a replacement', async (t) => {

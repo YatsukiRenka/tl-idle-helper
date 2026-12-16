@@ -24,12 +24,13 @@ function detailLines(item, model, width) {
     for (const text of wrapDisplay(value, width)) lines.push({ text, color, bold });
   };
   const heading = (text) => add(text + ' ' + '─'.repeat(Math.max(0, width - displayWidth(text) - 1)), 'cyan', true);
-  const form = item.form + (item.mutationTier ? item.mutationTier + '级' : '');
+  const { color, description } = petListLabel(item);
+  const form = item.form === '变异' ? description : item.form;
   const flags = [item.active && '出战中', item.locked && '已锁定',
     item.bound != null && (item.bound ? '已绑定' : '未绑定')].filter(Boolean);
-  add([item.name + item.sex, 'Lv.' + number(item.level), form, item.quality, ...flags].filter(Boolean).join(' · '), 'yellow', true);
+  add([item.name + item.sex, 'Lv.' + number(item.level), form, item.quality, ...flags].filter(Boolean).join(' · '), color, true);
   add([item.species, '悟性 +' + number(item.root), '基础评分 ' + number(item.combatPower),
-    item.form === '宝宝' && item.breedingUsed && '已繁殖'].filter(Boolean).join('   '));
+    item.form !== '变异' && description].filter(Boolean).join('   '));
   const remaining = item.nextExp ? Math.max(0, item.nextExp - (item.exp || 0)) : null;
   add('经验 ' + number(item.exp) + ' / ' + number(item.nextExp) + '   ' +
     (item.disabled.feed && !item.disabled.feed.includes('经验') ? item.disabled.feed : '还需 ' + number(remaining)));
@@ -98,6 +99,18 @@ function PetDetails({ item, model, columns, rows, message, joined }) {
   </${Panel}>`;
 }
 
+const qualityColors = new Map([
+  ['普通', 'whiteBright'], ['优秀', 'blueBright'], ['杰出', '#bb80ff'], ['完美', 'redBright'],
+]);
+
+export function petListLabel(pet) {
+  const color = pet.active ? 'greenBright' : qualityColors.get(pet.quality) ?? 'gray';
+  const description = pet.form === '二代' || pet.form === '变异'
+    ? '变异' + number(pet.mutationTier) + '级'
+    : pet.breedingUsed ? '已繁殖' : '未繁殖';
+  return { color, description };
+}
+
 function PetList({ items, cursor, select, model, columns, rows, message, joined }) {
   const focus = useRequestFocus();
   const double = rows - 1 >= items.length * 2 && columns >= 22;
@@ -119,18 +132,21 @@ function PetList({ items, cursor, select, model, columns, rows, message, joined 
       ${!items.length ? html`<${Text} dimColor>${message}</${Text}>` : null}
       ${items.slice(window.start, window.end).map((p, offset) => {
         const i = window.start + offset;
+        const { color, description } = petListLabel(p);
+        const highlighted = i === cursor && focused;
         const state = (p.active ? '战' : '') + (p.locked ? '锁' : '');
         const prefix = (i < 10 ? (i + 1) % 10 : i + 1) + ' ';
         const compact = width < 22;
         const suffix = ' ' + number(p.level) + (compact ? '' : '级') + (state ? ' ' + state : '');
         const name = truncateDisplay(p.name + (compact ? '' : p.sex), Math.max(2, width - displayWidth(prefix + suffix)));
         return html`<${MouseTarget} key=${p.id} zone="pet-list" flexShrink=${0} flexDirection="column"
-          hint=${p.name + ' · ' + number(p.level) + '级 · ' + p.quality} onClick=${() => select(i)}>
-          <${Selectable} zone="pet-list" selected=${i === cursor && focused} active=${i === cursor}
-            width=${width} color=${p.active ? 'green' : p.locked ? 'yellow' : undefined}>
-            ${prefix + pad(name, width - displayWidth(prefix + suffix)) + suffix}
+          hint=${p.name + ' · ' + number(p.level) + '级 · ' + description} onClick=${() => select(i)}>
+          <${Selectable} zone="pet-list" active=${i === cursor} width=${width}>
+            <${Text} backgroundColor=${highlighted ? '#243249' : undefined}>
+              <${Text} inverse=${highlighted}>${prefix}</${Text}><${Text} color=${color}>${pad(name, width - displayWidth(prefix + suffix))}</${Text}>${suffix}
+            </${Text}>
           </${Selectable}>
-          ${double ? html`<${Text} dimColor wrap="truncate-end">${'  ' + p.quality + ' · ' + number(p.combatPower)}</${Text}>` : null}
+          ${double ? html`<${Text} dimColor wrap="truncate-end">${'  ' + description + ' · ' + number(p.combatPower)}</${Text}>` : null}
         </${MouseTarget}>`;
       })}
     </${MouseTarget}>
