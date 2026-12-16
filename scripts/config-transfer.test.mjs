@@ -19,6 +19,14 @@ const key = TLRuntime.PREFIX + ':config';
 const prefs = TLPolicy.config({ battle: { smart: true }, budget: { moneyReserve: 45678 },
   growth: { skillPriority: [5, 6] }, pets: { feed: true } });
 
+async function waitForFrame(ui, pattern) {
+  for (let i = 0; i < 100; i++) {
+    if (pattern.test(ui.lastFrame() || '')) return;
+    await wait(40);
+  }
+  assert.match(ui.lastFrame() || '', pattern);
+}
+
 async function fixture(t) {
   const home = await mkdtemp(path.join(os.tmpdir(), 'tl-config-'));
   t.after(() => rm(home, { recursive: true, force: true }));
@@ -100,8 +108,9 @@ test('TUI exports with e, switches to another role, previews with i and asks bef
   const roles = accounts.map((account, i) => ({ account,
     status: { connection: { state: 'online' }, role: { id: i + 1 } } }));
   let applied = null;
+  const exportReady = Promise.withResolvers();
   const onCommand = createConfigImportCommand(async (id, request) => {
-    if (request.name === 'exportConfig') return prefs;
+    if (request.name === 'exportConfig') return exportReady.promise;
     if (request.name === 'previewConfigImport') return previewConfigImport(request.args.file, { targetRoleId: 2 });
     if (request.name === 'importConfig') applied = [id, request.args.expectedTargetRoleId];
     return { ok: true };
@@ -110,25 +119,24 @@ test('TUI exports with e, switches to another role, previews with i and asks bef
     selectedRoleId: id, columns: 100, rows: 36, onCommand });
   const ui = render(app('one'));
   t.after(() => { ui.unmount(); ui.cleanup(); });
-  const press = async (key) => { ui.stdin.write(key); await wait(55); };
-  await wait(80);
-  assert.match(ui.lastFrame(), /导出配置/);
-  await press('e');
-  assert.match(ui.lastFrame(), /保存路径/);
-  await press('\x1b[200~' + file + '\x1b[201~');
-  await press('\r');
-  assert.match(ui.lastFrame(), /配置已导出/);
-  await press('\r');
+  const press = async (key, pattern) => {
+    ui.stdin.write(key);
+    await waitForFrame(ui, pattern);
+  };
+  await waitForFrame(ui, /导出配置/);
+  await press('e', /保存路径/);
+  await press('\x1b[200~' + file + '\x1b[201~', /托管 设置/);
+  await press('\r', /正在保存配置/);
+  exportReady.resolve(prefs);
+  await waitForFrame(ui, /配置已导出/);
+  await press('\r', /导出配置/);
   ui.rerender(app('two'));
-  await wait(60);
-  await press('i');
-  assert.match(ui.lastFrame(), /托管 设置/);
-  await press('\r');
-  assert.match(ui.lastFrame(), /配置文件内容/);
-  await press('\r');
-  assert.match(ui.lastFrame(), /确认导入配置/);
+  await waitForFrame(ui, /角色two · tl2/);
+  await press('i', /托管 设置/);
+  await press('\r', /配置文件内容/);
+  await press('\r', /确认导入配置/);
   assert.equal(applied, null);
-  await press('\r');
+  await press('\r', /配置已导入/);
   assert.deepEqual(applied, ['two', 2]);
 });
 
@@ -148,10 +156,7 @@ test('Ctrl+P works for offline roles without logging in or changing the offline 
   });
   t.after(async () => { events.emit('SIGTERM'); await done; });
   const press = async (key) => { ui.stdin.write(key); await wait(60); };
-  const expectFrame = async (pattern) => {
-    for (let i = 0; i < 75 && !pattern.test(ui.lastFrame() || ''); i++) await wait(40);
-    assert.match(ui.lastFrame(), pattern);
-  };
+  const expectFrame = (pattern) => waitForFrame(ui, pattern);
   await expectFrame(/已下线/);
   await press('\x10');
   await press('导出配置');

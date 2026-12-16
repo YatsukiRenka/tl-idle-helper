@@ -356,6 +356,7 @@ test('local game fixture: keyboard → worker → server → panel, including st
   const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
   await once(server, 'listening');
   const packets = [];
+  let releaseFeed;
   const role = { id: owner, nickname: '联调角色', name: '测试', level: 62, currentExp: 5000,
     moneyCopper: 1200, mapId: 5, settings: '{}' };
   const row = pet();
@@ -375,18 +376,27 @@ test('local game fixture: keyboard → worker → server → panel, including st
       if (payload.action === 'lock') row.pet.locked = payload.locked;
       if (payload.action === 'appraise') { row.pet.appraised = true; role.moneyCopper -= 1000; }
       if (payload.action === 'feed') { row.pet.level++; row.pet.exp = 0; role.currentExp -= 80; }
-      reply('PET_RESPONSE', { action: payload.action, requestId: payload.requestId, state: snapshot,
-        petId: payload.petId, roleInfo: roleInfo(), spentExp: payload.action === 'feed' ? 80 : 0 });
+      const answer = () => reply('PET_RESPONSE', { action: payload.action, requestId: payload.requestId,
+        state: snapshot, petId: payload.petId, roleInfo: roleInfo(), spentExp: payload.action === 'feed' ? 80 : 0 });
+      // Hold the first receipt until the worker has switched away from the pet screen.
+      if (payload.action === 'feed' && !releaseFeed) releaseFeed = answer;
+      else answer();
     });
   });
   const events = new EventEmitter();
   const exit = Promise.withResolvers();
-  let ui;
+  let ui, leftPets = false;
   const url = 'ws://127.0.0.1:' + server.address().port + '/ws?multi=1';
   const done = runClient([account], home, { process: events }, {
-    spawnWorker: (options) => new Worker(new URL('../src/node/worker.mjs', import.meta.url), {
-      ...options, env: { ...process.env, TL_SERVER_URL: url, TL_HOME: home, TL_NO_UPDATE: '1' },
-    }),
+    spawnWorker(options) {
+      const worker = new Worker(new URL('../src/node/worker.mjs', import.meta.url), {
+        ...options, env: { ...process.env, TL_SERVER_URL: url, TL_HOME: home, TL_NO_UPDATE: '1' },
+      });
+      worker.on('message', (msg) => {
+        if (msg.type === 'view' && msg.screen === 'shop') leftPets = true;
+      });
+      return worker;
+    },
     renderClient(tree) {
       ui = render(tree);
       return { waitUntilExit: () => exit.promise, unmount() { ui.unmount(); ui.cleanup(); exit.resolve(); } };
@@ -412,16 +422,27 @@ test('local game fixture: keyboard → worker → server → panel, including st
   await press('\x10'); await press('珍兽'); await press('\r');
   await until(() => ui.lastFrame()?.includes('广寒灵螳'), 'first view');
   assert.equal(packets[0].action, 'list');
+  await press('r');
+  await until(() => packets.filter((p) => p.action === 'list').length >= 2 &&
+    ui.lastFrame()?.includes('珍兽列表已刷新'), 'extra read-only refresh');
   await press('s');
   await until(() => ui.lastFrame()?.includes('出战中'), 'summon');
   await press('l');
   await until(() => ui.lastFrame()?.includes('已锁定'), 'lock');
-  await press('a'); await press('\r');
-  await until(() => ui.lastFrame()?.includes('完美'), 'appraise');
-  await press('t'); await press('\r');
-  await until(() => row.pet.level === 29, 'first feed');
+  await press('a');
+  await until(() => ui.lastFrame()?.includes('确认鉴定？'), 'appraisal confirmation');
+  await press('\r');
+  await until(() => /Lv\.28[^\n]*完美/.test(ui.lastFrame() || ''), 'appraisal in pet details');
+  await press('t');
+  await until(() => ui.lastFrame()?.includes('确认喂养'), 'feed confirmation');
+  await press('\r');
+  await until(() => releaseFeed, 'first feed');
   await press(']');
-  await wait(460);
+  await until(() => leftPets, 'worker on shop view');
+  releaseFeed();
+  await until(() => ui.lastFrame()?.includes('已停止连续喂养'), 'feed cancelled');
   assert.equal(row.pet.level, 29);
-  assert.deepEqual(packets.map((p) => p.action), ['list', 'summon', 'lock', 'appraise', 'feed']);
+  const writes = packets.filter((p) => p.action !== 'list').map((p) => p.action);
+  assert.deepEqual(writes, ['summon', 'lock', 'appraise', 'feed']);
+  assert.equal(packets.filter((p) => p.action === 'feed').length, 1);
 });
