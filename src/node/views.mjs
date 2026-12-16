@@ -6,6 +6,7 @@ import { sectName } from './names.mjs';
 import { gemAttributeEntries } from './gem-stats.mjs';
 import { deriveAttributes } from './attributes.mjs';
 import { qinhuangEligibility } from './manual-actions.mjs';
+import { buildPetView } from './pets.mjs';
 
 const ATTRIBUTE_NAMES = Object.freeze({
   1: 'hp', 2: 'mp', 3: 'ext_atk', 4: 'int_atk', 5: 'ext_def', 6: 'int_def',
@@ -1176,6 +1177,7 @@ export function buildGameView(screen, context) {
     role: modelRole,
     bag: modelBag,
     skills: modelSkills,
+    pets: buildPetView,
     shop: modelShop,
     workshop: modelWorkshop,
     social: modelSocial,

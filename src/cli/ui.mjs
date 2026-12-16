@@ -8,6 +8,7 @@ import { BagScreen } from './bag-screen.mjs';
 import { SkillsScreen } from './skills-screen.mjs';
 import { ShopScreen } from './shop-screen.mjs';
 import { WorkshopScreen } from './screens/workshop.mjs';
+import { PetsScreen } from './screens/pets.mjs';
 import { AutopilotScreen } from './screens/autopilot.mjs';
 import { UiOverlay, configImportDisclosure, helpPageSize, helpRows } from './ui-overlays.mjs';
 import { displayWidth, formatLargeNumber, formatMoney, truncateDisplay } from './ui-format.mjs';
@@ -15,6 +16,7 @@ import { ActionBarDividersContext, findMouseTarget, FocusContext, HoverContext, 
   ScreenActionsContext, Selectable, SubTabs, listMove, useFocusZone, useListWindow, useRequestFocus } from './ui-layout.mjs';
 import { actionMatches, ActionBar, RowMenu, runButton, useClientFocus } from './ui-navigation.mjs';
 import { sectName } from '../node/names.mjs';
+import { configExportName } from './config-export.mjs';
 
 const html = htm.bind(React.createElement);
 const ScreenInputContext = React.createContext(null);
@@ -45,6 +47,7 @@ const SCREEN_COMPONENTS = Object.freeze({
   role: CharacterScreen,
   bag: BagScreen,
   skills: SkillsScreen,
+  pets: PetsScreen,
   shop: ShopScreen,
   workshop: WorkshopScreen,
   social: SocialScreen,
@@ -281,7 +284,7 @@ function preparingRole(overlay) {
   return null;
 }
 
-function ScreenContent({ screen, model, status, params, roleId, overlayOpen, columns, rows, onAction, onPreview, onCommand, onNavigate, onToast, onRequestImport }) {
+function ScreenContent({ screen, model, status, params, roleId, overlayOpen, columns, rows, onAction, onPreview, onCommand, onNavigate, onToast, onRequestImport, onRequestExport }) {
   const Component = SCREEN_COMPONENTS[screen];
   useFocusZone('content', { main: true, staticPanel: true, enabled: !Component });
   if (!Component) {
@@ -292,7 +295,7 @@ function ScreenContent({ screen, model, status, params, roleId, overlayOpen, col
   }
   return html`<${Component} model=${model ?? {}} status=${status ?? undefined} params=${params} roleId=${roleId} overlayOpen=${overlayOpen} columns=${columns} rows=${rows}
     onAction=${onAction} onPreview=${onPreview} onCommand=${onCommand} onNavigate=${onNavigate} onToast=${onToast}
-    onRequestImport=${onRequestImport} />`;
+    onRequestImport=${onRequestImport} onRequestExport=${onRequestExport} />`;
 }
 
 function Roster({ roles, selectedRoleId, onSelectRole, onAdd, onAccountMenu, rows, columns, wide }) {
@@ -724,6 +727,20 @@ export function ClientApp({
     else setOverlay(configImportConfirmation({ ...active, preview }, roles));
   };
 
+  const lastExport = React.useRef('');
+  const beginConfigExport = React.useCallback(() => {
+    if (!selectedRole) return toast('请先选择导出配置的角色', 'warning');
+    requestAction({
+      kind: 'command', name: 'exportConfig', roleId,
+      input: {
+        kind: 'text', title: '导出配置 · ' + roleLabel(selectedRole), label: '保存路径（文件名或已有目录）',
+        initial: configExportName(), replaceInitial: true, maxLength: 4096, configExport: true,
+        validate: (value) => value.trim() ? '' : '请输入保存路径',
+        build: (value) => ({ path: value.trim(), expectedTargetRoleId: characterId }),
+      },
+    });
+  }, [selectedRole, roleId, characterId, requestAction, toast]);
+
   const beginConfigImport = React.useCallback((targetRoleId = roleIdRef.current) => {
     const target = roles.find((role) => String(role.account?.id) === String(targetRoleId));
     if (!target) {
@@ -733,7 +750,8 @@ export function ClientApp({
     requestAction({
       kind: 'command', name: 'importConfig', roleId: targetRoleId,
       input: {
-        kind: 'text', title: '导入配置', label: '网页版导出文件路径', maxLength: 4096,
+        kind: 'text', title: '导入配置 · ' + roleLabel(target), label: '控制台或网页版配置文件路径', maxLength: 4096,
+        initial: lastExport.current, replaceInitial: true,
         validate: (value) => value.trim() ? '' : '请输入文件路径',
         build: (value) => ({ path: value.trim() }),
         configPreview: true,
@@ -758,7 +776,7 @@ export function ClientApp({
     }));
     const entries = buttons.flatMap((button) => {
       const captured = button.resolve ? button.resolve() : button;
-      if (!captured || captured.binding === 'account-online') return [];
+      if (!captured || captured.binding === 'account-online' || captured.configTransfer) return [];
       return [{
         id: captured.binding, kind: 'button', label: captured.label, key: captured.key || '', reason: captured.reason,
       }];
@@ -767,7 +785,10 @@ export function ClientApp({
       { id: 'toggle-log', kind: 'button', label: logVisible ? '隐藏日志' : '显示日志', key: 'Ctrl+L' },
       ...(update?.state === 'available' ? [{ id: 'update-cli', kind: 'button', label: `更新 CLI 到 ${update.version}`, key: '' }] : []),
       ...pageEntries, ...entries,
-      ...(roleId == null ? [] : [{ id: 'import-config', kind: 'button', label: '导入配置', key: '' }]),
+      ...(roleId == null ? [] : [
+        { id: 'export-config', kind: 'button', label: '导出配置', key: '' },
+        { id: 'import-config', kind: 'button', label: '导入配置', key: '' },
+      ]),
       ...(roleId == null ? [] : [{
         id: 'account-offline', kind: 'button', goOffline: selectedRole?.account?.offline !== true,
         label: (selectedRole?.account?.offline === true ? '上线 ' : '下线 ') + roleLabel(selectedRole),
@@ -816,6 +837,19 @@ export function ClientApp({
       return;
     }
     const args = buildInputArgs(active.input, active.value, active.action.args || {});
+    if (active.input.configExport) {
+      const pending = { ...active, busy: true, error: '' };
+      setOverlay(pending);
+      void requestCommand('exportConfig', args, {
+        roleId: active.action.roleId, silent: true, keepOverlay: true,
+      }).then((result) => {
+        if (result?.filePath) lastExport.current = result.filePath;
+        if (overlayRef.current !== pending) return;
+        if (!result?.filePath) setOverlay({ ...active, error: result?.message || '导出配置失败' });
+        else setOverlay({ type: 'configExported', filePath: result.filePath });
+      });
+      return;
+    }
     if (active.input.configPreview) {
       const importToken = `${Date.now()}-${Math.random()}`;
       setOverlay({ ...active, busy: true, importToken, error: '' });
@@ -937,6 +971,8 @@ export function ClientApp({
         else toast('目标已变化，请重新选择', 'warning');
       } else if (selected.id === 'update-cli') {
         openUpdate();
+      } else if (selected.id === 'export-config') {
+        beginConfigExport();
       } else if (selected.id === 'import-config') {
         beginConfigImport(active.roleId);
       } else if (selected.id === 'account-offline') {
@@ -1135,6 +1171,10 @@ export function ClientApp({
       }
       return true;
     }
+    if (active.type === 'configExported') {
+      if (key.return) closeOverlay();
+      return true;
+    }
     if (active.type === 'input') {
       if (active.busy) return true;
       if (key.return) {
@@ -1305,6 +1345,7 @@ export function ClientApp({
     }
 
     if (active.type === 'input') {
+      if (active.busy) return;
       const maximum = active.input.maxLength ?? 1000;
       const previous = active.replaceInitial ? '' : active.value;
       if (previous.length + pasted.length <= maximum) {
@@ -1473,7 +1514,7 @@ export function ClientApp({
                 overlayOpen=${overlayOpen} columns=${screenColumns} rows=${contentRows}
                 onAction=${requestAction} onPreview=${previewAction}
                 onCommand=${requestCommand} onNavigate=${navigate} onToast=${toast}
-                onRequestImport=${() => beginConfigImport()} />
+                onRequestImport=${() => beginConfigImport()} onRequestExport=${beginConfigExport} />
               </${ActionBarDividersContext.Provider}>
             </${Box}>
             ${!overlay || rowMenu ? html`<${ActionBar} buttons=${buttons} buttonIndex=${buttonIndex}

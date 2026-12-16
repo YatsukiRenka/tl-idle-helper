@@ -101,11 +101,20 @@ After an untagged read or a sale times out, its reservation blocks requests that
 | `sendChat` | `content` and optionally one of `roleEquipId` or `bagItemId` | `CHAT_SEND` in `world` |
 | `onlineList`, `leaderboard` | | `GET_ONLINE_LIST`, `GET_LEADERBOARD` |
 | `playerDetail` | `roleId` | `GET_PLAYER_INFO` |
+| `listPets` | none | Refresh carried pets without an automation hold |
+| `setPetActive` | `roleId`, `petId`, `active`, `expectedActiveId` | Summon or recall |
+| `setPetLock` | `roleId`, `petId`, `locked` | Set the lock explicitly |
+| `feedPet` | `roleId`, `petId`, `expectedLevel`, `expectedExp`, `ownerLevel`, `mode`, `confirmed` | One level, maximum, or a cancellable series to 30 |
+| `stopPetFeed` | none | Stop after the current request |
+| `appraisePet` | `roleId`, `petId`, `expectedLevel`, `confirmed` | Appraise at the keeper for 10 silver |
+
+The pet screen uses the account worker's game role ID in addition to the client account ID. It sends one explicit request per action, identified by a request UUID. A failed or unconfirmed spend is not retried. The `to30` mode sends separate `one` requests and checks each new level before continuing. Leaving the pet screen, switching accounts, disconnecting or quitting cancels subsequent steps. A request already sent may still complete.
 
 ## Views
 
 Send `{ type: 'view', screen, params }` to replace this worker's subscription. Use `screen: null` to unsubscribe. A worker can be playing or receiving packets without any view subscribed. Parameters are optional and screen-specific. A fresh subscription sends its first model even if the data matches the previous subscription.
 
+- **`pets`**. While selected and online, the worker requests the list on entry and refreshes it every 15 seconds when available. The view provides carried pets, capacity, current owner resources, appraisal location, pending feed status and per-action unavailability reasons. List selections and confirmations use pet IDs, independent of row order and name. Appraisal and travel are separate confirmed actions.
 - **`battle`**. `map`, `stage`, `partySize`, `battleSeconds`, `rates`, `player`, `party`, `monsters`, `skills`, `buffs`, `lastDrop`, and `death`. Unit rows contain identity, level, HP/MP resources (`current`, `max`, `percent`), rage and revival state. Battle units also expose converted `stunUntil`, `petPotionReadyAt`, and `qinhuangDanceEndsAt` timestamps plus `stunSeconds`, `petPotionSeconds`, and `qinhuangDanceSeconds` countdowns. Skills carry bar slot, ID, name, level, cooldown seconds, guard state, and queued flag. Buffs and all combat deadlines use the latest accepted frame's server clock offset. `lastDrop` contains the latest successful `COMBAT_REWARD` receipt with drops, shaped as `{ at, items }`. The core receives complete `COMBAT_STATE` packets and reconstructed delta frames for channel statistics. The worker's cached battle state and views omit `logs`. Optional `params.skillOrder` supplies the role's local order of skill IDs.
 - **`maps`**. `currentMapId`, `battleStage`, `battleRunning`, `regions: [{ name, maps }]`. Each map includes level or level range, type, description, entry costs and owned counts, monsters, leaders, bosses, eligibility, and rates where measured. Monster reads update the map's detail rows.
 - **`party`**. Current map, latest `parties` from BROWSE, and `myParty`. Party rows contain ID, leader, floor/map, member count, capacity, started and leader flags, and members when supplied. `floorEligibility[mapId].createReason` and each row's `joinReasons[mapId]` provide the same refusal text checked by manual create and join actions. An empty string means the action is available.
