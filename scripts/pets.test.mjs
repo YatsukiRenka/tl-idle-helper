@@ -788,7 +788,8 @@ test('local game fixture: keyboard → worker → server → panel, including st
   await press('s');
   await until(() => ui.lastFrame()?.includes('出战中'), 'summon');
   await press('l');
-  await until(() => ui.lastFrame()?.includes('已锁定'), 'lock');
+  // The completion toast can arrive before the new roster. Open the next confirmation on the locked row.
+  await until(() => /Lv\.28[^\n]*已锁定/.test(ui.lastFrame() || ''), 'lock in pet details');
   await press('a');
   await until(() => ui.lastFrame()?.includes('确认鉴定？'), 'appraisal confirmation');
   await press('\r');

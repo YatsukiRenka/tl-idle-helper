@@ -107,6 +107,16 @@ After an untagged read or a sale times out, its reservation blocks requests that
 | `feedPet` | `roleId`, `petId`, `expectedLevel`, `expectedExp`, `ownerLevel`, `mode`, `confirmed` | One level, maximum, or a cancellable series to 30 |
 | `stopPetFeed` | none | Stop after the current request |
 | `appraisePet` | `roleId`, `petId`, `expectedLevel`, `confirmed` | Appraise at the keeper for 10 silver |
+| `renamePet`, `releasePet` | Confirmed pet, plus `name` for rename | Rename or permanently release a carried pet |
+| `setPetPotion` | `roleId`, `expectedSettings`, `confirmed`, `enabled`, `threshold` | Save the character's auto-heal option and integer threshold of 1 to 99 |
+| `raisePetRoot`, `learnPetSkill`, `rebirthPet` | Confirmed pet, `bagItemId`, `expectedMaterial` | Use one selected stack at the keeper, checking its binding and remaining quantity |
+| `petBreedingList` | `roleId`, optional `petId`, `page`, `species`, `sex`, `minQuality`, `onlyCompatible` | Read one hall page |
+| `petBreedingDetail` | `roleId`, optional `petId`, `listingId` | Read current partner details and remember the revision |
+| `publishPetBreeding`, `updatePetBreeding` | Confirmed pet, `conditions` | Submit minimum quality, root, average and aptitude requirements |
+| `startPetBreeding` | Confirmed pet, `listingId`, `revision` | Check the last detail and current eligibility before pairing |
+| `soloPetBreeding`, `cancelPetBreeding`, `claimPetBreeding` | Confirmed pet | Use one cage, withdraw a waiting listing or collect a completed pairing |
+
+A confirmed pet in the new care and breeding actions requires `roleId`, `petId`, `confirmed: true` and the view's `stamp` as `expectedPet`. The worker checks the selected pet and material again immediately before sending. The stamp covers the pet version and relevant attributes. An unchanged periodic refresh keeps it valid. Breeding hall read results are returned only to the requesting screen. Carried pets, boarded pets, free slots and available material stacks come from the character's pet view.
 
 The pet screen uses the account worker's game role ID in addition to the client account ID. It sends one explicit request per action, identified by a request UUID. A failed or unconfirmed spend is not retried. The `to30` mode sends separate `one` requests and checks each new level before continuing. Leaving the pet screen, switching accounts, disconnecting or quitting cancels subsequent steps. A request already sent may still complete.
 

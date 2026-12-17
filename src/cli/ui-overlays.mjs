@@ -121,16 +121,17 @@ export function UiOverlay({ overlay, columns, rows, joinBottom, wide, onRow, onW
     const cancel = overlay.selected === 1;
     const maxLines = Math.max(1, rows - (joinBottom ? 2 : 3));
     const allLines = wrapDisplay(overlay.text, width);
-    const available = Math.max(1, maxLines - (overlay.scrollable ? 1 : 0));
+    const scrolling = overlay.scrollable && allLines.length > maxLines;
+    const available = Math.max(1, maxLines - (scrolling ? 1 : 0));
     const offset = overlay.scrollable ? Math.max(0, Math.min(allLines.length - available, overlay.offset || 0)) : 0;
     const lines = allLines.slice(offset, offset + available);
     return card(overlay.title || '请确认', html`<${React.Fragment}>
       <${Text}>${lines.join('\n')}</${Text}>
       <${Box} gap=${1}>
-        <${Selectable} selected=${!cancel} onClick=${() => onRow(0)}>［Enter 确认］</${Selectable}>
-        <${Selectable} selected=${cancel} onClick=${() => onKey('', { escape: true })}>［Esc 取消］</${Selectable}>
+        <${Selectable} selected=${!cancel} onClick=${() => onRow(0)}>${cancel && overlay.action?.defaultCancel ? '［← 选择确认］' : '［Enter 确认］'}</${Selectable}>
+        <${Selectable} selected=${cancel} onClick=${() => onKey('', { escape: true })}>${cancel && overlay.action?.defaultCancel ? '［Enter 取消］' : '［Esc 取消］'}</${Selectable}>
       </${Box}>
-      ${overlay.scrollable ? hints(`${offset ? '↑' : ''}　${offset + available < allLines.length ? '↓ 滚动详情' : 'End'}`) : null}
+      ${scrolling ? hints(`${offset ? '↑' : ''}　${offset + available < allLines.length ? '↓ 滚动详情' : '已到底'}`) : null}
     </${React.Fragment}>`);
   }
 

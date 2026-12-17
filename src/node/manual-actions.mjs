@@ -3,6 +3,8 @@ import { TLPolicy } from '../core/policy.mjs';
 import { legacySkillCost, legacySkillCanUpgrade } from './skill-cost.mjs';
 import { levelUpThreshold } from './leveling.mjs';
 import { petActions, petFromReply, petPlan } from './pets.mjs';
+import { careLabels, careResult } from './pet-care.mjs';
+import { breedingReads, breedingReadResult, breedingWrites, breedingResult } from './pet-breeding.mjs';
 
 export const MANUAL_COMMAND_TYPES = Object.freeze([
   'COMBAT_START', 'COMBAT_STOP', 'COMBAT_QUEUE_SKILL', 'ENTER_MAP', 'GET_MONSTER_TMPL',
@@ -29,7 +31,7 @@ const GAME_ACTIONS = new Set([
   'equip', 'takeOff', 'setEquipmentLock', 'levelUp', 'useItem', 'sellItem', 'sellBatch',
   'deposit', 'withdraw', 'inlayGem', 'synthesizeGems', 'saveSettings', 'upgradeHeart', 'setStance', 'setRageSkill',
   'upgradeLegacySkill', 'buyShopItem', 'sendChat',
-  'setPetActive', 'setPetLock', 'feedPet', 'appraisePet',
+  'setPetActive', 'setPetLock', 'feedPet', 'appraisePet', ...Object.keys(careLabels), ...Object.keys(breedingWrites),
 ]);
 
 const ACTION_LABELS = Object.freeze({
@@ -45,7 +47,7 @@ const ACTION_LABELS = Object.freeze({
   upgradeHeart: '升级心法', setStance: '设置姿态技能', setRageSkill: '设置怒气技能',
   upgradeLegacySkill: '升级技能', buyShopItem: '购买', sendChat: '发送聊天',
   listPets: '刷新珍兽', setPetActive: '出战切换', setPetLock: '珍兽锁定',
-  feedPet: '珍兽喂养', appraisePet: '品质鉴定',
+  feedPet: '珍兽喂养', appraisePet: '品质鉴定', ...careLabels, ...breedingReads, ...breedingWrites,
   onlineList: '刷新在线列表', leaderboard: '刷新排行榜', playerDetail: '查看玩家资料',
 });
 
@@ -913,6 +915,7 @@ export class ManualActions {
       return { ok: false, message: '正在处理珍兽操作，请稍候', data: null };
     }
     this.petJob = job;
+    if (Object.hasOwn(breedingReads, name)) this.state.petBreedingPreview = null;
     try {
       const result = await this.executeSingle(name, args);
       if (result.ok || name === 'listPets') this.petReadError = result.ok ? '' : result.message;
@@ -983,7 +986,7 @@ export class ManualActions {
       this.activeTasks--;
     }
     if (gameAction) this.holdAutopilot();
-    if (name !== 'listPets') this.logResult(result, label);
+    if (name !== 'listPets' && !Object.hasOwn(breedingReads, name)) this.logResult(result, label);
     return result;
   }
 
@@ -1157,6 +1160,12 @@ export class ManualActions {
       if (!ok) this.clearPotionUses(plan.potionKinds);
       if (ok && plan.type === 'PET_COMMAND') {
         const data = packet.data;
+        if (Object.hasOwn(breedingReads, name)) {
+          // The hall may reply without a roster. When present it must pass the normal freshness checks.
+          if (data.state && this.state.lastAcceptedPetPacket !== packet)
+            return { ok: false, message: '繁殖信息已过期，请刷新大厅' };
+          return breedingReadResult(plan, data, this.state, args);
+        }
         const spentExp = Number(data?.spentExp) || 0;
         if (name !== 'listPets') {
           if (this.state.lastAcceptedPetPacket !== packet)
@@ -1178,6 +1187,12 @@ export class ManualActions {
         if (!Array.isArray(data?.state?.pets) || !this.state.petRoster) {
           return { ok: false, message: '服务器已回复但缺少珍兽状态，请先刷新核对', data: null };
         }
+        if (Object.hasOwn(breedingWrites, name)) {
+          this.state.petBreedingPreview = null;
+          return breedingResult(plan, data, this.state.petRoster, rosterAtSend);
+        }
+        if (Object.hasOwn(careLabels, name))
+          return careResult(plan, data, this.state.petRoster, rosterAtSend, data.message || serverMessage);
         const entry = name === 'listPets' ? null : petFromReply(data, plan.payload.petId, this.state.petRoster);
         if ((name === 'appraisePet' && !entry?.appraised) ||
             (name === 'setPetLock' && entry?.locked !== args.locked) ||
@@ -1264,7 +1279,7 @@ export class ManualActions {
       waiter.timer = setTimeout(() => {
         this.removeWaiter(waiter);
         this.retainLateReservation(waiter, reservation);
-        if (plan.type === 'PET_COMMAND' && plan.payload.action !== 'list') {
+        if (plan.type === 'PET_COMMAND' && !['list', 'breedingList', 'breedingDetail'].includes(plan.payload.action)) {
           this.state.petRoster = null;
           reject(new Error('珍兽操作响应超时，结果未确认，请先刷新核对'));
         } else reject(new Error('响应超时，请重试'));

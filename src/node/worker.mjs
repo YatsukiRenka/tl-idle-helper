@@ -998,6 +998,7 @@ async function runLocked() {
     if (next !== 'online' && connectionStatus.state === 'online') {
       manual.clearPending('连接已断开，正在等待重连');
       state.petRoster = null;
+      state.petBreedingPreview = null;
       manual.petReadError = '';
       nextPetRead = 0;
     }
@@ -1747,7 +1748,10 @@ async function runLocked() {
       if (quitting || reloadRequested) return;
       const { screen, params } = request;
       if (screen !== null && !VIEW_SCREENS.has(screen)) return;
-      if (petsVisible && screen !== 'pets') manual.cancelPetFeeding();
+      if (petsVisible && screen !== 'pets') {
+        state.petBreedingPreview = null;
+        manual.cancelPetFeeding();
+      }
       if (!petsVisible && screen === 'pets') nextPetRead = 0;
       petsVisible = screen === 'pets';
       refreshVisiblePets();

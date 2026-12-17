@@ -678,7 +678,7 @@ export function ClientApp({
         : await onAction(targetRoleId, { name: action.name, args });
       const message = result?.message || (result?.ok === false ? '操作失败' : '操作已发送');
       if (!action.silent) toast(message, result?.ok === false ? 'warning' : 'success');
-      if (result?.ok === true) action.onSuccess?.();
+      if (result?.ok === true) action.onSuccess?.(result);
       return result;
     } catch (error) {
       if (!action.silent) toast(sanitizeError(error), 'warning');
@@ -690,6 +690,7 @@ export function ClientApp({
     const confirmation = actionConfirmation(action);
     if (confirmation) {
       setOverlay({ type: 'confirm', title: action.confirmTitle || '请确认', text: String(confirmation),
+        selected: action.defaultCancel ? 1 : 0, scrollable: Boolean(action.scrollable),
         action: { ...action, roleId: action.roleId ?? roleIdRef.current } });
       return;
     }
@@ -837,6 +838,11 @@ export function ClientApp({
       return;
     }
     const args = buildInputArgs(active.input, active.value, active.action.args || {});
+    if (active.input.onSubmit) {
+      closeOverlay();
+      active.input.onSubmit(args);
+      return;
+    }
     if (active.input.configExport) {
       const pending = { ...active, busy: true, error: '' };
       setOverlay(pending);
@@ -872,7 +878,7 @@ export function ClientApp({
       return;
     }
     confirmOrSend({ ...active.action, args });
-  }, [confirmOrSend, requestCommand, roleLabel, selectedRole]);
+  }, [closeOverlay, confirmOrSend, requestCommand, roleLabel, selectedRole]);
 
   const submitAccount = React.useCallback(async () => {
     const active = overlayRef.current;

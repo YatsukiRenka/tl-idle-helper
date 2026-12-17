@@ -1,14 +1,12 @@
 import { randomUUID } from 'node:crypto';
+import { breedingPlan, breedingReads, breedingSnapshot, breedingWrites, breedReason, freeSlots } from './pet-breeding.mjs';
 import { TLPolicy } from '../core/policy.mjs';
+import { careLabels, carePlan, petMaterials, petTraits, settingsStamp, number, text, same, qualities, stamp } from './pet-care.mjs';
 
-const qualities = { extAtk: '外功', intAtk: '内功', hp: '血量', defense: '防御' };
 const forms = { BABY: '宝宝', SECOND: '二代', MUTANT: '变异', ADULT: '成年' };
 const attributes = ['hp', 'extAtk', 'intAtk', 'extDef', 'intDef', 'critRate', 'critDef', 'avoidance',
   'precision', 'iceDef', 'fireDef', 'poisonDef', 'holyDef', 'iceAtk', 'fireAtk', 'poisonAtk', 'holyAtk',
   'iceIgnoreDef', 'fireIgnoreDef', 'poisonIgnoreDef', 'holyIgnoreDef'];
-const number = (n) => n != null && n !== '' && Number.isFinite(Number(n)) ? Number(n) : null;
-const text = (s) => String(s ?? '').replace(/[\u0000-\u001f\u007f]/gu, ' ').trim();
-const same = (a, b) => String(a ?? '') === String(b ?? '');
 const appraisalFee = 1000; // 铜
 
 function petEntry(entry, activeId) {
@@ -24,9 +22,10 @@ function petEntry(entry, activeId) {
     const value = number(entry.stats?.[key]);
     if (value !== null) stats[key] = value;
   }
-  return {
+  const result = {
+    ...petTraits(entry),
     id: pet.id, name: text(pet.name) || text(pet.speciesName) || '未命名',
-    species: text(pet.speciesName), sex: pet.sex === 'MALE' ? '♂' : pet.sex === 'FEMALE' ? '♀' : '',
+    sex: pet.sex === 'MALE' ? '♂' : pet.sex === 'FEMALE' ? '♀' : '',
     form: forms[pet.form] || text(pet.form), mutationTier: number(pet.mutationTier),
     level: number(pet.level), root: number(pet.rootRank), exp: number(pet.exp), nextExp: number(entry.nextExp),
     minimumLevel: Math.max(number(entry.minimumOwnerLevel) || 1, number(pet.level) || 1),
@@ -37,6 +36,10 @@ function petEntry(entry, activeId) {
     skillCap: number(entry.skillCap), combatPower: number(entry.combatPower),
     average: number(entry.average), aptitudes, stats,
   };
+  result.stamp = stamp([result.id, pet.version, result.name, result.status, result.active, result.locked,
+    result.level, result.exp, result.appraised, result.quality, result.root, result.skills, result.skillCap,
+    result.birth, result.breedingUsed, result.rebirthRange, result.form, result.sexId, result.speciesId]);
+  return result;
 }
 
 function olderThanRoster(raw, roster, viewVersion = null) {
@@ -95,7 +98,8 @@ export function recordPetRoster(state, packet) {
   if (stalePetRoster(packet, raw, roster, { viewVersion, serverTime, currentViewVersion })) return false;
   if (!Array.isArray(raw?.pets)) {
     if (packet.type === 'PET_RESPONSE' && packet.success &&
-        ['feed', 'lock', 'summon', 'appraise'].includes(data?.action)) state.petRoster = null;
+        ['feed', 'lock', 'summon', 'appraise', 'settings', 'rename', 'release', 'root', 'book', 'rebirth',
+          'publishBreeding', 'updateBreeding', 'cancel', 'claim', 'startBreeding', 'startSoloBreeding'].includes(data?.action)) state.petRoster = null;
     return true;
   }
   const owned = raw.pets.filter((row) => row?.pet?.status === 'OWNED' && row.pet.id != null && row.pet.id !== '');
@@ -110,7 +114,10 @@ export function recordPetRoster(state, packet) {
     viewVersion: viewVersion ?? (currentViewVersion || null),
     roleId, activeId: raw.activePetId ?? null, capacity: number(raw.capacity),
     reserved: number(raw.reserved) || 0, boarded: (raw.boardedPets?.length || 0) + raw.pets.length - owned.length,
-    marketCount: raw.marketPets?.length || 0, autoPotion: raw.autoPotion,
+    ...breedingSnapshot(raw, petEntry),
+    books: (Array.isArray(raw.books) ? raw.books : []).filter(b => b?.itemId && text(b.skill))
+      .map(b => ({ itemId: number(b.itemId), skill: text(b.skill) })),
+    marketCount: raw.marketPets?.length || 0, autoPotion: raw.autoPotion == null ? null : Boolean(raw.autoPotion),
     potionThreshold: number(raw.potionThreshold), pendingRewards: number(raw.pendingRewards),
     pets: owned.map((entry) => petEntry(entry, raw.activePetId)),
   };
@@ -156,11 +163,15 @@ export function buildPetView({ state, manual }) {
     ...roster, ...owner, ready: Boolean(roster), loading: manual?.petJob?.name === 'listPets',
     loadingError: manual?.petReadError || '', feedingId: batchJob ? batchJob.petId : null,
     stopping: Boolean(batchJob?.cancelled),
-    pets: (roster?.pets || []).map((pet) => ({ ...pet, disabled: disabledActions(owner, pet) })),
+    freeSlots: roster ? Math.max(0, freeSlots(roster)) : null,
+    materials: roster ? petMaterials(state, roster) : [],
+    settingsStamp: roster ? settingsStamp(roster) : null,
+    pets: (roster?.pets || []).map((pet) => ({ ...pet, disabled: { ...disabledActions(owner, pet), breed: breedReason(pet, roster) } })),
   };
 }
 
-export const petActions = new Set(['listPets', 'setPetActive', 'setPetLock', 'feedPet', 'appraisePet']);
+export const petActions = new Set(['listPets', 'setPetActive', 'setPetLock', 'feedPet', 'appraisePet',
+  ...Object.keys(careLabels), ...Object.keys(breedingReads), ...Object.keys(breedingWrites)]);
 
 export function petPlan(name, args, state) {
   const roster = state.petRoster;
@@ -173,6 +184,9 @@ export function petPlan(name, args, state) {
   if (name === 'listPets') return send('list', {}, '珍兽列表已刷新');
   if (!same(args.roleId, owner.roleId) || !same(roster?.roleId, owner.roleId))
     return { error: '角色或珍兽列表已变化，请刷新' };
+  if (Object.hasOwn(breedingReads, name) || Object.hasOwn(breedingWrites, name))
+    return breedingPlan(name, args, state, owner, send);
+  if (Object.hasOwn(careLabels, name)) return carePlan(name, args, state, owner, send);
   const pet = roster.pets.find((row) => same(row.id, args.petId));
   if (!pet) return { error: '珍兽已不在随身列表，请重新选择' };
   const disabled = disabledActions(owner, pet);
