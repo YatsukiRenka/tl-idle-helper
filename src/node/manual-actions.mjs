@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { MarketSession } from './market.mjs';
 import { TLPolicy } from '../core/policy.mjs';
 import { legacySkillCost, legacySkillCanUpgrade } from './skill-cost.mjs';
 import { levelUpThreshold } from './leveling.mjs';
@@ -11,7 +12,7 @@ export const MANUAL_COMMAND_TYPES = Object.freeze([
   'QINHUANG_COMMAND', 'EQUIP_ITEM', 'SET_EQUIPMENT_LOCK', 'LEVEL_UP', 'USE_ITEM',
   'SHOP_SELL', 'SHOP_SELL_BATCH', 'WAREHOUSE_DEPOSIT', 'WAREHOUSE_WITHDRAW',
   'GET_POTION_LIST', 'UPDATE_SETTINGS', 'UPGRADE_SKILL', 'SHOP_BUY', 'CHAT_SEND',
-  'GET_ONLINE_LIST', 'GET_LEADERBOARD', 'GET_PLAYER_INFO', 'GEM_INLAY', 'GEM_SYNTH', 'PET_COMMAND',
+  'GET_ONLINE_LIST', 'GET_LEADERBOARD', 'GET_PLAYER_INFO', 'GEM_INLAY', 'GEM_SYNTH', 'PET_COMMAND', 'MARKET_COMMAND',
 ]);
 
 const ALLOWED_COMMANDS = new Set(MANUAL_COMMAND_TYPES);
@@ -30,7 +31,7 @@ const GAME_ACTIONS = new Set([
   'qinhuangJoin', 'qinhuangStart', 'qinhuangLeave', 'qinhuangSoloEnter', 'qinhuangSoloBattle',
   'equip', 'takeOff', 'setEquipmentLock', 'levelUp', 'useItem', 'sellItem', 'sellBatch',
   'deposit', 'withdraw', 'inlayGem', 'synthesizeGems', 'saveSettings', 'upgradeHeart', 'setStance', 'setRageSkill',
-  'upgradeLegacySkill', 'buyShopItem', 'sendChat',
+  'upgradeLegacySkill', 'buyShopItem', 'sendChat', 'marketOrder',
   'setPetActive', 'setPetLock', 'feedPet', 'appraisePet', ...Object.keys(careLabels), ...Object.keys(breedingWrites),
 ]);
 
@@ -46,6 +47,7 @@ const ACTION_LABELS = Object.freeze({
   potionList: '刷新药品列表', saveSettings: '保存设置',
   upgradeHeart: '升级心法', setStance: '设置姿态技能', setRageSkill: '设置怒气技能',
   upgradeLegacySkill: '升级技能', buyShopItem: '购买', sendChat: '发送聊天',
+  marketOrder: '商会交易', marketRead: '查询商会',
   listPets: '刷新珍兽', setPetActive: '出战切换', setPetLock: '珍兽锁定',
   feedPet: '珍兽喂养', appraisePet: '品质鉴定', ...careLabels, ...breedingReads, ...breedingWrites,
   onlineList: '刷新在线列表', leaderboard: '刷新排行榜', playerDetail: '查看玩家资料',
@@ -180,7 +182,8 @@ function workshopCheck(type, payload, state) {
   return result.ok ? '' : result.reason;
 }
 
-function actionPlan(name, args, state, connection, now, storage) {
+function actionPlan(name, args, state, connection, now, storage, market) {
+  if (name === 'marketRead' || name === 'marketOrder') return market.plan(name, args);
   const currentRole = role(state);
   const battleStage = stage(state);
   if (petActions.has(name)) return petPlan(name, args, state);
@@ -817,13 +820,14 @@ function isQinhuangMutation(name) {
 }
 
 export class ManualActions {
-  constructor({ state, connection, controller, storage, responseRegistry, now = Date.now,
+  constructor({ state, connection, controller, storage, responseRegistry, describeMarket, now = Date.now,
     timeout = null, handoffTimeout = HANDOFF_TIMEOUT } = {}) {
     this.state = state;
     this.connection = connection;
     this.controller = controller;
     this.storage = storage;
     this.responseRegistry = responseRegistry ?? new ResponseRegistry();
+    this.market = new MarketSession({ state, controller, describe: describeMarket, now });
     this.now = now;
     this.timeout = timeout ?? connection?.timings?.stageResponseTimeout ?? DEFAULT_TIMEOUT;
     this.handoffTimeout = handoffTimeout;
@@ -877,7 +881,19 @@ export class ManualActions {
     return true;
   }
 
+  leaveMarket() {
+    this.market.clear();
+  }
+
   async execute(name, args = {}) {
+    if (name === 'marketQuote') return this.market.preview(args);
+    if (name === 'marketRead' || name === 'marketOrder') {
+      if (this.market.writing) return { ok: false, message: '上一笔交易正在处理中' };
+      if (name === 'marketRead') return this.executeSingle(name, args);
+      this.market.writing = true;
+      try { return await this.executeSingle(name, args); }
+      finally { this.market.writing = false; }
+    }
     if (name === 'stopPetFeed') {
       const stopping = this.cancelPetFeeding();
       return { ok: stopping, message: stopping ? '已请求停止，等待本次喂养完成' : '当前没有连续喂养' };
@@ -970,7 +986,7 @@ export class ManualActions {
         if (!(await this.waitForAutopilotStep())) {
           result = { ok: false, message: '托管正在执行操作，请稍候', data: null };
         } else {
-          const plan = actionPlan(name, args, this.state, this.connection, this.now(), this.storage);
+          const plan = actionPlan(name, args, this.state, this.connection, this.now(), this.storage, this.market);
           if (plan.error) result = { ok: false, message: plan.error, data: null };
           else if (name === 'feedPet' && this.petJob?.batch) result = await this.feedToThirty(plan, args);
           else if (plan.sequence) result = await this.goToMap(plan.mapId);
@@ -986,7 +1002,7 @@ export class ManualActions {
       this.activeTasks--;
     }
     if (gameAction) this.holdAutopilot();
-    if (name !== 'listPets' && !Object.hasOwn(breedingReads, name)) this.logResult(result, label);
+    if (name !== 'listPets' && name !== 'marketRead' && !Object.hasOwn(breedingReads, name)) this.logResult(result, label);
     return result;
   }
 
@@ -1045,6 +1061,7 @@ export class ManualActions {
   }
 
   clearPending(message = '手动操作已取消') {
+    this.leaveMarket();
     this.cancelPetFeeding();
     if (this.queuedPetJob)
       this.queuedPetJob.abortedMessage = message instanceof Error ? message.message : String(message);
@@ -1071,7 +1088,7 @@ export class ManualActions {
     if (!plan.responseType) {
       if (!(await this.waitForAutopilotStep()))
         return { ok: false, message: '托管正在执行操作，请稍候', data: null };
-      plan = actionPlan(name, args, this.state, this.connection, this.now(), this.storage);
+      plan = actionPlan(name, args, this.state, this.connection, this.now(), this.storage, this.market);
       if (plan.error) return { ok: false, message: plan.error, data: null };
       if (plan.responseType) return this.runPlan(plan, name, args);
       if (plan.type === 'COMBAT_START' && this.controller?.bridge?.sendBattleStart) {
@@ -1099,7 +1116,7 @@ export class ManualActions {
         return { ok: false, message: '托管正在执行操作，请稍候', data: null };
       if (name === 'feedPet' && this.petJob?.cancelled)
         return { ok: false, message: '连续喂养已停止', data: null };
-      plan = actionPlan(name, args, this.state, this.connection, this.now(), this.storage);
+      plan = actionPlan(name, args, this.state, this.connection, this.now(), this.storage, this.market);
       if (plan.error) return { ok: false, message: plan.error, data: null };
       if (!plan.responseType || plan.responseType !== reservation.entry.responseType) {
         reservation.release();
@@ -1158,6 +1175,7 @@ export class ManualActions {
       const ok = packet.success === true;
       manualLockResponse?.(packet);
       if (!ok) this.clearPotionUses(plan.potionKinds);
+      if (plan.type === 'MARKET_COMMAND') return this.market.result(plan, packet, args);
       if (ok && plan.type === 'PET_COMMAND') {
         const data = packet.data;
         if (Object.hasOwn(breedingReads, name)) {
@@ -1279,7 +1297,9 @@ export class ManualActions {
       waiter.timer = setTimeout(() => {
         this.removeWaiter(waiter);
         this.retainLateReservation(waiter, reservation);
-        if (plan.type === 'PET_COMMAND' && !['list', 'breedingList', 'breedingDetail'].includes(plan.payload.action)) {
+        if (plan.type === 'MARKET_COMMAND' && plan.order) {
+          reject(new Error('商会交易响应超时，结果未确认。请刷新「我的交易」核对，勿重复提交'));
+        } else if (plan.type === 'PET_COMMAND' && !['list', 'breedingList', 'breedingDetail'].includes(plan.payload.action)) {
           this.state.petRoster = null;
           reject(new Error('珍兽操作响应超时，结果未确认，请先刷新核对'));
         } else reject(new Error('响应超时，请重试'));
@@ -1331,6 +1351,7 @@ export class ManualActions {
   }
 
   receive(packet) {
+    if (packet?.type === 'MARKET_RESPONSE') this.market.observe(packet);
     if (packet?.type === 'ERROR') {
       this.clearPotionUses(['hp', 'mp']);
       this.responseRegistry.genericErrorDecision = '';
@@ -1383,6 +1404,11 @@ export class ManualActions {
         packetId === String(candidate.waiter.requestId));
     const waiter = entry?.waiter;
     if (!waiter) return false;
+    if (packet.type === 'MARKET_RESPONSE') {
+      const owners = [packet.roleId, packet.data?.roleId, packet.data?.roleInfo?.role?.id];
+      if (packetId == null || owners.some(id => id != null && String(id) !== String(role(this.state)?.id)) ||
+          (packet.data?.action && packet.data.action !== waiter.action)) return false;
+    }
     if (packet.type === 'PET_RESPONSE') {
       const from = packet.data?.roleInfo?.role?.id ?? packet.data?.roleId ?? packet.roleId;
       if (packetId == null || (from != null && String(from) !== String(role(this.state)?.id)) ||

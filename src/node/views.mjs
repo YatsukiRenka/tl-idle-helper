@@ -7,6 +7,7 @@ import { gemAttributeEntries } from './gem-stats.mjs';
 import { deriveAttributes } from './attributes.mjs';
 import { qinhuangEligibility } from './manual-actions.mjs';
 import { buildPetView } from './pets.mjs';
+import { marketModel } from './market-model.mjs';
 
 const ATTRIBUTE_NAMES = Object.freeze({
   1: 'hp', 2: 'mp', 3: 'ext_atk', 4: 'int_atk', 5: 'ext_def', 6: 'int_def',
@@ -1034,6 +1035,18 @@ function viewScoring(context) {
   return { state: { ...character, ...scored }, prefs };
 }
 
+export function describeMarketAsset(raw, state, controller) {
+  const display = raw.display || {};
+  if (!display.equipTmpl && !display.itemTmpl) return null;
+  const source = { ...raw.bag, ...raw.equip, ...display };
+  const scoring = display.equipTmpl ? viewScoring({ state, controller, now: Date.now() }) : null;
+  const item = itemModel(source, display.equipTmpl ? 'equipment' : 'bag', state.character, scoring);
+  // Keep the tooltip fields, omit bag payloads that itemDetailLines does not need.
+  delete item.extraData;
+  delete item.useEffect;
+  return item;
+}
+
 export function createWorkshopView(build = buildGameView) {
   let previousInputs;
   let previousModel;
@@ -1179,6 +1192,7 @@ export function buildGameView(screen, context) {
     skills: modelSkills,
     pets: buildPetView,
     shop: modelShop,
+    market: marketModel,
     workshop: modelWorkshop,
     social: modelSocial,
   };

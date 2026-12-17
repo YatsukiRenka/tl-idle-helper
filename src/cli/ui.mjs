@@ -9,6 +9,7 @@ import { SkillsScreen } from './skills-screen.mjs';
 import { ShopScreen } from './shop-screen.mjs';
 import { WorkshopScreen } from './screens/workshop.mjs';
 import { PetsScreen } from './screens/pets.mjs';
+import { MarketScreen } from './screens/market.mjs';
 import { AutopilotScreen } from './screens/autopilot.mjs';
 import { UiOverlay, configImportDisclosure, helpPageSize, helpRows } from './ui-overlays.mjs';
 import { displayWidth, formatLargeNumber, formatMoney, truncateDisplay } from './ui-format.mjs';
@@ -49,6 +50,7 @@ const SCREEN_COMPONENTS = Object.freeze({
   skills: SkillsScreen,
   pets: PetsScreen,
   shop: ShopScreen,
+  market: MarketScreen,
   workshop: WorkshopScreen,
   social: SocialScreen,
   autopilot: AutopilotScreen,
