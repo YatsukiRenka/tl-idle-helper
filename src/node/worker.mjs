@@ -8,7 +8,7 @@ import { atomicWriteSync, fileLogStore, fileStorage, createHost } from './host.m
 import { accountPaths, acquireAccountLock, readAccounts } from './accounts.mjs';
 import { GameState, createPage } from './state.mjs';
 import { ManualActions, ResponseRegistry } from './manual-actions.mjs';
-import { buildGameView, createViewTracker, createWorkshopView } from './views.mjs';
+import { buildGameView, createViewTracker, createWorkshopView, describeMarketAsset } from './views.mjs';
 import { createAutopilotView } from './autopilot-view.mjs';
 import { createViewPublisher, VIEW_SCREENS } from './view-publisher.mjs';
 import { configImportChoices, configImportIsIdentical, configImportReport, configImportRecords, parseConfigImport, previewConfigImport,
@@ -417,7 +417,7 @@ async function runLocked() {
   controller.bridge.reservesResponses = true;
   controller.bridge.request = requestWithReservation;
   const manual = new ManualActions({ state, connection, controller, storage, responseRegistry,
-    timeout: workerData.manualTimeoutMs });
+    describeMarket: raw => describeMarketAsset(raw, state, controller), timeout: workerData.manualTimeoutMs });
   controller.bridge.isOnline = () => connection.state === 'online';
   controller.bridge.isManualBusy = () => manual.active || manual.lateReservations.size > 0;
   const manualTasks = new Set();
@@ -998,6 +998,7 @@ async function runLocked() {
     if (next !== 'online' && connectionStatus.state === 'online') {
       manual.clearPending('连接已断开，正在等待重连');
       state.petRoster = null;
+      state.petBreedingPreview = null;
       manual.petReadError = '';
       nextPetRead = 0;
     }
@@ -1747,7 +1748,11 @@ async function runLocked() {
       if (quitting || reloadRequested) return;
       const { screen, params } = request;
       if (screen !== null && !VIEW_SCREENS.has(screen)) return;
-      if (petsVisible && screen !== 'pets') manual.cancelPetFeeding();
+      if (screen !== 'market') manual.leaveMarket();
+      if (petsVisible && screen !== 'pets') {
+        state.petBreedingPreview = null;
+        manual.cancelPetFeeding();
+      }
       if (!petsVisible && screen === 'pets') nextPetRead = 0;
       petsVisible = screen === 'pets';
       refreshVisiblePets();

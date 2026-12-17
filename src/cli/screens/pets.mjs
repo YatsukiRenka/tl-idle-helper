@@ -2,6 +2,7 @@ import React from 'react';
 import { Box, Text } from 'ink';
 import htm from 'htm';
 import { useScreenInput } from '../ui.mjs';
+import { PetServices, keeperTrip } from './pet-services.mjs';
 import { Panel, MouseTarget, Selectable, listMove, useFocusZone, useListWindow, useRequestFocus,
   useScreenCursor, useScreenActions, useStaticPanelScroll, useActionBarDividers, useFocusHint } from '../ui-layout.mjs';
 import { displayWidth, formatMoney, truncateDisplay, wrapDisplay } from '../ui-format.mjs';
@@ -67,6 +68,7 @@ function detailLines(item, model, width) {
     (item.disabled.appraise ? '   ' + item.disabled.appraise : '   云飘飘 · 可鉴定'));
   if (model.autoPotion != null) add('自动补血 ' + (model.autoPotion ? '开启 · 血量 ≤ ' +
     number(model.potionThreshold) + '%' : '关闭') + (model.pendingRewards ? '   待领取 ' + number(model.pendingRewards) : ''));
+  if (model.keeper && !model.keeper.here) add('g 前往' + model.keeper.name + ' · 云飘飘', 'cyan');
   const slots = [model.boarded && '繁殖托管 ' + model.boarded, model.reserved && '后代预留 ' + model.reserved,
     model.marketCount && '商会托管 ' + model.marketCount].filter(Boolean);
   if (slots.length) add(slots.join('   '));
@@ -153,7 +155,13 @@ function PetList({ items, cursor, select, model, columns, rows, message, joined 
   </${Panel}>`;
 }
 
-export function PetsScreen({ model = {}, status, columns, rows, onAction, onToast }) {
+export function PetsScreen(props) {
+  const [service, open] = React.useState(null);
+  return service ? html`<${PetServices} ...${props} service=${service} leave=${() => open(null)} />` :
+    html`<${CarriedPets} ...${props} open=${open} />`;
+}
+
+function CarriedPets({ model = {}, status, columns, rows, onAction, onToast, open }) {
   const items = model.pets || [];
   const [picked, setPicked] = useScreenCursor('pet-picked', undefined);
   const focus = useRequestFocus();
@@ -196,7 +204,10 @@ export function PetsScreen({ model = {}, status, columns, rows, onAction, onToas
     act('feedPet', { mode, expectedExp: item.exp, ownerLevel: model.ownerLevel },
       item.name + ' · ' + number(item.level) + ' 级\n' + amount + '，人物可用经验 ' + number(model.ownerExp) + '。\n' + note, '确认喂养 · ' + title);
   };
+  const serviceBlock = offline ? '角色未连接' : stale ? blocked : !model.ready ? '请刷新珍兽列表' : busy ? blocked : '';
   const buttons = [
+    { key: 'c', label: '养成管理', reason: serviceBlock, run: () => open({ page: 'care', petId: item?.id }) },
+    { key: 'b', label: '珍兽繁殖', reason: serviceBlock, run: () => open({ page: 'breed', petId: item?.id }) },
     { key: 'r', label: '刷新', reason: offline ? '角色未连接' : busy ? blocked : model.loading ? '正在刷新' : '',
       run: () => onAction({ name: 'listPets' }) },
     { key: 's', label: item?.active ? '收回' : '出战', reason: blocked || item?.disabled.summon,
@@ -213,11 +224,7 @@ export function PetsScreen({ model = {}, status, columns, rows, onAction, onToas
       run: () => act('appraisePet', {}, '鉴定「' + item.name + '」将花费 ' + model.fee + '，不改变资质。\n当前持有 ' +
         formatMoney(model.money) + '。确认鉴定？', '品质鉴定') },
   ];
-  if (model.keeper && !model.keeper.here && !item?.appraised) {
-    buttons.push({ key: 'g', label: '去' + model.keeper.name, reason: blocked,
-      run: () => onAction({ name: 'goToMap', args: { mapId: model.keeper.id },
-        confirmTitle: '前往云飘飘处', confirm: '前往' + model.keeper.name + '，如在战斗中将先停战。到达后按 a 单独确认鉴定。' }) });
-  }
+  if (model.keeper && !model.keeper.here) buttons.push(keeperTrip(model, onAction, serviceBlock));
   useScreenActions(buttons, token);
   const tiny = columns < 53;
   const listWidth = tiny ? columns : Math.min(29, Math.max(19, Math.floor(columns * .26)));

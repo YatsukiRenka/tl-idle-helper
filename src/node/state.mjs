@@ -647,6 +647,7 @@ export class GameState {
   constructor({ autoSort = true } = {}) {
     this.character = initialCharacter();
     this.shop = { items: [] };
+    this.petBreedingPreview = null;
     this.petRoster = null;
     this.petRosterSeq = 0;
     this.lastAcceptedPetPacket = null;
@@ -688,6 +689,7 @@ export class GameState {
   clearCharacterData() {
     Object.assign(this.character, initialCharacter());
     this.shop.items = [];
+    this.petBreedingPreview = null;
     this.petRoster = null;
     this.petRosterSeq = 0;
     this.lastAcceptedPetPacket = null;
