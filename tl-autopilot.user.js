@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TL挂机助手
 // @namespace    https://github.com/YatsukiRenka/tl-idle-helper
-// @version      2.4.0
+// @version      2.4.1
 // @author       YatsukiRenka（基于 doai 的原作与 JimChan 的衍生版）
 // @description  日常、挂机、成长、装备回收、宝石与工艺；串行动作、资源预算、原页面战斗及每日版本检查。
 // @match        https://tl.jayczee.top/*
@@ -219,7 +219,9 @@
         enabled: true,
         fromWarehouse: false,
         synth: true,
+        synthMode: 'success',
         synthCharm: true,
+        requireCharmFromLevel3: true,
         maxLevel: 3,
         minSynthSuccess: 80,
         maxPerDay: 20,
@@ -774,6 +776,8 @@
       p.requestTimeoutMs = Math.max(6000, Math.min(MAX_TIMER_MS, integer(p.requestTimeoutMs, 10000)));
       p.warehouse.minQuality = Math.min(5, Math.max(1, integer(p.warehouse.minQuality, 3)));
       p.gems.maxLevel = Math.min(6, Math.max(1, integer(p.gems.maxLevel, 3)));
+      if (!['success', 'optimal'].includes(p.gems.synthMode)) p.gems.synthMode = 'success';
+      p.gems.requireCharmFromLevel3 = typeof p.gems.requireCharmFromLevel3 === 'boolean' ? p.gems.requireCharmFromLevel3 : true;
       const lockMinQuality = Number(p.lock.minQuality);
       p.lock.minQuality = p.lock.minQuality === 'off' || !Number.isFinite(lockMinQuality) || lockMinQuality < 1
         ? 'off' : Math.min(5, Math.max(1, Math.floor(lockMinQuality)));
@@ -4966,11 +4970,13 @@
                 ? gemCharm(warehouseCharmState, 'synth', representative)
                 : null,
               charm = bagCharm || warehouseCharm,
-              need = synthUnits(level, !!charm);
+              recipe = gemSynthRecipe(level, !!charm, p);
+            if (!recipe) continue;
+            const { need, useCharm, rate } = recipe;
+            const activeCharm = useCharm ? charm : null;
+            const activeBagCharm = useCharm ? bagCharm : null;
             if (units < need) continue;
-            const rate = synthRate(level, need, !!charm);
-            if (rate < p.gems.minSynthSuccess) continue;
-            const key = `GEM_SYNTH:${materialId(representative)}:${need}:${charm ? materialId(charm) : 0}`;
+            const key = `GEM_SYNTH:${materialId(representative)}:${need}:${activeCharm ? materialId(activeCharm) : 0}`;
             if (p.gems.fromWarehouse && bagUnits < need) {
               const withdrawal = withdrawBagShortfall(s, materialId(representative), need, {
                 family: 'gem', key, label: '取出合成用「' + t.name + '」', actionType: 'GEM_SYNTH', now,
@@ -4978,8 +4984,8 @@
               if (withdrawal && add(withdrawal)) break;
               continue;
             }
-            if (p.gems.fromWarehouse && charm && !bagCharm) {
-              const withdrawal = withdrawBagShortfall(s, materialId(charm), 1, {
+            if (p.gems.fromWarehouse && activeCharm && !activeBagCharm) {
+              const withdrawal = withdrawBagShortfall(s, materialId(activeCharm), 1, {
                 family: 'gem', key, label: '取出宝石合成符', actionType: 'GEM_SYNTH', now,
               });
               if (withdrawal && add(withdrawal)) break;
@@ -4993,9 +4999,9 @@
             if (ids.length !== need) continue;
             const payload = { gemBagItemIds: ids },
               consumedItems = [{ itemId: materialId(representative), count: need }];
-            if (bagCharm) {
-              payload.charmBagItemId = entityId(bagCharm);
-              consumedItems.push({ itemId: materialId(bagCharm), count: 1 });
+            if (activeBagCharm) {
+              payload.charmBagItemId = entityId(activeBagCharm);
+              consumedItems.push({ itemId: materialId(activeBagCharm), count: 1 });
             }
             const synthesis = action(
               'GEM_SYNTH',
@@ -5066,6 +5072,26 @@
       const best = synthRate(level, 5, charm);
       for (let units = 2; units < 5; units++) if (best > 0 && synthRate(level, units, charm) >= best) return units;
       return 5;
+    }
+    function gemSynthRecipe(level, hasCharm, p) {
+      if (p?.gems?.synthMode === 'optimal') {
+        if (level === 1) {
+          const rate = synthRate(1, 5, false);
+          return rate > 0 ? { need: 5, useCharm: false, rate } : null;
+        }
+        if (hasCharm) {
+          const rate = synthRate(level, 2, true);
+          return rate > 0 ? { need: 2, useCharm: true, rate } : null;
+        }
+        if (level >= 3 && p?.gems?.requireCharmFromLevel3) return null;
+        const rate = synthRate(level, 5, false);
+        return rate > 0 ? { need: 5, useCharm: false, rate } : null;
+      }
+      const useCharm = !!hasCharm;
+      const need = synthUnits(level, useCharm);
+      const rate = synthRate(level, need, useCharm);
+      if (rate <= 0 || rate < num(p?.gems?.minSynthSuccess)) return null;
+      return { need, useCharm, rate };
     }
     function signature(s) {
       return JSON.stringify({
@@ -5409,7 +5435,7 @@
       potionOrder,
       settingsCandidates,
       skillCost, upgradeEntries, skillCandidates, skillAction,
-      synthRate, synthUnits,
+      synthRate, synthUnits, gemSynthRecipe,
       petScreenable, claimedLocked, petRoomBlocked, PET_FULL_TEXT,
       breedable, breedingReady, breedingPick, breedingStatus,
       petEggs,
@@ -5503,6 +5529,10 @@ const settingChoices = {
   'lock.minQuality': choices([['off', '不按品质锁定'], ...qualityChoices]),
   'convenience.depositKeys': warehouseKeyChoices,
   'convenience.sellKeys': warehouseKeyChoices,
+  'gems.synthMode': choices([
+    ['success', '按成功率（默认）'],
+    ['optimal', '智能成本最优'],
+  ]),
   roleConfig: choices([
     ['shared', '所有角色共用一份'],
     ['per-role', '每个角色各存一份'],
@@ -5668,7 +5698,9 @@ const settingLabels = {
   'convenience.petLevelButton': '珍兽窗口显示“升到30级”',
   'gems.enabled': '启用宝石托管',
   'gems.synth': '自动合成',
+  'gems.synthMode': '合成模式',
   'gems.synthCharm': '使用合成符',
+  'gems.requireCharmFromLevel3': '无合成符时不合成3级及以上宝石',
   'gems.fromWarehouse': '材料不足时从仓库取出',
   'gems.maxLevel': '宝石目标等级',
   'gems.minSynthSuccess': '最低合成成功率',
@@ -5873,8 +5905,25 @@ const settingFieldDetails = {
   'pets.keepMinAverage': Object.freeze({ step: 0.5, help: '宝宝满值 120', dependsOn: 'pets.hatch' }),
   'pets.breedMinAverage': Object.freeze({ min: 80, max: 120, step: 0.5, unit: '%', dependsOn: 'pets.breed' }),
   'gems.synth': Object.freeze({ help: '冥石留作琢刻材料，不自动合成' }),
+  'gems.synthMode': Object.freeze({
+    label: '合成模式',
+    choices: SETTING_CHOICES['gems.synthMode'],
+    dependsOn: 'gems.synth',
+    help: '按成功率：尽量放满5颗达到最高成功率（1级有符用4颗），低于最低合成成功率不合成。智能成本最优：1级用5颗不耗符（100%），2级及以上有符用2颗加符、无符用5颗，不受最低合成成功率限制。',
+  }),
+  'gems.requireCharmFromLevel3': Object.freeze({
+    label: '无合成符时不合成3级及以上宝石',
+    dependsOn: 'gems.synth',
+    showWhen: Object.freeze({ path: 'gems.synthMode', value: 'optimal' }),
+    help: '仅智能成本最优模式下生效：缺少对应合成符（3～4级需低级符，5级及以上需高级符）时跳过3级及以上宝石合成。',
+  }),
   'gems.maxLevel': Object.freeze({ max: 6, unit: '级' }),
-  'gems.minSynthSuccess': Object.freeze({ max: 100, unit: '%', dependsOn: 'gems.synth' }),
+  'gems.minSynthSuccess': Object.freeze({
+    max: 100,
+    unit: '%',
+    dependsOn: 'gems.synth',
+    showWhen: Object.freeze({ path: 'gems.synthMode', value: 'success' }),
+  }),
   'gems.maxPerDay': Object.freeze({ unit: '次' }),
   'sell.batchMin': Object.freeze({ min: 1, max: 20, unit: '件', help: '1 = 有就卖' }),
   'sell.maxPerDay': Object.freeze({ unit: '次' }),
@@ -5981,7 +6030,9 @@ const SETTING_DEPENDENCIES = Object.freeze({
   'convenience.sellKeys': 'convenience.sellWarehouse',
   'disguise.hotkey': 'disguise.enabled',
   'fill.refill': 'fill.enabled',
+  'gems.synthMode': 'gems.synth',
   'gems.synthCharm': 'gems.synth',
+  'gems.requireCharmFromLevel3': 'gems.synth',
   'gems.fromWarehouse': 'gems.synth',
   'gems.minSynthSuccess': 'gems.synth',
   'warehouse.minQuality': 'warehouse.enabled',
@@ -9728,7 +9779,7 @@ function formatSettingPath(path) {
             active: s?.pets?.pets.find((entry) => entry.pet.id === s.pets.activePetId) || null,
             eggs: s ? P.petEggs(s).reduce((sum, item) => sum + P.num(item.count), 0) : null,
             list: s?.pets?.pets || null },
-          version: '2.4.0',
+          version: '2.4.1',
         };
       }
       loadTower(roleId) {
@@ -14226,7 +14277,7 @@ function formatSettingPath(path) {
         this.source = source;
         // Greasy Fork allows a script one update check a day; a copy from GitHub checks hourly.
         this.interval = source.greasyFork ? 24 * HOUR : HOUR;
-        this.currentVersion = '2.4.0';
+        this.currentVersion = '2.4.1';
         this.busy = false;
         this.onChange = () => {};
         this.timer = null;
@@ -14829,7 +14880,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         this.root = this.host.attachShadow({ mode: 'open' });
         const icon = (action, glyph, label) => `<button type="button" class="icon-button" data-action="${action}" aria-label="${label}" title="${label}">${glyph}</button>`;
         this.root.innerHTML = `<style>${CSS}</style><div class="hud"><span class="dot"></span><span class="hud-reason" role="button" tabindex="0"></span><button type="button" class="chip hud-update" data-action="showUpdates" hidden></button><span class="sep income-sep" hidden></span><span class="hud-income" hidden></span><span class="sep"></span>${icon('toggleRun','▶','开始托管')}${icon('stopBattle','■','停止战斗')}${icon('toggleDisguise','◐','开启伪装')}${icon('settingsWindow','⚙','打开设置')}</div>
-          <section class="shell" role="dialog" tabindex="-1" aria-label="TL挂机助手设置" hidden><header class="head"><div class="head-title"><strong>TL挂机助手</strong><button type="button" class="version" data-action="showUpdates" disabled>v2.4.0</button></div><button type="button" class="text-button theme" data-action="theme"></button>${icon('close','✕','关闭设置')}</header>
+          <section class="shell" role="dialog" tabindex="-1" aria-label="TL挂机助手设置" hidden><header class="head"><div class="head-title"><strong>TL挂机助手</strong><button type="button" class="version" data-action="showUpdates" disabled>v2.4.1</button></div><button type="button" class="text-button theme" data-action="theme"></button>${icon('close','✕','关闭设置')}</header>
           <div class="main"><aside class="side"><div class="search-box"><input class="search control-input" aria-label="搜索设置" placeholder="搜索设置…">${icon('clearSearch','✕','清除搜索')}</div>${this.navigationHTML()}</aside><div class="content"><header class="page-header"><strong class="page-title"></strong><span class="dirty"></span></header><div class="body"></div><footer class="footer"><button type="button" class="btn subtle" data-action="revert" hidden>撤销</button><button type="button" class="btn" data-action="save">保存策略</button></footer></div></div></section>`;
         this.hud = this.root.querySelector('.hud');
         if (this.cover) this.hud.classList.toggle('compact', true);
@@ -15051,10 +15102,10 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             return;
           }
           this.dirty = true;
-          // 只用十连抽 shows or hides the batch size field; keep the keyboard focus on the toggle.
-          if (path === 'activities.lotteryTen') {
+          // 只用十连抽 / 合成模式 show or hide dependent fields; keep the keyboard focus on the changed control.
+          if (path === 'activities.lotteryTen' || path === 'gems.synthMode') {
             this.renderBody();
-            this.root.querySelector('[data-path="activities.lotteryTen"]')?.focus?.();
+            this.root.querySelector(`[data-path="${path}"]`)?.focus?.();
           }
           this.paintDirty();
         });
@@ -16068,8 +16119,10 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
           html =
             g('宝石策略',
             f('启用宝石托管', 'gems.enabled') +
-            f('自动合成', 'gems.synth', { help: '每次5颗\n\n开启“使用合成符”后，1级宝石有合成符时只用4颗加1张符（100%）\n\n冥石留作琢刻材料，不自动合成' }) +
-            f('使用合成符', 'gems.synthCharm', { dependsOn: 'gems.synth', help: '开启后自动合成会放入背包里匹配的合成符；关闭则只用宝石合成，不消耗合成符。不放符时2级及以上宝石成功率较低，低于“最低合成成功率”就不合成' }) +
+            f('自动合成', 'gems.synth', { help: '按成功率模式：每次5颗（1级有符时用4颗加1张符，100%）；智能成本最优模式：1级用5颗不耗符（100%），2级及以上有符用2颗加符、无符用5颗\n\n冥石留作琢刻材料，不自动合成' }) +
+            f('合成模式', 'gems.synthMode') +
+            f('使用合成符', 'gems.synthCharm', { dependsOn: 'gems.synth', help: '开启后自动合成会放入匹配的合成符；关闭则只用宝石合成，不消耗合成符。智能成本最优模式下，1级永远不消耗合成符，2级及以上有符用2颗加符、无符用5颗。' }) +
+            f('无合成符时不合成3级及以上宝石', 'gems.requireCharmFromLevel3') +
             f('材料不足时从仓库取出', 'gems.fromWarehouse', { help: HELP.gemsWarehouse, dependsOn: 'gems.synth' }) +
             f('宝石目标等级', 'gems.maxLevel', { max: 6, unit: '级' }) +
             f('最低合成成功率', 'gems.minSynthSuccess', { max: 100, unit: '%', dependsOn: 'gems.synth' }) +
@@ -17298,7 +17351,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
       paintUpdates(u) {
         const chip = this.versionChip, newer = !!u?.newer;
         if (chip) {
-          const text = newer ? '可更新 v' + u.latestVersion : 'v' + (u?.currentVersion || '2.4.0'),
+          const text = newer ? '可更新 v' + u.latestVersion : 'v' + (u?.currentVersion || '2.4.1'),
             title = newer ? '点击查看更新内容' : '';
           if (chip.textContent !== text) chip.textContent = text;
           if (chip.classList.contains('has-update') !== newer) chip.classList.toggle('has-update', newer);

@@ -3691,7 +3691,7 @@ import { TLPolicy } from './policy.mjs';
             active: s?.pets?.pets.find((entry) => entry.pet.id === s.pets.activePetId) || null,
             eggs: s ? P.petEggs(s).reduce((sum, item) => sum + P.num(item.count), 0) : null,
             list: s?.pets?.pets || null },
-          version: '2.4.0',
+          version: '2.4.1',
         };
       }
       loadTower(roleId) {

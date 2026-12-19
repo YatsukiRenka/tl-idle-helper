@@ -197,7 +197,9 @@
         enabled: true,
         fromWarehouse: false,
         synth: true,
+        synthMode: 'success',
         synthCharm: true,
+        requireCharmFromLevel3: true,
         maxLevel: 3,
         minSynthSuccess: 80,
         maxPerDay: 20,
@@ -752,6 +754,8 @@
       p.requestTimeoutMs = Math.max(6000, Math.min(MAX_TIMER_MS, integer(p.requestTimeoutMs, 10000)));
       p.warehouse.minQuality = Math.min(5, Math.max(1, integer(p.warehouse.minQuality, 3)));
       p.gems.maxLevel = Math.min(6, Math.max(1, integer(p.gems.maxLevel, 3)));
+      if (!['success', 'optimal'].includes(p.gems.synthMode)) p.gems.synthMode = 'success';
+      p.gems.requireCharmFromLevel3 = typeof p.gems.requireCharmFromLevel3 === 'boolean' ? p.gems.requireCharmFromLevel3 : true;
       const lockMinQuality = Number(p.lock.minQuality);
       p.lock.minQuality = p.lock.minQuality === 'off' || !Number.isFinite(lockMinQuality) || lockMinQuality < 1
         ? 'off' : Math.min(5, Math.max(1, Math.floor(lockMinQuality)));
@@ -4944,11 +4948,13 @@
                 ? gemCharm(warehouseCharmState, 'synth', representative)
                 : null,
               charm = bagCharm || warehouseCharm,
-              need = synthUnits(level, !!charm);
+              recipe = gemSynthRecipe(level, !!charm, p);
+            if (!recipe) continue;
+            const { need, useCharm, rate } = recipe;
+            const activeCharm = useCharm ? charm : null;
+            const activeBagCharm = useCharm ? bagCharm : null;
             if (units < need) continue;
-            const rate = synthRate(level, need, !!charm);
-            if (rate < p.gems.minSynthSuccess) continue;
-            const key = `GEM_SYNTH:${materialId(representative)}:${need}:${charm ? materialId(charm) : 0}`;
+            const key = `GEM_SYNTH:${materialId(representative)}:${need}:${activeCharm ? materialId(activeCharm) : 0}`;
             if (p.gems.fromWarehouse && bagUnits < need) {
               const withdrawal = withdrawBagShortfall(s, materialId(representative), need, {
                 family: 'gem', key, label: '取出合成用「' + t.name + '」', actionType: 'GEM_SYNTH', now,
@@ -4956,8 +4962,8 @@
               if (withdrawal && add(withdrawal)) break;
               continue;
             }
-            if (p.gems.fromWarehouse && charm && !bagCharm) {
-              const withdrawal = withdrawBagShortfall(s, materialId(charm), 1, {
+            if (p.gems.fromWarehouse && activeCharm && !activeBagCharm) {
+              const withdrawal = withdrawBagShortfall(s, materialId(activeCharm), 1, {
                 family: 'gem', key, label: '取出宝石合成符', actionType: 'GEM_SYNTH', now,
               });
               if (withdrawal && add(withdrawal)) break;
@@ -4971,9 +4977,9 @@
             if (ids.length !== need) continue;
             const payload = { gemBagItemIds: ids },
               consumedItems = [{ itemId: materialId(representative), count: need }];
-            if (bagCharm) {
-              payload.charmBagItemId = entityId(bagCharm);
-              consumedItems.push({ itemId: materialId(bagCharm), count: 1 });
+            if (activeBagCharm) {
+              payload.charmBagItemId = entityId(activeBagCharm);
+              consumedItems.push({ itemId: materialId(activeBagCharm), count: 1 });
             }
             const synthesis = action(
               'GEM_SYNTH',
@@ -5044,6 +5050,26 @@
       const best = synthRate(level, 5, charm);
       for (let units = 2; units < 5; units++) if (best > 0 && synthRate(level, units, charm) >= best) return units;
       return 5;
+    }
+    function gemSynthRecipe(level, hasCharm, p) {
+      if (p?.gems?.synthMode === 'optimal') {
+        if (level === 1) {
+          const rate = synthRate(1, 5, false);
+          return rate > 0 ? { need: 5, useCharm: false, rate } : null;
+        }
+        if (hasCharm) {
+          const rate = synthRate(level, 2, true);
+          return rate > 0 ? { need: 2, useCharm: true, rate } : null;
+        }
+        if (level >= 3 && p?.gems?.requireCharmFromLevel3) return null;
+        const rate = synthRate(level, 5, false);
+        return rate > 0 ? { need: 5, useCharm: false, rate } : null;
+      }
+      const useCharm = !!hasCharm;
+      const need = synthUnits(level, useCharm);
+      const rate = synthRate(level, need, useCharm);
+      if (rate <= 0 || rate < num(p?.gems?.minSynthSuccess)) return null;
+      return { need, useCharm, rate };
     }
     function signature(s) {
       return JSON.stringify({
@@ -5387,7 +5413,7 @@
       potionOrder,
       settingsCandidates,
       skillCost, upgradeEntries, skillCandidates, skillAction,
-      synthRate, synthUnits,
+      synthRate, synthUnits, gemSynthRecipe,
       petScreenable, claimedLocked, petRoomBlocked, PET_FULL_TEXT,
       breedable, breedingReady, breedingPick, breedingStatus,
       petEggs,
