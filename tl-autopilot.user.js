@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TL挂机助手
 // @namespace    https://github.com/YatsukiRenka/tl-idle-helper
-// @version      2.3.7
+// @version      2.4.0
 // @author       YatsukiRenka（基于 doai 的原作与 JimChan 的衍生版）
 // @description  日常、挂机、成长、装备回收、宝石与工艺；串行动作、资源预算、原页面战斗及每日版本检查。
 // @match        https://tl.jayczee.top/*
@@ -130,6 +130,7 @@
         party: true },
       activities: {
         enabled: true,
+        zlClaim: true,
         zl: true,
         zlRuns: 1,
         camp: true,
@@ -186,6 +187,7 @@
         enabled: true,
         maxQuality: 1,
         keepSets: true,
+        keepSectEffect: 'own',
         keepFuture: true,
         keepBestBackup: true,
         keepCrafted: true,
@@ -194,6 +196,21 @@
         keepTemplateIds: [],
         materialIds: [],
         maxPerDay: 100,
+      },
+      recycle: {
+        enabled: false,
+        wanling: true,
+        talisman: false,
+        talismanMaxLevel: 1,
+        talismanKeep: 10,
+        gems: false,
+        gemMaxLevel: 1,
+        gemKeepPure: true,
+        starEquip: false,
+        starMax: 3,
+        itemIds: [],
+        keepPerItem: 0,
+        maxPerGroup: 100,
       },
       warehouse: { enabled: false, items: false, materials: false, minQuality: 3, sets: true, perfect: false },
       shop: { enabled: true, minimumStock: 8, targetStock: 30, maxBatch: 20 },
@@ -689,6 +706,9 @@
       if (budget && Object.hasOwn(budget, 'expPerDay') && !Object.hasOwn(budget, 'skillExpPerDay'))
         value = { ...value, budget: { ...budget, skillExpPerDay: budget.expPerDay } };
       const p = merge(DEFAULTS, value);
+      if (value?.activities && value.activities.zlClaim === undefined && value.activities.zl !== undefined)
+        p.activities.zlClaim = Boolean(value.activities.zl);
+      if (!['own', 'all', 'off'].includes(p.sell.keepSectEffect)) p.sell.keepSectEffect = DEFAULTS.sell.keepSectEffect;
       p.trade = tradeConfig(value?.trade);
       p.smithy.appraisal = value?.smithy?.enabled !== false && value?.smithy?.appraisal !== false;
       for (const key of ['depositKeys', 'sellKeys'])
@@ -705,6 +725,13 @@
       p.logs.keepDays = Math.max(1, Math.min(90, integer(p.logs.keepDays, 7)));
       p.logs.showCount = Math.max(20, Math.min(500, integer(p.logs.showCount, 100)));
       p.sell.batchMin = Math.max(1, Math.min(20, integer(p.sell.batchMin, 5)));
+      p.recycle.talismanMaxLevel = num(p.recycle.talismanMaxLevel) >= 2 ? 2 : 1;
+      p.recycle.talismanKeep = Math.max(0, Math.min(999, integer(p.recycle.talismanKeep, 10)));
+      p.recycle.gemMaxLevel = Math.max(1, Math.min(3, integer(p.recycle.gemMaxLevel, 1)));
+      p.recycle.starMax = Math.max(1, Math.min(5, integer(p.recycle.starMax, 3)));
+      p.recycle.itemIds = [...new Set(array(p.recycle.itemIds).map(integer).filter((id) => id > 0))];
+      p.recycle.keepPerItem = Math.max(0, Math.min(9999, integer(p.recycle.keepPerItem, 0)));
+      p.recycle.maxPerGroup = Math.max(1, Math.min(1000, integer(p.recycle.maxPerGroup, 100)));
       p.pets.keepMinAverage = Math.max(0, Math.min(200, num(p.pets.keepMinAverage)));
       if (!['off', '普通', '优秀', '杰出'].includes(p.pets.releaseQuality))
         p.pets.releaseQuality = DEFAULTS.pets.releaseQuality;
@@ -842,19 +869,53 @@
       const quality = stats(e?.appraisalStats);
       return num(quality.extScore) > 1500 && num(quality.intScore) > 1500;
     }
+    const entityId = (x) => x?.exactId ?? x?.id;
     const isQinwu = eq => {
       const id = equipmentTemplateId(eq);
       return id >= 661001 && id <= 661006;
     };
-    const isExtractionCharm = id => id >= 66000 && id <= 66045;
-    function specialEquipment(eq) {
-      if (!eq) return '';
-      const id = equipmentTemplateId(eq);
-      if (isQinwu(eq)) return '秦武装备';
-      if (id >= 662001 && id <= 662013) return '神器';
+    const isSpirit = eq => !!(eq && (eq.spirit || num(eq.quality, eq.equipTmpl?.qualityBase) === 6));
+    const sectOfEffect = (tid) => (tid >= 660001 && tid <= 660045 ? Math.floor((tid - 660001) / 5) + 1 : 0);
+    const isAssignedSectEffect = (eq) => {
+      if (!eq) return false;
       const meta = parse(eq.affixData, null);
-      if (eq.sectEffect || meta?.sectEffectId) return '门派特效装备';
-      if (eq.sectEffectExtracted || meta?.sectEffectExtracted) return '已萃取装备';
+      return meta?.sectEffectId != null || eq.sectEffect?.origin === 'assigned';
+    };
+    const nativeSectEffectId = (eq) => {
+      if (!eq || isAssignedSectEffect(eq)) return 0;
+      const meta = parse(eq.affixData, null);
+      if (eq.sectEffectExtracted || meta?.sectEffectExtracted) return 0;
+      const explicit = num(eq.sectEffect?.sourceTmplId ?? eq.sectEffect?.effectId);
+      if (explicit > 0) return explicit;
+      const tid = equipmentTemplateId(eq);
+      if (eq.sectEffect) return tid;
+      return tid >= 660001 && tid <= 660045 && eq.sectEffect !== null ? tid : 0;
+    };
+    function nativeSectEffectReason(eq, s, p) {
+      const mode = p.sell.keepSectEffect;
+      if (mode === 'off') return '';
+      const effectId = nativeSectEffectId(eq);
+      if (!(effectId > 0)) return '';
+      if (mode === 'all') return '门派特效装备';
+      const effectSect = sectOfEffect(effectId), roleSect = num(s.role?.sect);
+      return roleSect === 0 || effectSect === roleSect ? '本门派特效装备' : '';
+    }
+    const eqKey = (x) => String(entityId(x));
+    const isExtractionCharm = id => id >= 66000 && id <= 66045;
+    function isArtifactEquipment(eq, s) {
+      if (!eq) return false;
+      const id = equipmentTemplateId(eq);
+      if (id >= 662001 && id <= 662013) return true;
+      if (num(eq.habaExperience) > 0) return true;
+      if (num(template(eq).slotType) === 1 && equipQuality(eq) >= 5) return true;
+      return array(s?.artifactSkills).some((a) => num(a.weaponId) === id);
+    }
+    function specialEquipment(eq, s) {
+      if (!eq) return '';
+      if (isQinwu(eq)) return '秦武装备';
+      if (isArtifactEquipment(eq, s)) return '神器';
+      if (isSpirit(eq)) return '灵装';
+      if (isAssignedSectEffect(eq)) return '已赋予门派特效';
       return '';
     }
     function artifactSource(eq) {
@@ -864,29 +925,27 @@
     // Never offered for smelting: an artifact weapon (listed in the game's artifact skills, or red quality),
     // a set weapon, and a crafted weapon (made by a player, or by the autopilot itself).
     function smeltProtected(e, s, ledger) {
-      const special = specialEquipment(e);
+      const special = specialEquipment(e, s);
       if (special) return special;
       const id = num(e?.tmplId || template(e).id);
       if (array(s?.artifactSkills).some((a) => num(a.weaponId) === id) || equipQuality(e) >= 5) return '神器';
       if (setTemplateIds(s || {}).has(id)) return '套装武器';
-      if (e?.crafterName || num(e?.creatorId) > 0 || array(ledger?.keptEquipIds).includes(num(e?.id))) return '打造武器';
+      if (e?.crafterName || num(e?.creatorId) > 0 || array(ledger?.keptEquipIds).some((kept) => String(kept) === eqKey(e))) return '打造武器';
       return '';
     }
     function autoLockReason(eq, s, prefs, ledger, profileItems) {
       const lock = prefs?.lock;
       if (!lock?.enabled || !eq) return '';
-      const id = num(eq.id), templateId = num(eq.tmplId || template(eq).id);
+      const key = eqKey(eq), templateId = num(eq.tmplId || template(eq).id);
       if (lock.worn && eq.isEquipped) return '穿戴中';
-      if (lock.profiles && (profileItems ?? loadoutProtection(s)).has(id)) return '装备方案保存';
+      if (lock.profiles && (profileItems ?? loadoutProtection(s)).has(key)) return '装备方案保存';
       if (lock.sets && setTemplateIds(s).has(templateId)) return '套装部件';
       if (lock.invested && (num(eq.enhanceLevel) > 0 || slots(eq).some((gemId) => gemId > 0) || eq.inscribed))
         return '强化、镶嵌宝石或刻铭';
-      const special = lock.invested && specialEquipment(eq);
+      const special = lock.invested && specialEquipment(eq, s);
       if (special) return special;
-      const artifact = num(eq.habaExperience) > 0 ||
-        array(s?.artifactSkills).some((a) => num(a.weaponId) === templateId) ||
-        num(template(eq).slotType) === 1 && equipQuality(eq) >= 5;
-      if (lock.crafted && (eq.crafterName || num(eq.creatorId) > 0 || array(ledger?.keptEquipIds).includes(id) || artifact))
+      const artifact = isArtifactEquipment(eq, s);
+      if (lock.crafted && (eq.crafterName || num(eq.creatorId) > 0 || array(ledger?.keptEquipIds).some((kept) => String(kept) === key) || artifact))
         return '打造的装备和神器';
       const minQuality = lock.minQuality;
       if (minQuality !== 'off' && num(minQuality) > 0 && equipQuality(eq) >= num(minQuality))
@@ -894,7 +953,7 @@
       return '';
     }
     function autoLockedByScript(eq, s) {
-      return !!eq && array(s?.autoLockedIds).some(id => num(id) === num(eq.id));
+      return !!eq && array(s?.autoLockedIds).some((id) => String(id) === eqKey(eq));
     }
     // Worn gear the scoring may take off: unlocked, or locked by the script itself.
     function wornReplaceable(eq, s) {
@@ -902,10 +961,10 @@
     }
     function equipMoveItems(a, s) {
       const equipments = array(s?.equipments);
-      const candidate = equipments.find(e => num(e.id) === num(a.payload?.roleEquipId));
+      const candidate = equipments.find((e) => eqKey(e) === String(a.payload?.roleEquipId));
       if (!candidate || candidate.isEquipped) return { candidate };
       const slot = num(template(candidate).slotType);
-      const outgoing = a.unequipFirst != null ? equipments.find(e => num(e.id) === num(a.unequipFirst)) :
+      const outgoing = a.unequipFirst != null ? equipments.find((e) => eqKey(e) === String(a.unequipFirst)) :
         slotCapacity(slot) === 1 ? wornOfSlot(equipments, slot)[0] : null;
       return { candidate, outgoing };
     }
@@ -915,35 +974,35 @@
         const { candidate, outgoing } = equipMoveItems(a, s);
         targets = [outgoing, candidate];
       } else if (a?.type === 'WAREHOUSE_DEPOSIT' && a.payload?.roleEquipId != null) {
-        targets = array(s?.equipments).filter(e => num(e.id) === num(a.payload.roleEquipId));
+        targets = array(s?.equipments).filter((e) => eqKey(e) === String(a.payload.roleEquipId));
       }
-      return [...new Set(targets.filter(eq => eq?.isLocked && autoLockedByScript(eq, s)).map(eq => num(eq.id)))];
+      return [...new Set(targets.filter((eq) => eq?.isLocked && autoLockedByScript(eq, s)).map(entityId))];
     }
     function autoLockPendingCount(s, prefs) {
-      const p = config(prefs), pendingMoves = new Set(array(s?.autoLockMoveIds).map((value) => num(value))),
-        clearIds = new Set(array(s?.autoLockClearIds).map((value) => num(value)));
+      const p = config(prefs), pendingMoves = new Set(array(s?.autoLockMoveIds).map(String)),
+        clearIds = new Set(array(s?.autoLockClearIds).map(String));
       if (!p.lock.enabled || s?.autoLockClearRequested) return 0;
-      return array(s?.equipments).filter((eq) => !eq.isLocked && !pendingMoves.has(num(eq.id)) &&
-        !clearIds.has(num(eq.id)) && !!autoLockReason(eq, s, p, s.ledger)).length;
+      return array(s?.equipments).filter((eq) => !eq.isLocked && !pendingMoves.has(eqKey(eq)) &&
+        !clearIds.has(eqKey(eq)) && !!autoLockReason(eq, s, p, s.ledger)).length;
     }
     function autoLockPlan(s, prefs, ledger) {
-      const p = config(prefs), remembered = new Set(array(s.autoLockedIds).map((value) => num(value))),
-        clearIds = new Set(array(s.autoLockClearIds).map((value) => num(value))),
-        pendingMoves = new Set(array(s.autoLockMoveIds).map((value) => num(value))), equipped = array(s.equipments);
+      const p = config(prefs), remembered = new Set(array(s.autoLockedIds).map(String)),
+        clearIds = new Set(array(s.autoLockClearIds).map(String)),
+        pendingMoves = new Set(array(s.autoLockMoveIds).map(String)), equipped = array(s.equipments);
       const request = (eq, locked, reason, options = {}) => action('SET_EQUIPMENT_LOCK',
-        { roleEquipId: num(eq.id), locked }, locked ? `锁定「${template(eq).name || eq.id}」（${reason}）`
-          : `解除脚本锁定「${template(eq).name || eq.id}」${reason}`, 'lock',
+        { roleEquipId: entityId(eq), locked }, locked ? `锁定「${template(eq).name || entityId(eq)}」（${reason}）`
+          : `解除脚本锁定「${template(eq).name || entityId(eq)}」${reason}`, 'lock',
         { inBattle: true, autoLock: true, ...options });
       if (s.autoLockClearRequested) {
-        const eq = equipped.find((item) => clearIds.has(num(item.id)) && item.isLocked);
+        const eq = equipped.find((item) => clearIds.has(eqKey(item)) && item.isLocked);
         return eq ? request(eq, false, '', { autoLockClear: true }) : null;
       }
       if (!p.lock.enabled) return null;
-      const stale = equipped.find((eq) => remembered.has(num(eq.id)) && eq.isLocked &&
-        !pendingMoves.has(num(eq.id)) && !autoLockReason(eq, s, p, ledger));
+      const stale = equipped.find((eq) => remembered.has(eqKey(eq)) && eq.isLocked &&
+        !pendingMoves.has(eqKey(eq)) && !autoLockReason(eq, s, p, ledger));
       if (stale) return request(stale, false, '（不再符合锁定条件）', { autoLockStale: true });
-      const target = equipped.find((eq) => !eq.isLocked && !pendingMoves.has(num(eq.id)) &&
-        !clearIds.has(num(eq.id)) && !!autoLockReason(eq, s, p, ledger));
+      const target = equipped.find((eq) => !eq.isLocked && !pendingMoves.has(eqKey(eq)) &&
+        !clearIds.has(eqKey(eq)) && !!autoLockReason(eq, s, p, ledger));
       if (!target) return null;
       return request(target, true, autoLockReason(target, s, p, ledger));
     }
@@ -961,15 +1020,15 @@
     function loadoutProtection(s) {
       const reasons = new Map(), profile = s.gearProfile;
       for (const name of PROFILE_IDS)
-        for (const id of array(profile?.loadouts?.[name])) reasons.set(num(id), longLabel(name) + '的装备');
-      for (const id of array(profile?.pending)) reasons.set(num(id), longLabel(profile.worn) + '的装备');
+        for (const id of array(profile?.loadouts?.[name])) reasons.set(String(id), longLabel(name) + '的装备');
+      for (const id of array(profile?.pending)) reasons.set(String(id), longLabel(profile.worn) + '的装备');
       return reasons;
     }
     function filterUnsavedGear(items, protectedIds, idOf) {
       if (!protectedIds.size) return items;
       return items.filter((item) => {
         const id = idOf(item);
-        return id == null || !protectedIds.has(num(id));
+        return id == null || !protectedIds.has(String(id));
       });
     }
     function profileItemRefusal(a, s) {
@@ -983,14 +1042,15 @@
         ids = array(payload.assets).filter((asset) => asset?.kind === 'EQUIP').map((asset) => asset.id);
       if (!ids?.length) return '';
       const protectedIds = loadoutProtection(s);
-      return ids.some((id) => protectedIds.has(num(id))) ? '方案装备已保留' : '';
+      return ids.some((id) => protectedIds.has(String(id))) ? '方案装备已保留' : '';
     }
     function sellPlanFrom(s, prefs, ledger, now, onLocked) {
       const p = config(prefs), sell = [], keep = [],
         scores = new Map(),
         provisional = p.gear.scoring === 'combat' && combatWeights(s, p) === null,
         setIds = setTemplateIds(s), backups = new Set(),
-        protectedGear = new Set([...gearRejected(s.gearRejected, now).map((e) => e.id), s.gearCheck?.oldItemId]);
+        protectedGear = new Set([...gearRejected(s.gearRejected, now).map((e) => String(e.id)), ...(s.gearCheck?.oldItemId != null ? [String(s.gearCheck.oldItemId)] : [])]);
+      const keptIds = new Set(array(ledger?.keptEquipIds).map(String));
       const protection = loadoutProtection(s), reserve = new Map();
       const available = ASSAULT_IDS.filter((id) => assaultAvailable(s, p, id));
       if (available.length) {
@@ -1009,15 +1069,16 @@
               if (!best.has(slot) || value > best.get(slot).value) best.set(slot, { e, value });
             }
             for (const [slot, { e, value }] of best) {
-              if (p.sell.keepBestBackup && !reserve.has(num(e.id)))
-                reserve.set(num(e.id), '该部位' + (name === 'farm' ? '' : profileLabel(name)) + '最佳备用');
-              if (name === (s.gearProfile?.worn || 'farm') || reserve.has(num(e.id))) continue;
+              const key = eqKey(e);
+              if (p.sell.keepBestBackup && !reserve.has(key))
+                reserve.set(key, '该部位' + (name === 'farm' ? '' : profileLabel(name)) + '最佳备用');
+              if (name === (s.gearProfile?.worn || 'farm') || reserve.has(key)) continue;
               // Better than the weakest of a full ring or amulet pair, or than nothing in a free slot.
               const listed = owned.filter((v) => num(template(v).slotType) === slot &&
-                array(s.gearProfile?.loadouts?.[name]).includes(num(v.id)));
+                array(s.gearProfile?.loadouts?.[name]).some((lid) => String(lid) === eqKey(v)));
               const baseline = listed.length ? listed : owned.filter((v) => v.isEquipped && num(template(v).slotType) === slot);
               const floor = baseline.length < slotCapacity(slot) ? 0 : Math.min(...baseline.map(score));
-              if (value > floor) reserve.set(num(e.id), longLabel(name) + '更优');
+              if (value > floor) reserve.set(key, longLabel(name) + '更优');
             }
           });
         }
@@ -1027,13 +1088,13 @@
             .filter((e) => !e.isEquipped && num(template(e).slotType) === slot)
             .map((e) => { scores.set(e, equipmentScore(e, s, p)); return e; })
             .sort((a, b) => scores.get(b) - scores.get(a))[0];
-          if (best) backups.add(num(best.id));
+          if (best) backups.add(eqKey(best));
         }
       for (const eq of array(s.equipments)) {
         if (eq.isEquipped) continue;
-        const t = eq.equipTmpl, id = num(eq.id), tid = num(eq.tmplId || t?.id);
+        const t = eq.equipTmpl, id = eqKey(eq), tid = num(eq.tmplId || t?.id);
         // The first matching protection explains why this bag item cannot be sold.
-        const reasonWithoutLock = specialEquipment(eq) || autoLockReason(eq, s, p, ledger, protection) || protection.get(id) || reserve.get(id) || (provisional ? '实战评分还没有数据，暂不出售'
+        const reasonWithoutLock = specialEquipment(eq, s) || nativeSectEffectReason(eq, s, p) || autoLockReason(eq, s, p, ledger, protection) || protection.get(id) || reserve.get(id) || (provisional ? '实战评分还没有数据，暂不出售'
           : protectedGear.has(id) ? '换装核对中或在换回名单'
           : eq.hiddenWeapon || num(t?.slotType) === 12 ? '暗器'
           : p.warehouse.enabled && warehouseEligible(eq, p, setIds, true) ? '符合存仓条件'
@@ -1042,13 +1103,13 @@
           : num(eq.starLevel) !== 0 ? '有星级'
           : eq.isAppraisal && p.sell.keepAppraised ? '已鉴定'
           : eq.isAppraisal && doublePerfect(eq) ? '双完美武器'
-          : slots(eq).some((id) => id > 0) ? '镶了宝石'
+          : slots(eq).some((gid) => gid > 0) ? '镶了宝石'
           : !t || num(t.price) <= 0 ? '商店不收'
           : p.sell.keepFuture && num(t.reqLevel) > num(s.role?.level) ? '还没到穿戴等级'
           : p.sell.keepSets && setIds.has(tid) ? '套装'
           : p.sell.keepTemplateIds.map(num).includes(tid) ? '在永不出售名单'
           : backups.has(id) ? '该部位最佳备用'
-          : p.sell.keepCrafted && array(ledger?.keptEquipIds).includes(id) ? '托管新打造'
+          : p.sell.keepCrafted && keptIds.has(id) ? '托管新打造'
           : '');
         if (eq.isLocked && !reasonWithoutLock) reportLockedEquipment(onLocked, eq, '不出售');
         const reason = eq.isLocked ? '已上锁，不出售' : reasonWithoutLock;
@@ -1132,6 +1193,8 @@
       if (out.critRate > FEIHUANG_CRIT_CAP && equipmentTemplateId(eq) === FEIHUANG_ID) out.critRate = FEIHUANG_CRIT_CAP;
       for (const [k, n] of Object.entries(qinwuStats(eq) || parse(eq?.extraStats || t.extraStats, {}) || {}))
         if (Number.isFinite(Number(n))) addStats(out, { [camel(k)]: itemStat(num(n) * (1 + bloodJadeLevel(eq, k) / 10)) });
+      for (const line of array(eq?.spirit?.lines))
+        if (line?.key && Number.isFinite(Number(line.value))) addStats(out, { [camel(line.key)]: num(line.value) });
       const qual = stats(eq?.appraisalStats);
       if (eq?.isAppraisal && [1, 12].includes(num(t.slotType)) && num(t.reqLevel) >= 50) {
         out.extAtk = (out.extAtk || 0) + itemStat(((base.extAtk || 0) * (qual.extScore || 0)) / 10000);
@@ -1187,7 +1250,7 @@
       const t = template(eq);
       return [eq?.id, eq?.tmplId, t.id, t.slotType, t.reqLevel, t.baseStats, t.extraStats,
         eq?.enhanceLevel, eq?.gemSlots, eq?.isAppraisal, eq?.appraisalStats, eq?.extraStats,
-        eq?.qinwu, eq?.affixData, eq?.artifactSkillSource, eq?.quality, t.qualityBase, !!eq?.inscribed, eq?.bloodJade,
+        eq?.qinwu, eq?.affixData, eq?.artifactSkillSource, eq?.spirit, eq?.quality, t.qualityBase, !!eq?.inscribed, eq?.bloodJade,
         slots(eq).filter((id) => id > 0).map((id) => {
           const gem = gemOf(eq, state.gemInfos, id);
           return [id, gem?.id, gem?.subType, gem?.value, copyScoringInput(gem?.gemAttributes)];
@@ -2042,13 +2105,16 @@
     }
     const drillRange = (item) => itemRange(item, '装备');
     const materialId = (bag) => num(bag?.itemId ?? bag?.itemTmpl?.id);
+    const validInstanceId = (x) => {
+      const raw = entityId(x);
+      return typeof raw === 'string' ? /^\d+$/.test(raw) && raw !== '0' : Number.isSafeInteger(num(raw)) && num(raw) > 0;
+    };
     function bagUsable(s, bag, quantity = 1, checkLevel = true) {
       const t = bag?.itemTmpl,
         id = materialId(bag);
       return (
         !!t &&
-        Number.isSafeInteger(num(bag.id)) &&
-        num(bag.id) > 0 &&
+        validInstanceId(bag) &&
         id > 0 &&
         Number.isSafeInteger(id) &&
         (!t.id || num(t.id) === id) &&
@@ -2203,12 +2269,12 @@
     }
     function equipmentLockRefusal(a, s, prefs, ledger) {
       const p = config(prefs), payload = a.payload || {},
-        bagEquipment = (id) => array(s.equipments).find((e) => String(e.id) === String(id)),
-        storedEquipment = (id) => array(s.warehouseEquips).find((e) => String(e.id) === String(id)),
+        bagEquipment = (id) => array(s.equipments).find((e) => String(entityId(e)) === String(id)),
+        storedEquipment = (id) => array(s.warehouseEquips).find((e) => String(entityId(e)) === String(id)),
         reasons = [];
       const add = (eq, reason, { allowAutoMove = false, protectAuto = false } = {}) => {
         if (!eq) return;
-        const special = ['SHOP_SELL', 'SHOP_SELL_BATCH', 'MARKET_COMMAND'].includes(a.type) && specialEquipment(eq);
+        const special = ['SHOP_SELL', 'SHOP_SELL_BATCH', 'MARKET_COMMAND'].includes(a.type) && specialEquipment(eq, s);
         if (special) {
           reasons.push(special + '，' + reason);
           return;
@@ -2244,8 +2310,8 @@
       const fail = (reason) => ({ ok: false, reason }),
         ok = { ok: true, reason: '' },
         payload = a.payload || {},
-        byId = (id) => array(s.bagItems).find((b) => num(b.id) === num(id));
-      const equipment = (id) => array(s.equipments).find((e) => num(e.id) === num(id));
+        byId = (id) => array(s.bagItems).find((b) => eqKey(b) === String(id));
+      const equipment = (id) => array(s.equipments).find((e) => eqKey(e) === String(id));
       const lockRefusal = equipmentLockRefusal(a, s, prefs, ledger);
       if (lockRefusal) return lockRefusal;
       const profileRefusal = profileItemRefusal(a, s);
@@ -2256,7 +2322,7 @@
           if (!Array.isArray(ids) || ids.length < 2 || ids.length > 5)
             return fail('合成需2至5颗相同宝石');
           const amounts = new Map();
-          for (const id of ids) amounts.set(num(id), (amounts.get(num(id)) || 0) + 1);
+          for (const id of ids) amounts.set(String(id), (amounts.get(String(id)) || 0) + 1);
           const bags = [...amounts].map(([id, count]) => ({ bag: byId(id), count }));
           if (bags.some(({ bag, count }) => !gemSynthUsable(bag, s) || !bagUsable(s, bag, count)))
             return fail('合成宝石不存在、等级不可用或数量不足');
@@ -2296,7 +2362,7 @@
           level = num(template(eq).reqLevel);
         if (
           !eq ||
-          !Number.isSafeInteger(num(eq.id)) ||
+          !validInstanceId(eq) ||
           !holes ||
           level <= 0 ||
           !Number.isInteger(level)
@@ -2359,8 +2425,8 @@
       if (a.type === 'SHOP_SELL_BATCH' || (a.type === 'SHOP_SELL' && payload.bagItemId == null)) {
         const ids = a.type === 'SHOP_SELL_BATCH' ? payload.roleEquipIds : [payload.roleEquipId];
         return Array.isArray(ids) && ids.length > 0 && ids.length <= 20 &&
-          new Set(ids.map(num)).size === ids.length && ids.every(id => array(s.equipments).some(e =>
-            num(e.id) === num(id) && !e.isEquipped && e.equipTmpl && !specialEquipment(e) &&
+          new Set(ids.map(String)).size === ids.length && ids.every(id => array(s.equipments).some(e =>
+            String(entityId(e)) === String(id) && !e.isEquipped && e.equipTmpl && !specialEquipment(e, s) &&
             (!e.isAppraisal || (prefs.sell.keepAppraised === false && !doublePerfect(e)))))
           ? ok : fail('装备状态已变化，不再符合出售条件');
       }
@@ -2525,7 +2591,8 @@
     const gearChange = (a) => a.family === 'gear' && ['EQUIP_ITEM', 'WAREHOUSE_WITHDRAW'].includes(a.type);
     function profileWearAction(s, eq, inBag, profile, outgoing) {
       const off = inBag ? takeOffFirst(s, eq, outgoing?.id) : {};
-      return action(inBag ? 'EQUIP_ITEM' : 'WAREHOUSE_WITHDRAW', { roleEquipId: num(eq.id) },
+      return action(inBag ? 'EQUIP_ITEM' : 'WAREHOUSE_WITHDRAW',
+        inBag ? { roleEquipId: entityId(eq) } : { roleEquipId: entityId(eq), warehouseDelta: true },
         longLabel(profile) + '：' + (inBag ? '穿戴' : '取出') + '「' + template(eq).name + '」' +
           (off.unequipName ? '（换下「' + off.unequipName + '」）' : ''),
         'gear', { inBattle: true, profileSwitch: profile, ...off });
@@ -2871,11 +2938,12 @@
     }
     function gearRejected(entries, now) {
       const seen = new Set();
-      return array(entries).filter((e) => e && Number.isSafeInteger(e.id) && e.id > 0 &&
+      return array(entries).filter((e) => e && validInstanceId(e) &&
         typeof e.name === 'string' && Number.isFinite(e.at) && now - e.at <= 30 * 86400000)
         .sort((a, b) => b.at - a.at).filter((e) => {
-          if (seen.has(e.id)) return false;
-          seen.add(e.id);
+          const key = eqKey(e);
+          if (seen.has(key)) return false;
+          seen.add(key);
           return true;
         }).slice(0, 200);
     }
@@ -3381,6 +3449,7 @@
         petHatched: [],
         petClaimed: [],
         keptEquipIds: [],
+        recycle: { usedByGroup: {} },
       };
     }
     function normalizeLedger(value, day) {
@@ -3401,6 +3470,12 @@
       out.exp = Math.max(out.exp, out.levelExp + out.skillExp + num(out.smeltExp) + out.unclassifiedExp);
       out.ops = out.ops || {};
       out.activities = { zl: 0, camp: 0, bear: 0, ...out.activities };
+      const recycleUsed = out.recycle?.usedByGroup && typeof out.recycle.usedByGroup === 'object' ? out.recycle.usedByGroup : {};
+      out.recycle = {
+        usedByGroup: Object.fromEntries(
+          Object.entries(recycleUsed).map(([k, v]) => [k, Math.max(0, integer(v))]),
+        ),
+      };
       out.arena = { attempts: 0, lost: [], ...out.arena };
       out.petHatched = array(out.petHatched);
       out.petClaimed = array(out.petClaimed);
@@ -3629,7 +3704,7 @@
       const now = Number.isFinite(Number(options.now)) ? Number(options.now) : Date.now();
       if (s.warehouseSuppressed?.get(actionKey) > now || s.warehouseSuppressed?.get(key) > now) return null;
       const blockedReason = withdrawalBagFull(s, item, itemId, count) ? '\u80cc\u5305\u5df2\u6ee1' : '';
-      const a = action('WAREHOUSE_WITHDRAW', { warehouseItemId: item.id, count },
+      const a = action('WAREHOUSE_WITHDRAW', { warehouseItemId: entityId(item), count, warehouseDelta: true },
         options.label || '\u4ece\u4ed3\u5e93\u53d6\u51fa\u300c' + (item.itemTmpl?.name || String(itemId)) + '\u300d\u00d7' + count,
         options.family || 'warehouse', { inBattle: true, warehouseMove: true });
       a.key = key;
@@ -4012,7 +4087,7 @@
       const [item] = sortDepositPlan(bagItems, s.warehouseItems, bag => warehouseKeepsItem(s, p, rules, bag));
       if (!item) return null;
       const { bagItemId, count, name } = item;
-      const a = action('WAREHOUSE_DEPOSIT', { bagItemId, count }, '存入仓库「' + name + '」×' + count,
+      const a = action('WAREHOUSE_DEPOSIT', { bagItemId, count, warehouseDelta: true }, '存入仓库「' + name + '」×' + count,
         'warehouse', { inBattle: true, warehouseMove: true });
       a.key = WAREHOUSE_ITEM_DEPOSIT_KEY;
       return a;
@@ -4060,7 +4135,7 @@
       for (const item of items) {
         const key = 'WAREHOUSE_DEPOSIT:materials:' + item.id;
         if (s.warehouseSuppressed?.get(key) > now) continue;
-        const count = integer(item.count), payload = { bagItemId: item.id, count };
+        const count = integer(item.count), payload = { bagItemId: entityId(item), count, warehouseDelta: true };
         const stackLimit = num(item.itemTmpl?.maxStack, num(item.maxStack));
         const canStack = stackLimit > 0 && stored.some(b => materialId(b) === materialId(item) &&
           !!b.isBound === !!item.isBound && num(b.count) + count <= stackLimit);
@@ -4091,6 +4166,228 @@
       const arena = prefs?.arena;
       return !!(arena && arena.enabled && arena.challenge && arena.rushMinutes > 0 &&
         left <= arena.rushMinutes * 60000);
+    }
+    const RECYCLE_TOWN_ID = 4;
+    const isWanling = (b) => {
+      const id = materialId(b);
+      return (id >= 5273 && id <= 5277) || String(b?.itemTmpl?.name || '').startsWith('万灵石');
+    };
+    function recycleTalismanNeed(s, level) {
+      const sectionId = 5031 + level;
+      const req = level === 1 ? 5 : 6;
+      let total = 0;
+      for (const b of [...array(s?.bagItems), ...array(s?.warehouseItems)]) {
+        if (materialId(b) !== sectionId) continue;
+        const count = Math.max(0, integer(b.count));
+        if (!count) continue;
+        const progress = Math.max(0, Math.min(req, integer(stats(b.extraData).repairs, 0)));
+        total += Math.max(0, req - progress) + (count > 1 ? req * (count - 1) : 0);
+      }
+      return total;
+    }
+    function recycleBagSignature(s) {
+      return JSON.stringify([
+        array(s?.bagItems).map((b) => [String(entityId(b)), materialId(b), integer(b.count), !!b.isBound]),
+        array(s?.equipments).filter((e) => !e.isEquipped && num(e.starLevel) >= 1 && num(e.starLevel) <= 5)
+          .map((e) => [String(entityId(e)), num(e.starLevel), !!e.isLocked, num(e.enhanceLevel)]),
+      ]);
+    }
+    function recycleDoneKey(bagSig, p) {
+      return JSON.stringify([bagSig, p?.recycle || {}]);
+    }
+    const isDedicatedRecycleItem = (b) => {
+      const id = materialId(b);
+      if (isWanling(b)) return true;
+      if (id >= 5038 && id <= 5043) return true;
+      if (num(b?.itemTmpl?.gemLevel) >= 1) return true;
+      if (String(b?.itemTmpl?.name || '').includes('冥')) return true;
+      return false;
+    };
+    function recycleBestBackups(s, p) {
+      const backups = new Set();
+      withScoringPass(s, () => {
+        for (let slot = 1; slot <= 11; slot++) {
+          const best = array(s.equipments)
+            .filter((e) => !e.isEquipped && num(template(e).slotType) === slot)
+            .map((e) => ({ e, value: equipmentScore(e, s, p) }))
+            .sort((a, b) => b.value - a.value)[0];
+          if (best) backups.add(eqKey(best.e));
+        }
+      });
+      return backups;
+    }
+    function recycleEligibleBagItems(s, p, ledger, now = Date.now()) {
+      const cfg = p.recycle;
+      if (!cfg?.enabled) return [];
+      const out = [];
+      const claimedKeys = new Set();
+      const customIds = new Set(array(cfg.itemIds).map(integer).filter((id) => id > 0));
+      const allBag = array(s.bagItems).filter((b) => b && entityId(b) != null && integer(b.count) > 0);
+      const allWh = array(s.warehouseItems).filter((b) => b && integer(b.count) > 0);
+      const dedicatedIds = new Set([...allBag, ...allWh].filter(isDedicatedRecycleItem).map(materialId));
+      const totalHeldById = (id) =>
+        [...allBag, ...allWh].filter((b) => materialId(b) === id).reduce((sum, b) => sum + integer(b.count), 0);
+      const pushWithExcess = (id, keepTotal, category) => {
+        let excess = Math.max(0, totalHeldById(id) - keepTotal);
+        if (excess <= 0) return;
+        const stacks = allBag.filter((b) => materialId(b) === id && !claimedKeys.has('bag' + eqKey(b)))
+          .sort((a, b) => Number(!!b.isBound) - Number(!!a.isBound));
+        for (const b of stacks) {
+          if (excess <= 0) break;
+          const take = Math.min(integer(b.count), excess);
+          if (take <= 0) continue;
+          const key = 'bag' + eqKey(b);
+          claimedKeys.add(key);
+          out.push({ key, category, itemId: id, group: 'item' + id, count: take, bound: !!b.isBound, stars: 0, name: b.itemTmpl?.name || String(id) });
+          excess -= take;
+        }
+      };
+
+      if (cfg.wanling) {
+        for (const b of allBag) {
+          if (!isWanling(b)) continue;
+          const id = materialId(b), key = 'bag' + eqKey(b);
+          if (claimedKeys.has(key)) continue;
+          claimedKeys.add(key);
+          out.push({ key, category: '材料', itemId: id, group: 'item' + id, count: integer(b.count), bound: !!b.isBound, stars: 0, name: b.itemTmpl?.name || '万灵石' });
+        }
+      }
+      if (cfg.talisman) {
+        const maxLv = num(cfg.talismanMaxLevel) >= 2 ? 2 : 1;
+        for (let lv = 1; lv <= maxLv; lv++) {
+          const id = 5037 + lv;
+          pushWithExcess(id, Math.max(0, integer(cfg.talismanKeep)) + recycleTalismanNeed(s, lv), '材料');
+        }
+      }
+      if (cfg.gems) {
+        const maxGemLv = Math.max(1, Math.min(3, integer(cfg.gemMaxLevel, 1)));
+        for (const b of allBag) {
+          const gemLv = num(b.itemTmpl?.gemLevel);
+          if (!(gemLv >= 1 && gemLv <= maxGemLv)) continue;
+          const name = String(b.itemTmpl?.name || '');
+          if (cfg.gemKeepPure && name.includes('纯净')) continue;
+          if (name.includes('冥')) continue;
+          const id = materialId(b), key = 'bag' + eqKey(b);
+          if (claimedKeys.has(key)) continue;
+          claimedKeys.add(key);
+          out.push({ key, category: '宝石', itemId: id, group: 'item' + id, count: integer(b.count), bound: !!b.isBound, stars: 0, name: name || String(id) });
+        }
+      }
+      // Dedicated categories (万灵石, 新莽神符, 宝石/冥石) are exclusive: custom itemIds must never bypass them.
+      for (const id of customIds) {
+        if (isExtractionCharm(id) || dedicatedIds.has(id) || (id >= 5038 && id <= 5043) || (id >= 5273 && id <= 5277)) continue;
+        pushWithExcess(id, Math.max(0, integer(cfg.keepPerItem)), '材料');
+      }
+      if (cfg.starEquip) {
+        const starMax = Math.max(1, Math.min(5, integer(cfg.starMax, 3)));
+        const candidates = array(s.equipments).filter((eq) => {
+          const stars = num(eq?.starLevel);
+          return eq && !eq.isEquipped && !eq.isLocked && eq.equipTmpl && stars >= 1 && stars <= starMax;
+        });
+        if (candidates.length) {
+          const protection = loadoutProtection(s);
+          const backups = recycleBestBackups(s, p);
+          const protectedGear = new Set([...gearRejected(s.gearRejected, now).map((e) => String(e.id)), ...(s.gearCheck?.oldItemId != null ? [String(s.gearCheck.oldItemId)] : [])]);
+          for (const eq of candidates) {
+            const idKey = eqKey(eq);
+            if (specialEquipment(eq, s)) continue;
+            if (autoLockReason(eq, s, p, ledger, protection)) continue;
+            if (protection.has(idKey) || protectedGear.has(idKey) || backups.has(idKey)) continue;
+            if (eq.hiddenWeapon || num(eq.equipTmpl?.slotType) === 12) continue;
+            if (num(eq.enhanceLevel) !== 0 || slots(eq).some((gid) => gid > 0) || eq.inscribed) continue;
+            if (eq.isAppraisal && doublePerfect(eq)) continue;
+            const key = 'equip' + idKey;
+            if (claimedKeys.has(key)) continue;
+            claimedKeys.add(key);
+            out.push({ key, category: '装备', itemId: 0, group: '', count: 1, bound: !!eq.isBound, stars: num(eq.starLevel), name: template(eq).name || idKey });
+          }
+        }
+      }
+      out.sort((a, b) => Number(!!b.bound) - Number(!!a.bound));
+      return out;
+    }
+    function sameRecycleItems(a, b) {
+      if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+      return a.every((x, i) => x.key === b[i].key && integer(x.count) === integer(b[i].count));
+    }
+    function recycleMatchedItems(rows, eligible, usedLedger, maxPerGroup, zeroKeys) {
+      const allowedByKey = new Map(eligible.map((c) => [c.key, c.count]));
+      const sorted = [...array(rows)].sort((a, b) => Number(!!b.bound) - Number(!!a.bound));
+      const batchUsed = new Map();
+      const items = [];
+      const rowByKey = new Map();
+      for (const row of sorted) {
+        rowByKey.set(row.key, row);
+        if (row.blocked || num(row.stars) >= 6 || !allowedByKey.has(row.key)) continue;
+        if (Object.hasOwn(zeroKeys, row.key)) continue;
+        const group = row.group || '';
+        const usedSoFar = group ? Math.max(num(row.used), num(usedLedger[group])) + (batchUsed.get(group) || 0) : 0;
+        const remainingGroup = group ? Math.max(0, maxPerGroup - usedSoFar) : integer(row.count);
+        const take = Math.min(integer(row.count), integer(allowedByKey.get(row.key)), remainingGroup);
+        if (take <= 0) continue;
+        items.push({ key: row.key, count: take });
+        allowedByKey.set(row.key, allowedByKey.get(row.key) - take);
+        if (group) batchUsed.set(group, (batchUsed.get(group) || 0) + take);
+      }
+      return { items, rowByKey };
+    }
+    function recyclePlans(s, p, ledger, now = Date.now()) {
+      const cfg = p.recycle;
+      if (!cfg?.enabled || arenaRush(p, now) || s.gearCheck) return [];
+      const cache = s.recycle || {};
+      if (num(cache.cooldownUntil) > now) return [];
+      const bagSig = recycleBagSignature(s);
+      const day = ledger?.day || '';
+      const doneKey = recycleDoneKey(bagSig, p);
+      if (cache.doneDay === day && cache.doneKey === doneKey) return [];
+      const usedLedger = ledger?.recycle?.usedByGroup || {};
+      const equipGroups = cache.equipGroups && typeof cache.equipGroups === 'object' ? cache.equipGroups : {};
+      const zeroKeys = cache.zeroYieldDay === day && cache.zeroYieldBagSig === bagSig && cache.zeroYieldKeys && typeof cache.zeroYieldKeys === 'object'
+        ? cache.zeroYieldKeys : {};
+      const maxPerGroup = Math.max(1, Math.min(1000, integer(cfg.maxPerGroup, 100)));
+      const eligible = recycleEligibleBagItems(s, p, ledger, now).filter((c) => {
+        if (Object.hasOwn(zeroKeys, c.key)) return false;
+        const group = c.group || equipGroups[c.key] || '';
+        if (!group) return true;
+        return num(usedLedger[group]) < maxPerGroup;
+      });
+      if (!eligible.length) return [];
+      const panelFresh = cache.day === day && Array.isArray(cache.rows) &&
+        now - num(cache.at) <= 60000 && cache.bagSig === bagSig;
+      if (!panelFresh) {
+        return [action('RECYCLE_COMMAND', { action: 'list' }, '查询顾惜物可回收物品', 'recycle', {
+          requiresTown: true, townId: RECYCLE_TOWN_ID, townName: '洛阳',
+          responseType: 'RECYCLE_RESPONSE', readOnly: true, recycleStep: 'list', recycleBagSig: bagSig,
+        })];
+      }
+      const { items, rowByKey } = recycleMatchedItems(cache.rows, eligible, usedLedger, maxPerGroup, zeroKeys);
+      if (!items.length) return [];
+      if (cache.quote && sameRecycleItems(cache.previewItems, items)) {
+        const lines = array(cache.quote.lines);
+        const good = lines.filter((line) => num(line.received) > 0 && num(rowByKey.get(line.key)?.stars) < 6);
+        if (!good.length) return [];
+        if (good.length < items.length) {
+          const filtered = good.map((line) => ({ key: line.key, count: integer(line.count) }));
+          return [action('RECYCLE_COMMAND', { action: 'preview', items: filtered },
+            '预览顾惜物回收（' + filtered.length + ' 项）', 'recycle', {
+              requiresTown: true, townId: RECYCLE_TOWN_ID, townName: '洛阳',
+              responseType: 'RECYCLE_RESPONSE', readOnly: true, recycleStep: 'preview', recycleBagSig: bagSig,
+            })];
+        }
+        const token = cache.quote.receipt?.token;
+        if (token) {
+          return [action('RECYCLE_COMMAND', { action: 'commit', items, token },
+            '确认顾惜物回收（' + items.length + ' 项）', 'recycle', {
+              requiresTown: true, townId: RECYCLE_TOWN_ID, townName: '洛阳',
+              responseType: 'RECYCLE_RESPONSE', recycleStep: 'commit', recycleBagSig: bagSig,
+            })];
+        }
+      }
+      return [action('RECYCLE_COMMAND', { action: 'preview', items },
+        '预览顾惜物回收（' + items.length + ' 项）', 'recycle', {
+          requiresTown: true, townId: RECYCLE_TOWN_ID, townName: '洛阳',
+          responseType: 'RECYCLE_RESPONSE', readOnly: true, recycleStep: 'preview', recycleBagSig: bagSig,
+        })];
     }
     // 苏州 limited event of 2026-12-03 (12-03 to 12-13 UTC+8): 棉布仙人 and 秘银仙人, MATERIAL_FAIR_COMMAND {kind, action}.
     // `state` reads anywhere, in battle too; 赐福 (drop rate doubled for 24 h, `limit` claims) and 赠礼 (once per account)
@@ -4141,7 +4438,7 @@
           add(
             action(
               batch ? 'SHOP_SELL_BATCH' : 'SHOP_SELL',
-              batch ? { roleEquipIds: items.map(e => num(e.id)) } : { roleEquipId: num(sellable[0].id), count: 1 },
+              batch ? { roleEquipIds: items.map(entityId) } : { roleEquipId: entityId(sellable[0]), count: 1 },
               '出售普通装备「' + sellable[0].equipTmpl.name + '」' + (batch && items.length > 1 ? '等 ' + items.length + ' 件' : ''),
               'sell',
               { inBattle: true, responseType: 'SHOP_SELL_RESPONSE' },
@@ -4159,7 +4456,7 @@
             add(
               action(
                 'SHOP_SELL',
-                { bagItemId: num(material.id), count: Math.min(integer(material.count), 99) },
+                { bagItemId: entityId(material), count: Math.min(integer(material.count), 99) },
                 '出售指定材料「' + material.itemTmpl.name + '」',
                 'sell',
                 { inBattle: true },
@@ -4223,8 +4520,8 @@
         return plans;
       }
       const protection = loadoutProtection(s), pending = array(s.gearProfile?.pending);
-      const rejected = new Set(materials ? gearRejected(s.gearRejected, now).map((e) => e.id) : []),
-        protectedGear = new Set([...rejected, s.gearCheck?.oldItemId, ...protection.keys()]);
+      const rejected = new Set(materials ? gearRejected(s.gearRejected, now).map((e) => eqKey(e)) : []),
+        protectedGear = new Set([...rejected, ...(s.gearCheck?.oldItemId != null ? [String(s.gearCheck.oldItemId)] : []), ...protection.keys()]);
       if (!profileLocked(s) && !pending.length && !s.profileRun && s.gearCheck?.verdict?.state === 'worse') {
         const rollback = gearCheckRollback(s.gearCheck, s);
         if (rollback) add(rollback);
@@ -4317,22 +4614,20 @@
                 }));
           }
         }
-        if (
-          p.activities.zl &&
-          num(role.level) >= 15 &&
-          num(ledger.activities.zl) < p.activities.zlRuns
-        ) {
+        const wantZlClaim = p.activities.zlClaim;
+        const wantZlEnter = p.activities.zl && num(ledger.activities.zl) < p.activities.zlRuns;
+        if ((wantZlClaim || wantZlEnter) && num(role.level) >= 15) {
           if (!state.zl)
             add(action('ZL_STATUS', {}, '查询珍珑棋局资格', 'read', { readOnly: true }));
           else {
-            if (!state.zl.claimedToday)
+            if (wantZlClaim && !state.zl.claimedToday)
               add(
                 action('ZL_CLAIM_TOKEN', {}, '领取珍珑棋局令牌', 'activity', {
                   requiresTown: true,
                   npc: NPC.zl,
                 }),
               );
-            if (num(state.zl.tokenCount) > 0 && !holdDungeons)
+            if (wantZlEnter && num(state.zl.tokenCount) > 0 && !holdDungeons)
               add(
                 action('ZL_ENTER', {}, '进入珍珑棋局', 'activity', {
                   requiresTown: true,
@@ -4561,20 +4856,20 @@
       let gearChosenId = null;
       const warehouseSetIds = setTemplateIds(s);
       if (pending.length && !profileLocked(s)) {
-        const id = num(pending[0]), bag = array(s.equipments).find((e) => num(e.id) === id),
-          warehouse = p.gear.fromWarehouse && array(s.warehouseEquips).find((e) => num(e.id) === id), eq = bag || warehouse;
+        const id = String(pending[0]), bag = array(s.equipments).find((e) => eqKey(e) === id),
+          warehouse = p.gear.fromWarehouse && array(s.warehouseEquips).find((e) => eqKey(e) === id), eq = bag || warehouse;
         if (eq?.isLocked && !autoLockedByScript(eq, s)) {
           reportLockedEquipment(onLocked, eq, bag ? '不换装' : '不取出穿戴');
         } else if ((!eq?.isLocked || autoLockedByScript(eq, s)) && profileWearable(eq, s, p) && !eq.isEquipped) {
           gearChosenId = id;
           // A full ring or amulet pair gives up an item the profile does not list.
-          const loadout = array(s.gearProfile.loadouts?.[s.gearProfile.worn]).map(num),
-            outgoing = wornOfSlot(s.equipments, template(eq).slotType).find((e) => !loadout.includes(num(e.id)));
+          const loadout = new Set(array(s.gearProfile.loadouts?.[s.gearProfile.worn]).map(String)),
+            outgoing = wornOfSlot(s.equipments, template(eq).slotType).find((e) => !loadout.has(eqKey(e)));
           add(profileWearAction(s, eq, bag, s.gearProfile.worn, outgoing));
         }
       // A manual profile switch (profileRun) picks by the profile's score even during a field check, which it ends.
       } else if (p.gear.enabled && (!s.gearCheck || s.profileRun) && !profileLocked(s)) {
-        const wearableCandidate = (e) => !e.isEquipped && !rejected.has(num(e.id)) && e.equipTmpl &&
+        const wearableCandidate = (e) => !e.isEquipped && !rejected.has(eqKey(e)) && e.equipTmpl &&
           num(e.equipTmpl.reqLevel) <= num(role.level) && num(e.equipTmpl.slotType) > 0 &&
           (!(!e.isBound && num(e.equipTmpl.bindOnEquip) === 1) || p.gear.allowBinding);
         const candidatesFrom = (items) => {
@@ -4599,19 +4894,19 @@
           add(
             action(
               'WAREHOUSE_WITHDRAW',
-              { roleEquipId: num(warehouseBest.eq.id) },
+              { roleEquipId: entityId(warehouseBest.eq), warehouseDelta: true },
               runLabel + '从仓库取出「' + template(warehouseBest.eq).name + '」准备穿戴',
               'gear',
               { gain: warehouseBest.gain.gain, inBattle: true, ...runFlag },
             ),
           );
         } else if (candidates[0]) {
-          gearChosenId = num(candidates[0].eq.id);
+          gearChosenId = eqKey(candidates[0].eq);
           const off = takeOffFirst(s, candidates[0].eq, candidates[0].gain.replaceId);
           add(
             action(
               'EQUIP_ITEM',
-              { roleEquipId: num(candidates[0].eq.id) },
+              { roleEquipId: entityId(candidates[0].eq) },
               runLabel + '穿戴「' + template(candidates[0].eq).name + '」' +
                 (off.unequipName ? '（换下「' + off.unequipName + '」）' : ''),
               'gear',
@@ -4622,7 +4917,7 @@
       }
       if (p.warehouse.enabled && num(s.warehouseEquipCount) < WAREHOUSE_CAPACITY) {
         const candidates = array(s.equipments).filter((e) =>
-          num(e.id) !== gearChosenId && !protectedGear.has(num(e.id)));
+          eqKey(e) !== gearChosenId && !protectedGear.has(eqKey(e)));
         candidates.filter((e) => e.isLocked && !autoLockedByScript(e, s) && warehouseEligible(e, p, warehouseSetIds, true))
           .forEach((e) => reportLockedEquipment(onLocked, e, '不存入仓库'));
         const e = candidates.find((e) => warehouseEligible(e, p, warehouseSetIds) ||
@@ -4631,7 +4926,7 @@
           add(
             action(
               'WAREHOUSE_DEPOSIT',
-              { roleEquipId: num(e.id) },
+              { roleEquipId: entityId(e), warehouseDelta: true },
               '存入仓库「' + template(e).name + '」',
               'warehouse',
               { inBattle: true },
@@ -4639,6 +4934,7 @@
           );
       }
       upkeepPlans(s, p, ledger, now, farmState, farmPrefs, add, onLocked);
+      for (const recycle of recyclePlans(s, p, ledger, now)) add(recycle);
       for (const trade of tradePlans(s, p, now)) add(trade);
       if (materials && p.gems.enabled) {
         if (p.gems.synth) {
@@ -4692,13 +4988,13 @@
             const ids = [];
             for (const b of bagGems) {
               const use = Math.min(integer(b.count), need - ids.length);
-              for (let n = 0; n < use; n++) ids.push(num(b.id));
+              for (let n = 0; n < use; n++) ids.push(entityId(b));
             }
             if (ids.length !== need) continue;
             const payload = { gemBagItemIds: ids },
               consumedItems = [{ itemId: materialId(representative), count: need }];
             if (bagCharm) {
-              payload.charmBagItemId = num(bagCharm.id);
+              payload.charmBagItemId = entityId(bagCharm);
               consumedItems.push({ itemId: materialId(bagCharm), count: 1 });
             }
             const synthesis = action(
@@ -4797,7 +5093,7 @@
           e.appraisalStats,
           !!e.inscribed,
           e.bloodJade,
-          e.qinwu, e.affixData, e.artifactSkillSource, e.sectEffect, e.sectEffectExtracted,
+          e.qinwu, e.affixData, e.artifactSkillSource, e.sectEffect, e.sectEffectExtracted, e.spirit,
         ]),
         bag: array(s.bagItems).map((b) => [
           b.id,
@@ -4906,7 +5202,7 @@
       if (mode === 'SMITHY_REINFORCE') return result([equipped.filter((e) => !isFashion(e) && num(e.enhanceLevel) < 9 && (num(template(e).reqLevel) < 40 ? find(5050) : find(5051, 5079))).sort((a, b) => num(a.enhanceLevel) - num(b.enhanceLevel))[0]]);
       if (mode === 'SMITHY_SMELT') {
         const protectedIds = loadoutProtection(s);
-        return result([eqs.filter((e) => !e.isEquipped && !protectedIds.has(num(e.id)) &&
+        return result([eqs.filter((e) => !e.isEquipped && !protectedIds.has(eqKey(e)) &&
           num(template(e).slotType) === 1 && num(template(e).reqLevel) >= 50 &&
           doublePerfect(e) && !smeltProtected(e, s))
           .sort((a, b) => num(template(a).reqLevel) - num(template(b).reqLevel))[0]],
@@ -4971,7 +5267,7 @@
       if (mode === 'SMITHY_REINFORCE') return eqs.filter((e) => !isFashion(e) && num(e.enhanceLevel) < 9).sort((a, b) => worn(a, b) || num(a.enhanceLevel) - num(b.enhanceLevel));
       if (mode === 'SMITHY_SMELT') {
         const protectedIds = loadoutProtection(s);
-        return eqs.filter((e) => !protectedIds.has(num(e.id)) && num(template(e).slotType) === 1 &&
+        return eqs.filter((e) => !protectedIds.has(eqKey(e)) && num(template(e).slotType) === 1 &&
           num(template(e).reqLevel) >= 50 && doublePerfect(e) && !specialEquipment(e))
           .sort((a, b) => -worn(a, b) || num(template(a).reqLevel) - num(template(b).reqLevel));
       }
@@ -5072,7 +5368,7 @@
       CRIT_CHANCE_CAP, CRIT_MULT_CAP, critChance,
       MAIN_SOFTCAP, ELEMENT_RATE, hitDamage, combatDamage, setEffects, combatContext, combatParts, combatValue, combatWeights, gearWeights, statScore,
       hiddenClaimElement,
-      equipmentStats, bloodJadeLevel, bloodJadeSet, qinwuStats, specialEquipment, artifactSource,
+      equipmentStats, bloodJadeLevel, bloodJadeSet, qinwuStats, isArtifactEquipment, specialEquipment, isSpirit, sectOfEffect, isAssignedSectEffect, nativeSectEffectId, nativeSectEffectReason, artifactSource, entityId, eqKey,
       scoreStats,
       equipmentScore, equipmentValues, characterScore, SCORE_UNIT, CRIT_CHANCE_OFFSET, scoringDetail, SCORE_ATTRIBUTES,
       scorePrefs, bagScoreLabel, equipmentTooltipInfo, equipmentTooltipScoreText, profileScoreInfo,
@@ -5127,6 +5423,7 @@
       autoLockReason, autoLockMoveTargets, autoLockPendingCount, autoLockPlan,
       plans,
       arenaRush, arenaLostTo,
+      RECYCLE_TOWN_ID, recycleTalismanNeed, recycleBagSignature, recycleDoneKey, recycleEligibleBagItems, recyclePlans,
       signature,
       conflictNotice,
     };
@@ -5193,6 +5490,15 @@ const settingChoices = {
     ['gain', '实战提升从高到低'],
   ]),
   'sell.maxQuality': choices([[0, '不按品质出售（0）'], ...qualityChoices]),
+  'sell.keepSectEffect': choices([
+    ['own', '仅保留本门派原生特效装备'],
+    ['all', '保留全部门派特效装备'],
+    ['off', '不额外保留（按套装与品质规则出售）'],
+  ]),
+  'recycle.talismanMaxLevel': choices([
+    [1, '仅1级'],
+    [2, '1～2级'],
+  ]),
   'warehouse.minQuality': qualityChoices,
   'lock.minQuality': choices([['off', '不按品质锁定'], ...qualityChoices]),
   'convenience.depositKeys': warehouseKeyChoices,
@@ -5241,7 +5547,7 @@ const SETTING_GROUP_LABELS = Object.freeze({
   tickMs: '恢复与调度', requestTimeoutMs: '恢复与调度', disguise: '仅网页版', logs: '日志', storage: '仅网页版', budget: '资源预算',
   battle: '战斗', activities: '日常活动', pets: '珍兽', arena: '比武天梯', rings: '新三环', invasion: '宵小入侵',
   hidden: '暗器养成', potions: '自动回复', growth: '人物与技能', gear: '装备方案', market: '物品展示', convenience: '便捷操作',
-  sell: '自动售卖', warehouse: '装备自动存入仓库', warehouseItems: '道具和材料自动存入仓库',
+  sell: '自动售卖', recycle: '顾惜物自动回收', warehouse: '装备自动存入仓库', warehouseItems: '道具和材料自动存入仓库',
   shop: '金币补药', trade: '商会自动交易', gems: '宝石策略', smithy: '铁匠',
   lock: '自动锁定', reconnect: '恢复与调度', updates: '仅网页版', webOnly: '仅网页版',
 });
@@ -5260,7 +5566,8 @@ const settingLabels = {
   'battle.deathDowngrade': '阵亡后降低选图等级',
   'battle.maxDeathsPerHour': '每小时阵亡上限',
   'activities.enabled': '自动完成日常',
-  'activities.zl': '珍珑棋局',
+  'activities.zlClaim': '每日领取珍珑棋局令牌',
+  'activities.zl': '自动进入珍珑棋局',
   'activities.zlRuns': '珍珑每日最多进入',
   'activities.camp': '伪宋军领地',
   'activities.campRuns': '伪宋军每日最多进入',
@@ -5340,7 +5647,7 @@ const settingLabels = {
   'pets.breedPublish': '没有合适对象时发布自己的宝宝',
   'market.bagScore': '背包和仓库图标显示评分',
   'market.bagScoreType': '背包仓库评分类型',
-  'market.bagFilter': '背包和仓库显示部位筛选条',
+  'market.bagFilter': '仓库显示部位筛选条',
   'market.setTag': '套装装备显示角标',
   'convenience.sortDeposit': '打开仓库时，背包“整理”顺便存入仓库已有的物品',
   'convenience.ctrlDeposit': '右键整组存取道具或材料',
@@ -5370,6 +5677,7 @@ const settingLabels = {
   'sell.enabled': '自动出售普通装备',
   'sell.maxQuality': '出售最高品质',
   'sell.keepSets': '出售时排除套装装备',
+  'sell.keepSectEffect': '门派特效装备保留策略',
   'sell.keepFuture': '保留尚未达到等级的装备',
   'sell.keepBestBackup': '保留各部位最佳备用装',
   'sell.keepCrafted': '保留托管新打造装备',
@@ -5378,6 +5686,19 @@ const settingLabels = {
   'sell.keepTemplateIds': '永不出售的模板ID',
   'sell.materialIds': '明确允许出售的材料ID',
   'sell.maxPerDay': '每日出售操作上限',
+  'recycle.enabled': '启用顾惜物自动回收',
+  'recycle.wanling': '自动回收万灵石',
+  'recycle.talisman': '自动回收溢出新莽神符',
+  'recycle.talismanMaxLevel': '回收神符最高等级',
+  'recycle.talismanKeep': '每种神符额外保留',
+  'recycle.gems': '自动回收低级宝石',
+  'recycle.gemMaxLevel': '回收宝石最高等级',
+  'recycle.gemKeepPure': '排除纯净宝石',
+  'recycle.starEquip': '自动回收低星手工装备',
+  'recycle.starMax': '回收装备最高星级',
+  'recycle.itemIds': '额外回收物品模板ID',
+  'recycle.keepPerItem': '额外物品每类保留',
+  'recycle.maxPerGroup': '同类每日回收上限',
   'warehouse.enabled': '自动将装备存入仓库',
   'warehouse.minQuality': '存仓最低品质',
   'warehouse.sets': '套装装备一律存仓',
@@ -5462,7 +5783,7 @@ const settingFieldDetails = {
   'logs.showCount': Object.freeze({ label: '面板显示条数', webOnly: true }),
   'reconnect.reloadAfterSeconds': Object.freeze({ label: '断线多久后刷新', unit: '秒', webOnly: true }),
   'logs.keepDays': Object.freeze({ label: '保存日志天数', min: 1, max: 90, step: 1, unit: '天' }),
-  'market.bagFilter': Object.freeze({ label: '背包和仓库显示部位筛选条', webOnly: true }),
+  'market.bagFilter': Object.freeze({ label: '仓库显示部位筛选条', help: '背包已使用游戏原生筛选条', webOnly: true }),
   'market.setTag': Object.freeze({ label: '套装装备显示角标', webOnly: true }),
   'market.tipBound': Object.freeze({ label: '物品详情显示绑定状态', webOnly: true }),
   'market.tipSet': Object.freeze({ label: '物品详情显示套装收集情况', webOnly: true }),
@@ -5504,6 +5825,13 @@ const settingFieldDetails = {
     help: '可填预览里的模板ID，逗号分隔',
   }),
   'sell.materialIds': Object.freeze({ label: '明确允许出售的材料ID' }),
+  'recycle.talismanMaxLevel': Object.freeze({ choices: SETTING_CHOICES['recycle.talismanMaxLevel'] }),
+  'recycle.talismanKeep': Object.freeze({ min: 0, max: 999, unit: '枚', help: '额外叠加背包和仓库中未修完的残缺神节所需枚数' }),
+  'recycle.gemMaxLevel': Object.freeze({ min: 1, max: 3, unit: '级' }),
+  'recycle.starMax': Object.freeze({ min: 1, max: 5, unit: '星', help: '仅收未穿戴、未锁定、未强化镶嵌、非方案装、非灵装、非最佳备用的低星手工装，绝不回收 6 星及以上' }),
+  'recycle.itemIds': Object.freeze({ label: '额外回收物品模板ID', help: '逗号分隔' }),
+  'recycle.keepPerItem': Object.freeze({ min: 0, max: 9999, unit: '个' }),
+  'recycle.maxPerGroup': Object.freeze({ min: 1, max: 1000, unit: '个', help: '游戏每天前 100 个为全价，之后每 100 个降 10%；默认 100 只回全价档' }),
   'trade.sell': Object.freeze({ label: '出售规则' }),
   'trade.buy': Object.freeze({ label: '购买规则' }),
   'sell.maxQuality': Object.freeze({ choiceFilter: 'include-zero-only-when-selected' }),
@@ -5512,6 +5840,12 @@ const settingFieldDetails = {
   'battle.smartMinutes': Object.freeze({ unit: '分钟', min: 5, max: 60, dependsOn: 'battle.smart' }),
   'battle.smartHours': Object.freeze({ unit: '小时', min: 1, max: 48, dependsOn: 'battle.smart' }),
   'battle.maxDeathsPerHour': Object.freeze({ unit: '次', help: '达到后暂停托管，0 不限', dependsOn: 'battle.recoverDeath' }),
+  'sell.keepSectEffect': Object.freeze({
+    label: '门派特效装备保留策略',
+    choices: SETTING_CHOICES['sell.keepSectEffect'],
+    help: '已赋予门派特效的装备、灵装、秦武和神器始终保留；已萃取的空壳装备不额外保留。',
+  }),
+  'activities.zlClaim': Object.freeze({ help: '需回洛阳' }),
   'activities.zlRuns': Object.freeze({ unit: '次', dependsOn: 'activities.zl' }),
   'activities.campRuns': Object.freeze({ max: 5, unit: '次', dependsOn: 'activities.camp' }),
   'activities.bearRuns': Object.freeze({ unit: '次', dependsOn: 'activities.bear' }),
@@ -5566,7 +5900,7 @@ for (const [path, details] of Object.entries(settingFieldDetails)) {
   if (!settingFieldValues[path]) settingFieldValues[path] = { ...details };
 }
 const idListSettingPaths = new Set([
-  'potions.hpPriority', 'potions.mpPriority', 'growth.skillPriority', 'sell.keepTemplateIds', 'sell.materialIds',
+  'potions.hpPriority', 'potions.mpPriority', 'growth.skillPriority', 'sell.keepTemplateIds', 'sell.materialIds', 'recycle.itemIds',
 ]);
 const ruleListSettingPaths = new Set(['trade.sell', 'trade.buy']);
 function settingValueKind(path, details) {
@@ -5656,6 +5990,18 @@ const SETTING_DEPENDENCIES = Object.freeze({
   'potions.order': 'potions.autoChoose',
   'reconnect.reloadAfterSeconds': 'reconnect.autoReload',
   'reconnect.maxReloadsPerHour': 'reconnect.autoReload',
+  'recycle.wanling': 'recycle.enabled',
+  'recycle.talisman': 'recycle.enabled',
+  'recycle.talismanMaxLevel': 'recycle.talisman',
+  'recycle.talismanKeep': 'recycle.talisman',
+  'recycle.gems': 'recycle.enabled',
+  'recycle.gemMaxLevel': 'recycle.gems',
+  'recycle.gemKeepPure': 'recycle.gems',
+  'recycle.starEquip': 'recycle.enabled',
+  'recycle.starMax': 'recycle.starEquip',
+  'recycle.itemIds': 'recycle.enabled',
+  'recycle.keepPerItem': 'recycle.enabled',
+  'recycle.maxPerGroup': 'recycle.enabled',
 });
 
 const settingFieldValuesWithDependencies = Object.fromEntries(Object.entries(SETTING_FIELDS_BASE)
@@ -5766,6 +6112,7 @@ function formatSettingPath(path) {
       'BEAR_ENTER',
       'ONLINE_LOTTERY_COMMAND',
       'MATERIAL_FAIR_COMMAND',
+      'RECYCLE_COMMAND',
     ]);
     const readStorage = (key, fallback) => {
       try {
@@ -6192,15 +6539,34 @@ function formatSettingPath(path) {
     const responseKey = (action) => JSON.stringify([responseType(action),
       responseHasId(action) ? action.requestId ?? action.payload?.requestId ?? null : null]);
     const parallelQuery = (action) => action.readOnly && !action.requiresTown && action.family !== 'rings';
+    const validEquipId = (value) => {
+      if (value == null) return null;
+      const text = String(value);
+      if (!/^\d+$/.test(text) || text === '0') return null;
+      const numeric = Number(text);
+      return Number.isSafeInteger(numeric) && numeric > 0 && String(numeric) === text ? numeric : text;
+    };
+    const validEquipIds = (values) => {
+      const seen = new Set(), out = [];
+      for (const value of P.array(values)) {
+        const id = validEquipId(value);
+        if (id == null) continue;
+        const key = String(id);
+        if (!seen.has(key)) { seen.add(key); out.push(id); }
+      }
+      return out;
+    };
+    function makeRequestId() {
+      return globalThis.crypto?.randomUUID?.() || 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'
+        .replace(/[xy]/g, (c) => {
+          const r = Math.floor(Math.random() * 16);
+          return (c === 'x' ? r : (r & 3) | 8).toString(16);
+        });
+    }
     function ensureRequestId(action) {
       if ((responseHasId(action) || action.ringsPotion || action.type === 'TRIAL_COMMAND' || action.strictErrorId) &&
           action.payload?.requestId == null)
-        action.payload = { ...action.payload, requestId:
-          globalThis.crypto?.randomUUID?.() || 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'
-            .replace(/[xy]/g, (c) => {
-              const r = Math.floor(Math.random() * 16);
-              return (c === 'x' ? r : (r & 3) | 8).toString(16);
-            }) };
+        action.payload = { ...action.payload, requestId: makeRequestId() };
     }
     function matchesResponse(waiter, packet, soleSaleOwner = true) {
       if (waiter.towerCommand && packet.type === 'TRIAL_RESPONSE') {
@@ -6722,7 +7088,7 @@ function formatSettingPath(path) {
         this.partyFrameWait = null;
         this.packetTypes = [];
         this.cache = { potions: [], activityStatus: {}, market: new Map(), marketVersion: 0, viewedPlayers: new Map(),
-          materialFair: {} };
+          materialFair: {}, recycle: null };
         const potions = readStorage(PREFIX + ':potions', null);
         if (Number.isFinite(potions?.at) && Array.isArray(potions.list) && potions.list.every((p) => p && typeof p === 'object' && !Array.isArray(p)))
           this.cache.potions = potions.list;
@@ -6848,6 +7214,8 @@ function formatSettingPath(path) {
       }
       attachLane(socket) {
         (this.laneSockets ||= new WeakSet()).add(socket);
+        (this.lanes ||= new Set()).add(socket);
+        socket.addEventListener?.('close', () => { this.lanes?.delete(socket); });
         const battle = this.laneName(socket.url) === 'battle';
         if (battle) this.battleLaneSocket = socket;
         let frame = null;
@@ -6887,6 +7255,8 @@ function formatSettingPath(path) {
         this.resetPets(this.character()?.role?.id);
         this.cache.lottery = null;
         this.cache.materialFair = {};
+        const cooldownUntil = id ? (this.recycleCooldownByRole?.get(String(id)) || 0) : 0;
+        this.cache.recycle = cooldownUntil > Date.now() ? { cooldownUntil } : null;
         this.fairRequests.clear();
         this.cache.arena = null;
         this.cache.arenaMatch = null;
@@ -7041,9 +7411,9 @@ function formatSettingPath(path) {
             this.manualEquipmentLocks ||= [];
             if (packet.type === 'SET_EQUIPMENT_LOCK' && !this.sending && this.socket === socket &&
                 !this.pendingWaiters().some(waiter => waiter.type === packet.type)) {
-              const roleId = P.num(this.character()?.role?.id), equipId = P.num(packet.payload?.roleEquipId);
+              const roleId = P.num(this.character()?.role?.id), equipId = validEquipId(packet.payload?.roleEquipId);
               this.manualEquipmentLocks = this.manualEquipmentLocks.filter(entry => Date.now() - entry.at < 30000);
-              if (roleId > 0 && equipId > 0 && typeof packet.payload?.locked === 'boolean') {
+              if (roleId > 0 && equipId != null && typeof packet.payload?.locked === 'boolean') {
                 this.manualEquipmentLocks.push({ roleId, equipId, locked: packet.payload.locked, at: Date.now() });
                 if (this.manualEquipmentLocks.length > 10) this.manualEquipmentLocks.shift();
               }
@@ -7411,8 +7781,11 @@ function formatSettingPath(path) {
         this.filler?.response(packet);
         const manual = this.manualResponse;
         if (manual && manual.type === type) {
-          this.manualResponse = null;
-          manual.resolve(packet);
+          const replyId = packet.data?.requestId ?? packet.requestId;
+          if (manual.requestId == null || (replyId != null && String(replyId) === String(manual.requestId))) {
+            this.manualResponse = null;
+            manual.resolve(packet);
+          }
         }
         setTimeout(() => {
           try {
@@ -7472,9 +7845,20 @@ function formatSettingPath(path) {
       get connected() {
         return this.socket?.readyState === 1;
       }
+      saleWirePayload(type, payload) {
+        if (!['SHOP_SELL', 'SHOP_SELL_BATCH'].includes(type)) return { payload, requestId: null };
+        const viewVersion = P.num(this.character()?.viewVersion);
+        if (!(this.lanes?.size > 0 && viewVersion > 0) || payload?.baseVersion != null)
+          return { payload, requestId: payload?.requestId ?? null };
+        const requestId = payload?.requestId ?? makeRequestId();
+        return { payload: { ...payload, requestId, baseVersion: viewVersion }, requestId };
+      }
       sendManual(type, payload, owned = false) {
         if (!this.connected || !this.sessionReady || this.waiter) return false;
-        const data = JSON.stringify({ type, payload });
+        const { payload: wirePayload, requestId } = this.saleWirePayload(type, payload);
+        if (this.manualResponse && this.manualResponse.type === type + '_RESPONSE')
+          this.manualResponse.requestId = requestId ?? null;
+        const data = JSON.stringify({ type, ...(requestId != null && { requestId }), payload: wirePayload });
         if (owned) sendOwned(this, () => this.socket.send(data));
         else this.socket.send(data);
         return true;
@@ -7652,6 +8036,7 @@ function formatSettingPath(path) {
           arena: this.cache.arena || null,
           lottery: this.cache.lottery || null,
           materialFair: copy(this.cache.materialFair || {}),
+          recycle: this.cache.recycle ? copy(this.cache.recycle) : null,
           combat: this.statsRates?.() || null,
           arenaMatch: this.cache.arenaMatch || null,
           arenaLosses: this.arenaLosses(r.id),
@@ -7774,6 +8159,8 @@ function formatSettingPath(path) {
         if (!this.connected || !this.sessionReady)
           return Promise.reject(Object.assign(new Error('角色连接尚未恢复'), { code: 'CONNECTION_NOT_READY' }));
         const query = parallelQuery(action);
+        const saleWire = this.saleWirePayload(action.type, action.payload);
+        if (saleWire.payload !== action.payload) action.payload = saleWire.payload;
         ensureRequestId(action);
         const reservationAvailable = () => (query || !this.waiter) && !this.responsePending(action);
         if (!reservationAvailable())
@@ -7869,7 +8256,12 @@ function formatSettingPath(path) {
           if (query) (this.queryWaiters ||= new Map()).set(waiter.key, waiter);
           else this.waiter = waiter;
           try {
-            sendOwned(this, () => this.socket.send(JSON.stringify({ type: action.type, payload: action.payload })));
+            const wireRequestId = ['SHOP_SELL', 'SHOP_SELL_BATCH'].includes(action.type) ? action.payload?.requestId : null;
+            sendOwned(this, () => this.socket.send(JSON.stringify({
+              type: action.type,
+              ...(wireRequestId != null && { requestId: wireRequestId }),
+              payload: action.payload,
+            })));
           } catch (error) {
             this.rejectWaiter(waiter, this.sendError(action, error, waiter));
           }
@@ -8148,41 +8540,36 @@ function formatSettingPath(path) {
         const saved = readStorage(PREFIX + ':autoLocked:' + id, []),
           owned = Array.isArray(saved) ? saved : P.array(saved?.ids),
           clear = Array.isArray(saved) ? [] : P.array(saved?.clearIds);
-        const positiveIds = values => [...new Set(P.array(values).map(value => P.num(value))
-          .filter(value => Number.isSafeInteger(value) && value > 0))];
-        this.autoLockedIds = positiveIds(owned);
-        this.autoLockClearIds = positiveIds(clear);
+        this.autoLockedIds = validEquipIds(owned);
+        this.autoLockClearIds = validEquipIds(clear);
         this.autoLockMoveIds = new Map();
         this.saveAutoLockState();
       }
       saveAutoLockState() {
         if (!this.autoLockRoleId) return;
-        const positiveIds = values => [...new Set(P.array(values).map(value => P.num(value))
-          .filter(value => Number.isSafeInteger(value) && value > 0))];
         writeStorage(PREFIX + ':autoLocked:' + this.autoLockRoleId, {
-          ids: positiveIds(this.autoLockedIds),
-          clearIds: positiveIds(this.autoLockClearIds),
+          ids: validEquipIds(this.autoLockedIds),
+          clearIds: validEquipIds(this.autoLockClearIds),
         });
       }
       autoLockContext(s) {
         const roleId = P.num(s?.role?.id);
         if (roleId) this.ensureAutoLockState(roleId);
-        const moveIds = [...(this.autoLockMoveIds?.values?.() || [])].flat()
-          .map(value => P.num(value)).filter(value => Number.isSafeInteger(value) && value > 0);
+        const moveIds = validEquipIds([...(this.autoLockMoveIds?.values?.() || [])].flat());
         return { ...s, ledger: this.ledger, autoLockedIds: P.array(this.autoLockedIds), autoLockClearIds: P.array(this.autoLockClearIds),
           autoLockClearRequested: P.array(this.autoLockClearIds).length > 0,
-          autoLockMoveIds: [...new Set(moveIds)] };
+          autoLockMoveIds: moveIds };
       }
       reconcileAutoLockState(s) {
         if (!Array.isArray(s?.equipments) || !Array.isArray(s?.warehouseEquips)) return;
-        const bag = new Map(s.equipments.map(eq => [P.num(eq?.id), eq])),
-          warehouse = new Set(s.warehouseEquips.map(eq => P.num(eq?.id)).filter(id => id > 0)),
-          owned = this.autoLockedIds.filter(id => {
-            const eq = bag.get(P.num(id));
-            return eq ? !!eq.isLocked || !!P.autoLockReason(eq, s, this.prefs, this.ledger) : warehouse.has(P.num(id));
+        const bag = new Map(s.equipments.filter((eq) => eq != null).map((eq) => [P.eqKey(eq), eq])),
+          warehouse = new Set(s.warehouseEquips.filter((eq) => eq != null).map((eq) => P.eqKey(eq))),
+          owned = this.autoLockedIds.filter((id) => {
+            const eq = bag.get(String(id));
+            return eq ? !!eq.isLocked || !!P.autoLockReason(eq, s, this.prefs, this.ledger) : warehouse.has(String(id));
           }),
-          clear = this.autoLockClearIds.filter(id => {
-            const eq = bag.get(P.num(id));
+          clear = this.autoLockClearIds.filter((id) => {
+            const eq = bag.get(String(id));
             return !!eq?.isLocked;
           });
         if (owned.length !== this.autoLockedIds.length || clear.length !== this.autoLockClearIds.length) {
@@ -8206,14 +8593,15 @@ function formatSettingPath(path) {
         const roleId = P.num(this.bridge?.character?.()?.role?.id) || P.num(this.roleId) || P.num(this.roleHint);
         if (!roleId) return { queued: 0, roleId: 0 };
         this.ensureAutoLockState(roleId);
-        const ids = new Set([...P.array(this.autoLockedIds), ...P.array(this.autoLockClearIds)]
-          .map(value => P.num(value)).filter(value => Number.isSafeInteger(value) && value > 0));
-        if (this.autoLockInflight?.roleId === roleId && this.autoLockInflight.locked)
-          ids.add(this.autoLockInflight.equipId);
-        const queued = ids.size;
+        const ids = validEquipIds([
+          ...P.array(this.autoLockedIds),
+          ...P.array(this.autoLockClearIds),
+          ...(this.autoLockInflight?.roleId === roleId && this.autoLockInflight.locked ? [this.autoLockInflight.equipId] : []),
+        ]);
+        const queued = ids.length;
         if (!queued) return { queued: 0, roleId };
         this.autoLockedIds = [];
-        this.autoLockClearIds = [...ids];
+        this.autoLockClearIds = ids;
         this.autoLockMoveIds.clear();
         for (const id of ids)
           this.suppressed?.delete('SET_EQUIPMENT_LOCK:' + JSON.stringify({ roleEquipId: id, locked: false }));
@@ -8223,37 +8611,41 @@ function formatSettingPath(path) {
         return { queued, roleId };
       }
       manualEquipmentLockResponse(roleId, equipId, locked) {
-        roleId = P.num(roleId); equipId = P.num(equipId);
+        roleId = P.num(roleId);
+        const id = validEquipId(equipId);
         const currentRole = P.num(this.autoLockRoleId) || P.num(this.roleId) || P.num(this.roleHint) ||
           P.num(this.bridge?.character?.()?.role?.id);
-        if (!roleId || !equipId || roleId !== currentRole || typeof locked !== 'boolean') return false;
+        if (!roleId || id == null || roleId !== currentRole || typeof locked !== 'boolean') return false;
         this.ensureAutoLockState(roleId);
-        this.autoLockedIds = this.autoLockedIds.filter(id => P.num(id) !== equipId);
-        this.autoLockClearIds = this.autoLockClearIds.filter(id => P.num(id) !== equipId);
-        for (const [key, ids] of this.autoLockMoveIds || []) {
-          const remaining = ids.filter(id => P.num(id) !== equipId);
-          if (remaining.length) this.autoLockMoveIds.set(key, remaining);
-          else this.autoLockMoveIds.delete(key);
+        const key = String(id);
+        this.autoLockedIds = this.autoLockedIds.filter((item) => String(item) !== key);
+        this.autoLockClearIds = this.autoLockClearIds.filter((item) => String(item) !== key);
+        for (const [moveKey, ids] of this.autoLockMoveIds || []) {
+          const remaining = ids.filter((item) => String(item) !== key);
+          if (remaining.length) this.autoLockMoveIds.set(moveKey, remaining);
+          else this.autoLockMoveIds.delete(moveKey);
         }
         this.saveAutoLockState();
         this.paint();
         return true;
       }
       autoLockResult(a, roleId, success, message) {
-        const id = P.num(a?.payload?.roleEquipId);
-        if (!id) return;
+        const id = validEquipId(a?.payload?.roleEquipId);
+        if (id == null) return;
         this.ensureAutoLockState(roleId);
-        const owned = new Set(this.autoLockedIds), clear = new Set(this.autoLockClearIds);
+        const key = String(id);
+        const owned = new Map(this.autoLockedIds.map((v) => [String(v), v]));
+        const clear = new Map(this.autoLockClearIds.map((v) => [String(v), v]));
         if (a.payload.locked) {
-          if (success && !clear.has(id)) owned.add(id);
-          else owned.delete(id);
+          if (success && !clear.has(key)) owned.set(key, id);
+          else owned.delete(key);
         } else if (success) {
-          if (a.autoLockStale) owned.delete(id);
-          if (a.autoLockClear) clear.delete(id);
-          if (a.autoLockMove) owned.delete(id);
+          if (a.autoLockStale) owned.delete(key);
+          if (a.autoLockClear) clear.delete(key);
+          if (a.autoLockMove) owned.delete(key);
         }
-        this.autoLockedIds = [...owned];
-        this.autoLockClearIds = [...clear];
+        this.autoLockedIds = [...owned.values()];
+        this.autoLockClearIds = [...clear.values()];
         this.saveAutoLockState();
         if (success) this.log(a.label + '：完成', 'success');
         else {
@@ -8300,11 +8692,12 @@ function formatSettingPath(path) {
         let switched = false, dirty = false;
         if (target !== g.worn && (!g.changedAt || now - g.changedAt >= 60000 || mode !== g.mode)) {
           const equipped = bag.filter((e) => e.isEquipped && P.num(P.template(e).slotType) !== 12);
-          for (const e of equipped) g.names[e.id] = P.template(e).name;
-          g.loadouts[g.worn] = equipped.map((e) => P.num(e.id));
+          for (const e of equipped) g.names[P.eqKey(e)] = P.template(e).name;
+          g.loadouts[g.worn] = equipped.map((e) => validEquipId(P.entityId(e))).filter((id) => id != null);
           this.log('装备方案：' + P.profileLabel(g.worn) + ' → ' + P.profileLabel(target) + '（' +
             (mode !== 'auto' ? '手动' : target === 'rings' ? '新三环' : '自动') + '）');
-          g.pending = g.loadouts[target].filter((id) => !g.loadouts[g.worn].includes(id));
+          const wornSet = new Set(g.loadouts[g.worn].map(String));
+          g.pending = g.loadouts[target].filter((id) => !wornSet.has(String(id)));
           // The destination is restored once, including when coming back to farm.
           Object.assign(g, { worn: target, changedAt: now, failures: {}, changed: 0 });
           switched = dirty = true;
@@ -8314,12 +8707,13 @@ function formatSettingPath(path) {
         if (mode !== g.mode) { g.mode = mode; dirty = true; }
         const hadPending = g.pending.length;
         g.pending = g.pending.filter((id) => {
-          const eq = bag.find((e) => P.num(e.id) === id), stored = warehouse.find((e) => P.num(e.id) === id);
+          const key = String(id);
+          const eq = bag.find((e) => P.eqKey(e) === key), stored = warehouse.find((e) => P.eqKey(e) === key);
           if (eq?.isEquipped) g.changed++;
           else {
             const owned = eq || (this.prefs.gear.fromWarehouse && stored);
-            if (owned && P.profileWearable(owned, s, this.prefs) && !(g.failures[id] >= 2)) return true;
-            this.log('方案装备「' + (P.template(eq || stored).name || g.names[id] || id) + '」不在背包或仓库，已跳过');
+            if (owned && P.profileWearable(owned, s, this.prefs) && !(g.failures[key] >= 2)) return true;
+            this.log('方案装备「' + (P.template(eq || stored).name || g.names[key] || id) + '」不在背包或仓库，已跳过');
           }
           dirty = true;
           return false;
@@ -8356,9 +8750,9 @@ function formatSettingPath(path) {
               .find((v) => P.gearChange(v) && !this.bridge.responsePending?.(v));
             if (!a) break;
             run.steps++;
-            const id = P.num(a.payload.roleEquipId);
+            const id = String(a.payload.roleEquipId);
             await this.execute(strictErrorId ? { ...a, strictErrorId } : a);
-            if (a.type === 'EQUIP_ITEM' && P.array(this.bridge.state()?.equipments).some((e) => P.num(e.id) === id && e.isEquipped))
+            if (a.type === 'EQUIP_ITEM' && P.array(this.bridge.state()?.equipments).some((e) => P.eqKey(e) === id && e.isEquipped))
               run.changed++;
             await this.delay(ACTION_GAP_MS);
           }
@@ -8374,14 +8768,15 @@ function formatSettingPath(path) {
         if (!g || !s) return;
         this.updateProfile(s, Date.now());
         // The loadout is what the profile now wears, so the next switch restores it.
-        g.loadouts[g.worn] = P.array(s.equipments).filter((e) => e.isEquipped && P.num(P.template(e).slotType) !== 12).map((e) => P.num(e.id));
+        g.loadouts[g.worn] = P.array(s.equipments).filter((e) => e.isEquipped && P.num(P.template(e).slotType) !== 12)
+          .map((e) => validEquipId(P.entityId(e))).filter((id) => id != null);
         g.done = { name: g.worn, changed: run.changed, at: Date.now() };
         this.saveProfile();
         this.log('已更换为' + P.longLabel(g.worn) + '（换装 ' + run.changed + ' 件）', 'success');
       }
       // EQUIP_ITEM on a worn item takes it off (live 2026-11-26), so the equip that follows fills exactly that slot.
       async takeOff(a) {
-        const id = P.num(a.unequipFirst);
+        const id = validEquipId(a.unequipFirst) ?? a.unequipFirst;
         let message = '';
         try {
           const result = await this.bridge.request(P.action('EQUIP_ITEM', { roleEquipId: id },
@@ -9333,7 +9728,7 @@ function formatSettingPath(path) {
             active: s?.pets?.pets.find((entry) => entry.pet.id === s.pets.activePetId) || null,
             eggs: s ? P.petEggs(s).reduce((sum, item) => sum + P.num(item.count), 0) : null,
             list: s?.pets?.pets || null },
-          version: '2.3.7',
+          version: '2.4.0',
         };
       }
       loadTower(roleId) {
@@ -10169,6 +10564,111 @@ function formatSettingPath(path) {
         if (batch.multiple && completed.length)
           this.log('查询完成：' + completed.map((a) => a.label).join('、'), 'success');
       }
+      recycleResult(a, after, result) {
+        const data = result?.data || {};
+        const today = this.ledger.day || day();
+        const prev = this.bridge.cache.recycle || {};
+        const prevZeroKeys = prev.zeroYieldDay === today && prev.zeroYieldBagSig === a.recycleBagSig && prev.zeroYieldKeys && typeof prev.zeroYieldKeys === 'object'
+          ? { ...prev.zeroYieldKeys } : {};
+        const equipGroups = { ...(prev.equipGroups || {}) };
+        const mergeUsed = (rows) => {
+          this.ledger.recycle ||= { usedByGroup: {} };
+          for (const row of P.array(rows)) {
+            if (row?.key?.startsWith('equip') && row.group) equipGroups[row.key] = row.group;
+            if (!row?.group) continue;
+            this.ledger.recycle.usedByGroup[row.group] = Math.max(
+              P.num(this.ledger.recycle.usedByGroup[row.group]),
+              P.num(row.used),
+            );
+          }
+        };
+        if (a.recycleStep === 'list') {
+          const rows = copy(P.array(data.panel?.rows));
+          mergeUsed(rows);
+          const doneKey = P.recycleDoneKey(a.recycleBagSig, this.prefs);
+          const next = {
+            day: today, at: Date.now(), bagSig: a.recycleBagSig, rows, equipGroups,
+            quote: null, previewItems: null,
+            zeroYieldKeys: prevZeroKeys, zeroYieldBagSig: prev.zeroYieldBagSig, zeroYieldDay: prev.zeroYieldDay,
+            doneKey: '', doneDay: '',
+            cooldownUntil: 0,
+          };
+          this.bridge.cache.recycle = next;
+          const nextPlans = P.recyclePlans({ ...after, recycle: next }, this.prefs, this.ledger, Date.now());
+          if (!nextPlans.length) {
+            next.doneKey = doneKey;
+            next.doneDay = today;
+          }
+          this.saveLedger();
+          return;
+        }
+        if (a.recycleStep === 'preview') {
+          const quote = data.quote ? copy(data.quote) : null;
+          const lines = P.array(quote?.lines);
+          const newlyZero = lines.filter((l) => P.num(l.received) <= 0);
+          for (const line of newlyZero) prevZeroKeys[line.key] = P.integer(line.count);
+          const hasZero = newlyZero.length > 0;
+          this.bridge.cache.recycle = {
+            ...prev,
+            equipGroups,
+            quote: hasZero ? null : quote,
+            previewItems: hasZero ? null : copy(a.payload.items),
+            zeroYieldKeys: prevZeroKeys,
+            zeroYieldBagSig: hasZero ? a.recycleBagSig : prev.zeroYieldBagSig,
+            zeroYieldDay: hasZero ? today : prev.zeroYieldDay,
+          };
+          return;
+        }
+        if (a.recycleStep === 'commit') {
+          const rows = data.panel?.rows ? copy(data.panel.rows) : null;
+          if (rows) mergeUsed(rows);
+          const afterBagSig = P.recycleBagSignature(after);
+          const doneKeyAfter = P.recycleDoneKey(afterBagSig, this.prefs);
+          const next = {
+            ...prev,
+            day: today,
+            at: Date.now(),
+            bagSig: afterBagSig,
+            rows,
+            equipGroups,
+            quote: null,
+            previewItems: null,
+            doneKey: '', doneDay: '',
+            cooldownUntil: 0,
+          };
+          this.bridge.cache.recycle = next;
+          if (rows) {
+            const nextPlans = P.recyclePlans({ ...after, recycle: next }, this.prefs, this.ledger, Date.now());
+            if (!nextPlans.length) {
+              next.doneKey = doneKeyAfter;
+              next.doneDay = today;
+            }
+          }
+          this.saveLedger();
+          const receipt = data.receipt || {};
+          const rewards = [
+            P.num(receipt.gift) > 0 ? `+${receipt.gift} 赠送元宝` : '',
+            P.num(receipt.cotton) > 0 ? `+${receipt.cotton} 棉布碎片` : '',
+            P.num(receipt.mithril) > 0 ? `+${receipt.mithril} 秘银碎片` : '',
+          ].filter(Boolean).join('、') || '无新增收益';
+          this.log(`顾惜物回收完成（${P.array(a.payload.items).length} 项）：${rewards}`, 'success');
+        }
+      }
+      recycleFailure(a, message, code = '') {
+        const text = safeMessage(message || '操作未成功');
+        const pending = code === 'RECYCLE_PENDING' || text.includes('RECYCLE_PENDING');
+        const cooldownMs = pending ? 1800000 : 600000;
+        const cooldownUntil = Date.now() + cooldownMs;
+        const roleId = P.num(this.bridge.sessionRoleId || this.bridge.state?.()?.role?.id);
+        if (roleId) (this.bridge.recycleCooldownByRole ||= new Map()).set(String(roleId), cooldownUntil);
+        this.bridge.cache.recycle = {
+          ...(this.bridge.cache.recycle || {}),
+          quote: null,
+          previewItems: null,
+          cooldownUntil,
+        };
+        this.log('顾惜物回收：' + text, 'warning');
+      }
       async execute(a, queryBatch = null) {
         if (this.reloading) return;
         this.refreshReservationWaits();
@@ -10292,7 +10792,7 @@ function formatSettingPath(path) {
           this.reason = a.label;
         }
         const autoLockRequest = a.autoLock ? { roleId: P.num(before.role.id),
-          equipId: P.num(a.payload?.roleEquipId), locked: !!a.payload?.locked } : null;
+          equipId: validEquipId(a.payload?.roleEquipId), locked: !!a.payload?.locked } : null;
         let dispatched = false;
         const beforeSend = () => {
           dispatched = true;
@@ -10349,6 +10849,8 @@ function formatSettingPath(path) {
             ensureRequestId(a);
             this.lotteryRequests.set(lotteryRequestKey, a.payload.requestId);
           }
+          if (a.type === 'RECYCLE_COMMAND' && a.payload?.action === 'commit' && a.payload.requestId == null)
+            a.payload = { ...a.payload, requestId: makeRequestId() };
           const result = await this.requestAction(a, beforeSend);
           if (lotteryDraw && ((result.success ?? result.code === 200) || !result.data?.retryable))
             this.lotteryRequests.delete(lotteryRequestKey);
@@ -10437,6 +10939,11 @@ function formatSettingPath(path) {
             P.recordExperience(this.ledger, a.type, extraExp);
           }
           const success = result.success ?? result.code === 200;
+          if (a.type === 'RECYCLE_COMMAND') {
+            if (!success) this.recycleFailure(a, result.message || '操作未成功', result.data?.code || '');
+            else this.recycleResult(a, after, result);
+            return;
+          }
           if (!success && a.profileSwitch) { this.profileFailure(a); return; }
           if (!success && trialClaim) {
             this.log(a.label + '：' + (result.message || '操作未成功'), 'warning');
@@ -10543,6 +11050,10 @@ function formatSettingPath(path) {
           if (a.breedSuccess || a.payload?.action === 'breedingList') {
             this.log(safeMessage(e.serverMessage || e.message), 'warning');
             this.suppress(a, 300000);
+            return;
+          }
+          if (a.type === 'RECYCLE_COMMAND') {
+            this.recycleFailure(a, e.serverMessage || e.message, e.code || '');
             return;
           }
           const timedOut = e.code === 'RESPONSE_TIMEOUT', now = Date.now();
@@ -11028,7 +11539,9 @@ function formatSettingPath(path) {
         const queries = plans.filter(a => a.type !== 'MARKET_COMMAND' && parallelQuery(a));
         if (queries.length) this.executeQueries(queries).catch((e) => this.pause(e.message));
         if (actionBlocked) return;
-        const errandTown = (a) => a.townId ? { id: a.townId } : P.townFor(s, a.npc);
+        const errandTown = (a) => a.townId
+          ? { id: a.townId, name: a.townName || P.array(s.maps).find((m) => P.num(m.id) === P.num(a.townId))?.name || '洛阳' }
+          : P.townFor(s, a.npc);
         const candidate = plans.find((a) => !parallelQuery(a) && !this.bridge.responsePending?.(a) &&
           (!a.requiresTown || !!errandTown(a)));
         if (candidate) {
@@ -11295,6 +11808,7 @@ function formatSettingPath(path) {
       ['MARKET_COMMAND', ['buy', 'legacyBuy', 'create', 'offer', 'accept', 'cancel', 'legacyCancel', 'withdraw', 'claim']],
       ['ONLINE_LOTTERY_COMMAND', ['draw', 'drawTen', 'claim']],
       ['MATERIAL_FAIR_COMMAND', ['gift', 'buff']],
+      ['RECYCLE_COMMAND', ['commit']],
       ['MOUNT_COMMAND', ['buy', 'exchange', 'equip', 'unequip']],
       ['FASHION_COMMAND', ['hairStyle', 'hairColor', 'buy', 'equip', 'unequip']],
       ['GEM_WORKSHOP', ['melt', 'carve', 'separate']],
@@ -11570,12 +12084,18 @@ function formatSettingPath(path) {
             const roleId = P.num(storeField(character, 'role')?.id);
             if (!Array.isArray(items) || !roleId) return equipment;
             if (controller.gearRoleId !== roleId) controller.ensureGearState?.(roleId);
+            const role = storeField(character, 'role');
+            const artifactCtx = {
+              role,
+              artifactSkills: Array.from(storeField(character, 'artifactSkillConfigs')?.values?.() || []),
+            };
             const saved = P.loadoutProtection({ gearProfile: controller.gearProfile });
             for (const item of items) {
-              if (!item.isEquipped && P.specialEquipment(item)) saved.set(P.num(item.id), '保留装备');
+              if (!item.isEquipped && (P.specialEquipment(item, artifactCtx) || P.nativeSectEffectReason(item, artifactCtx, controller.prefs)))
+                saved.set(String(instanceId(item)), '保留装备');
             }
             // Worn pieces still inform the client's upgrade comparisons.
-            const filtered = P.filterUnsavedGear(items, saved, item => item.isEquipped ? null : item.id);
+            const filtered = P.filterUnsavedGear(items, saved, item => item.isEquipped ? null : instanceId(item));
             return filtered.length === items.length ? equipment : filtered;
           },
           set(value) { equipment = value; },
@@ -11919,7 +12439,7 @@ function formatSettingPath(path) {
         const t = raw(eq.equipTmpl || eq.tmpl || eq);
         return JSON.stringify([eq.id, eq.tmplId, eq.itemId, eq.enhanceLevel, raw(eq.gemSlots),
           eq.isAppraisal, raw(eq.appraisalStats), raw(eq.extraStats), eq.quality, raw(eq.qinwu),
-          raw(eq.affixData), eq.artifactSkillSource, eq.sectEffect?.effectId,
+          raw(eq.affixData), eq.artifactSkillSource, eq.sectEffect?.effectId, raw(eq.spirit),
           t.id, t.slotType, t.reqLevel, raw(t.baseStats), raw(t.extraStats), t.qualityBase, !!eq.inscribed, raw(eq.bloodJade)]);
       }
       static prepare(owner, state, prefs, mode = prefs.market.sort) {
@@ -12739,7 +13259,7 @@ function formatSettingPath(path) {
         const slots = Array.from(grid.children).filter((n) => n.classList?.contains('grid-slot'));
         if (!slots.length) return null;
         if (grid.classList.contains('is-editing-order')) return null;
-        if (rendered && (slots.some(slot => rendered.has(slot)) || grid.closest('.inventory-window')?.querySelector('.bag-filters'))) {
+        if (rendered && (slots.some(slot => rendered.has(slot)) || typeof grid.closest === 'function' && grid.closest('.inventory-window')?.querySelector('.bag-filters'))) {
           const items = slots.map(slot => raw(rendered.get(slot)));
           return { slots, items };
         }
@@ -12789,26 +13309,29 @@ function formatSettingPath(path) {
       }
       scanBagGrid(grid, state, prefs, view, getCollection, rendered) {
         const { bagFilter, setTag } = prefs.market, filter = this.bagFilter;
+        const hasNativeBagFilters = typeof grid.closest === 'function' && !!grid.closest('.inventory-window')?.querySelector('.bag-filters');
+        const showBagFilter = bagFilter && !hasNativeBagFilters;
         const frame = grid.closest?.('.game-window-shell__frame'), tab = this.bagTab(grid, frame);
         // The frame clips its children (overflow: hidden); the strip and the list hang outside it, on the shell.
         const host = frame?.closest?.('.game-window-shell') || frame;
         const stackTab = grid.classList.contains('warehouse-grid') && (tab === '道具' || tab === '材料');
         const list = this.bagList(grid, state, frame, tab, rendered);
         const slots = list?.slots || Array.from(grid.children).filter(node => node.classList?.contains('grid-slot'));
-        const data = state && list && (bagFilter && host || setTag) ? getCollection() : null;
-        const stacks = stackTab && bagFilter && state && filter.bound ? this.warehouseStackList(slots, state, tab) : null;
-        this.watchBagGrid(grid, bagFilter || setTag ? frame : null, host);
-        if (bagFilter && host && (data || stackTab)) this.drawBagBar(host, data, prefs.market.bagScore !== false);
+        const data = state && list && (showBagFilter && host || setTag) ? getCollection() : null;
+        const stacks = stackTab && showBagFilter && state && filter.bound ? this.warehouseStackList(slots, state, tab) : null;
+        this.watchBagGrid(grid, showBagFilter || setTag ? frame : null, host);
+        if (showBagFilter && host && (data || stackTab)) this.drawBagBar(host, data, prefs.market.bagScore !== false);
         else this.clearBagFrame(host);
-        const context = { state, prefs, view, data };
+        const context = { state, prefs, view, data, showBagFilter };
         slots.forEach((slot, index) => {
           const eq = list && !slot.classList.contains('empty-slot') ? list.items[index] : null;
           const stack = stacks?.[index] && slot.querySelector('.v-img') ? stacks[index] : null;
           this.drawBagCell(slot, eq, stack, context);
         });
       }
-      drawBagCell(slot, eq, stack, { state, prefs, view, data }) {
-        const filter = this.bagFilter, { bagFilter, setTag } = prefs.market;
+      drawBagCell(slot, eq, stack, { state, prefs, view, data, showBagFilter = prefs.market.bagFilter }) {
+        const filter = this.bagFilter, { setTag } = prefs.market;
+        const bagFilter = showBagFilter;
         const old = slot.querySelector(':scope > .tl-bag-score'),
           want = eq && view ? this.bagLabel(eq, state, prefs, view) : null;
         const set = eq && data && P.setOfTemplate(data.state, P.equipmentTemplateId(eq));
@@ -12923,7 +13446,7 @@ function formatSettingPath(path) {
       async sort(event) {
         // Only a deposit run is waited for: sorting during a sale or withdrawal could put items straight back.
         if (this.sorting || (this.runKind && this.runKind !== 'deposit') || !this.controller.prefs.convenience.sortDeposit) return;
-        const button = event.target?.closest?.('.btn-sort-bag, .btn-sort-bag-small');
+        const button = event.target?.closest?.('.btn-sort-bag');
         if (!this.bagWindow(button) || button.disabled || !this.open()) return;
         this.sorting = true;
         try {
@@ -13053,7 +13576,7 @@ function formatSettingPath(path) {
         if (type === 'WAREHOUSE_DEPOSIT' && !this.canDeposit()) return null;
         const stack = this.bridge.character()?.[list]?.find(item => instanceId(item) === id);
         if (!(stack?.count >= 1)) return false;
-        const packet = await this.send(type, { [field]: id, count: stack.count });
+        const packet = await this.send(type, { [field]: id, count: stack.count, warehouseDelta: true });
         if (!this.open() || packet === false) return null;
         if (!packet) return this.stop(timeout);
         if (packet.success) return true;
@@ -13087,10 +13610,10 @@ function formatSettingPath(path) {
           gearProfile: this.controller.gearProfile };
         if (equip.gemSlots && equip.gemSlots !== '[]' && equip.gemSlots.length > 2) reasons.push('带宝石');
         if (equip.enhanceLevel > 0) reasons.push('强化 +' + equip.enhanceLevel);
-        const protection = P.specialEquipment(equip);
+        const protection = P.specialEquipment(equip, state);
         if (protection) reasons.push(protection);
         else if (P.smeltProtected(equip, state) === '神器') reasons.push('神器');
-        const profile = P.loadoutProtection(state).get(Number(equip.id));
+        const profile = P.loadoutProtection(state).get(String(instanceId(equip)));
         if (profile) reasons.push(profile);
         if (!reasons.length) return true;
         const ui = this.bridge.stores().get('ui');
@@ -13139,7 +13662,7 @@ function formatSettingPath(path) {
         if (!current) return false;
         if (this.refuseLocked(current)) return false;
         const oldIds = new Set(this.bagEquipment().map(instanceId));
-        const packet = await this.send(withdraw, { roleEquipId: id });
+        const packet = await this.send(withdraw, { roleEquipId: id, warehouseDelta: true });
         if (!this.saleActive() || packet === false) return null;
         if (!packet?.success) return this.stop(packet?.message || timeout);
         const item = this.withdrawnItem(equip, oldIds);
@@ -13210,7 +13733,12 @@ function formatSettingPath(path) {
       insert(root) {
         const header = root.querySelector('div.game-header > div.d-flex.align-center') || root.closest('[class*="window"]')?.querySelector('div.game-header > div.d-flex.align-center') ||
           root.querySelector('nav.workshop-tabs, .service-tabs[aria-label="珍兽服务"]');
-        if (!header || header.querySelector('[data-tl-fill]')) return;
+        if (!header) return;
+        if (root.matches?.('div.tailor-shop-window') && !root.querySelector?.('.item-slot')) {
+          header.querySelectorAll('[data-tl-fill]').forEach((b) => b.remove());
+          return;
+        }
+        if (header.querySelector('[data-tl-fill]')) return;
         const button = this.doc.createElement('button');
         button.type = 'button';
         button.className = 'service-button workshop-action tl-fill-btn';
@@ -13698,7 +14226,7 @@ function formatSettingPath(path) {
         this.source = source;
         // Greasy Fork allows a script one update check a day; a copy from GitHub checks hourly.
         this.interval = source.greasyFork ? 24 * HOUR : HOUR;
-        this.currentVersion = '2.3.7';
+        this.currentVersion = '2.4.0';
         this.busy = false;
         this.onChange = () => {};
         this.timer = null;
@@ -14301,7 +14829,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         this.root = this.host.attachShadow({ mode: 'open' });
         const icon = (action, glyph, label) => `<button type="button" class="icon-button" data-action="${action}" aria-label="${label}" title="${label}">${glyph}</button>`;
         this.root.innerHTML = `<style>${CSS}</style><div class="hud"><span class="dot"></span><span class="hud-reason" role="button" tabindex="0"></span><button type="button" class="chip hud-update" data-action="showUpdates" hidden></button><span class="sep income-sep" hidden></span><span class="hud-income" hidden></span><span class="sep"></span>${icon('toggleRun','▶','开始托管')}${icon('stopBattle','■','停止战斗')}${icon('toggleDisguise','◐','开启伪装')}${icon('settingsWindow','⚙','打开设置')}</div>
-          <section class="shell" role="dialog" tabindex="-1" aria-label="TL挂机助手设置" hidden><header class="head"><div class="head-title"><strong>TL挂机助手</strong><button type="button" class="version" data-action="showUpdates" disabled>v2.3.7</button></div><button type="button" class="text-button theme" data-action="theme"></button>${icon('close','✕','关闭设置')}</header>
+          <section class="shell" role="dialog" tabindex="-1" aria-label="TL挂机助手设置" hidden><header class="head"><div class="head-title"><strong>TL挂机助手</strong><button type="button" class="version" data-action="showUpdates" disabled>v2.4.0</button></div><button type="button" class="text-button theme" data-action="theme"></button>${icon('close','✕','关闭设置')}</header>
           <div class="main"><aside class="side"><div class="search-box"><input class="search control-input" aria-label="搜索设置" placeholder="搜索设置…">${icon('clearSearch','✕','清除搜索')}</div>${this.navigationHTML()}</aside><div class="content"><header class="page-header"><strong class="page-title"></strong><span class="dirty"></span></header><div class="body"></div><footer class="footer"><button type="button" class="btn subtle" data-action="revert" hidden>撤销</button><button type="button" class="btn" data-action="save">保存策略</button></footer></div></div></section>`;
         this.hud = this.root.querySelector('.hud');
         if (this.cover) this.hud.classList.toggle('compact', true);
@@ -15392,7 +15920,8 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             '<div class="smart-map-status">' + this.smartMapHTML(status.smartMap, s?.role?.mapId) + '</div>', true) +
             g('日常活动',
             f('自动完成日常', 'activities.enabled') +
-            f('珍珑棋局', 'activities.zl') +
+            f('每日领取珍珑棋局令牌', 'activities.zlClaim', { help: '需回洛阳' }) +
+            f('自动进入珍珑棋局', 'activities.zl') +
             f('珍珑每日最多进入', 'activities.zlRuns', { unit: '次', dependsOn: 'activities.zl' }) +
             f('伪宋军领地', 'activities.camp') +
             f('伪宋军每日最多进入', 'activities.campRuns', { max: 5, unit: '次', dependsOn: 'activities.camp' }) +
@@ -15510,7 +16039,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
           html = g('显示',
             f('背包和仓库图标显示评分', 'market.bagScore') +
             f('背包仓库评分类型', 'market.bagScoreType', { dependsOn: 'market.bagScore' }) +
-            f('背包和仓库显示部位筛选条', 'market.bagFilter', { help: '筛选条在背包和仓库窗口旁。「未」只看未绑定，「绑」只看已绑定，再点一次取消。仓库的道具和材料页也能用这两个按钮。筛选只调暗不匹配的格子，不会移动或隐藏。角标是套装名的第一个字，集齐为金色。套装列表里绿点是已穿戴，金点是在背包或仓库，空心是还缺。' }) +
+            f('仓库显示部位筛选条', 'market.bagFilter', { help: '筛选条在仓库窗口旁；背包已使用游戏原生筛选条。「未」只看未绑定，「绑」只看已绑定，再点一次取消。仓库的道具和材料页也能用这两个按钮。筛选只调暗不匹配的格子，不会移动或隐藏。角标是套装名的第一个字，集齐为金色。套装列表里绿点是已穿戴，金点是在背包或仓库，空心是还缺。' }) +
             f('套装装备显示角标', 'market.setTag'), true) +
           g('存取',
             f('打开仓库时，背包“整理”顺便存入仓库已有的物品', 'convenience.sortDeposit', { help: '只存道具和材料里仓库已经有的种类，整组存入；绑定和未绑定算不同种类；回复气血和内力的药品不存' }) +
@@ -15552,6 +16081,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             f('自动出售普通装备', 'sell.enabled') +
             f('出售最高品质', 'sell.maxQuality', { help: '≤此品质' }) +
             f('出售时排除套装装备', 'sell.keepSets') +
+            f('门派特效装备保留策略', 'sell.keepSectEffect', { help: '已赋予门派特效的装备、灵装、秦武和神器始终保留；已萃取的空壳装备不额外保留。' }) +
             f('保留尚未达到等级的装备', 'sell.keepFuture') +
             f('保留各部位最佳备用装', 'sell.keepBestBackup') +
             f('保留托管新打造装备', 'sell.keepCrafted') +
@@ -15562,6 +16092,21 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             f('每日出售操作上限', 'sell.maxPerDay', { unit: '次', help: '0 不限' }) +
             '<div class="sell-preview">' + this.sellPreview(s) + '</div>' +
             '', true, { help: HELP.sell }) +
+            g('顾惜物自动回收',
+            f('启用顾惜物自动回收', 'recycle.enabled') +
+            f('自动回收万灵石', 'recycle.wanling', { dependsOn: 'recycle.enabled' }) +
+            f('自动回收溢出新莽神符', 'recycle.talisman', { dependsOn: 'recycle.enabled' }) +
+            f('回收神符最高等级', 'recycle.talismanMaxLevel', { dependsOn: 'recycle.talisman' }) +
+            f('每种神符额外保留', 'recycle.talismanKeep', { min: 0, max: 999, unit: '枚', dependsOn: 'recycle.talisman', help: '额外叠加背包和仓库中未修完的残缺神节所需枚数' }) +
+            f('自动回收低级宝石', 'recycle.gems', { dependsOn: 'recycle.enabled' }) +
+            f('回收宝石最高等级', 'recycle.gemMaxLevel', { min: 1, max: 3, unit: '级', dependsOn: 'recycle.gems' }) +
+            f('排除纯净宝石', 'recycle.gemKeepPure', { dependsOn: 'recycle.gems' }) +
+            f('自动回收低星手工装备', 'recycle.starEquip', { dependsOn: 'recycle.enabled' }) +
+            f('回收装备最高星级', 'recycle.starMax', { min: 1, max: 5, unit: '星', dependsOn: 'recycle.starEquip', help: '仅收未穿戴、未锁定、未强化镶嵌、非方案装、非灵装、非最佳备用的低星手工装，绝不回收 6 星及以上' }) +
+            f('额外回收物品模板ID', 'recycle.itemIds', { dependsOn: 'recycle.enabled', help: '逗号分隔' }) +
+            f('额外物品每类保留', 'recycle.keepPerItem', { min: 0, max: 9999, unit: '个', dependsOn: 'recycle.enabled' }) +
+            f('同类每日回收上限', 'recycle.maxPerGroup', { min: 1, max: 1000, unit: '个', dependsOn: 'recycle.enabled', help: '游戏每天前 100 个为全价，之后每 100 个降 10%；默认 100 只回全价档' }) +
+            '', false, { help: '需回洛阳找顾惜物回收，仅处理背包内物品，不自动从仓库取出。' }) +
             g('装备自动存入仓库',
             f('自动将装备存入仓库', 'warehouse.enabled') +
             f('存仓最低品质', 'warehouse.minQuality', { help: '≥此品质', dependsOn: 'warehouse.enabled' }) +
@@ -16753,7 +17298,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
       paintUpdates(u) {
         const chip = this.versionChip, newer = !!u?.newer;
         if (chip) {
-          const text = newer ? '可更新 v' + u.latestVersion : 'v' + (u?.currentVersion || '2.3.7'),
+          const text = newer ? '可更新 v' + u.latestVersion : 'v' + (u?.currentVersion || '2.4.0'),
             title = newer ? '点击查看更新内容' : '';
           if (chip.textContent !== text) chip.textContent = text;
           if (chip.classList.contains('has-update') !== newer) chip.classList.toggle('has-update', newer);

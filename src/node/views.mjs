@@ -278,7 +278,8 @@ function itemModel(item, kind, character, scoring = null) {
       ? character.role.nickname : '';
 
   return {
-    id: item.id,
+    id: item.exactId ?? item.id,
+    ...(item.exactId != null ? { exactId: item.exactId } : {}),
     kind,
     name: equipmentTemplate.name || itemTemplate.name || item.name || '未知物品',
     ...itemQuality(item, itemTemplate, equipmentTemplate),
@@ -309,6 +310,7 @@ function itemModel(item, kind, character, scoring = null) {
     attributes: {
       base: attributeRows(baseStats),
       random: attributeRows(randomStats),
+      spirit: attributeRows(equipment?.spirit?.lines),
       appraisal: attributeRows(appraisalDetails),
       item: attributeRows(itemAttributes),
     },
@@ -336,6 +338,7 @@ function itemModel(item, kind, character, scoring = null) {
       .includes(Number(equipment?.tmplId ?? equipmentTemplate.id)),
     sectAffix: equipment?.sectAffix || null,
     qinwu: !!qinwu,
+    spirit: equipment?.spirit || null,
     sectEffect: item.sectEffect || null,
     sectEffectExtracted: !!item.sectEffectExtracted,
     artifactSkill,

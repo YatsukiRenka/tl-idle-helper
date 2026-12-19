@@ -75,6 +75,7 @@ import { TLPolicy } from './policy.mjs';
       'BEAR_ENTER',
       'ONLINE_LOTTERY_COMMAND',
       'MATERIAL_FAIR_COMMAND',
+      'RECYCLE_COMMAND',
     ]);
     const readStorage = (key, fallback) => {
       try {
@@ -501,15 +502,34 @@ import { TLPolicy } from './policy.mjs';
     const responseKey = (action) => JSON.stringify([responseType(action),
       responseHasId(action) ? action.requestId ?? action.payload?.requestId ?? null : null]);
     const parallelQuery = (action) => action.readOnly && !action.requiresTown && action.family !== 'rings';
+    const validEquipId = (value) => {
+      if (value == null) return null;
+      const text = String(value);
+      if (!/^\d+$/.test(text) || text === '0') return null;
+      const numeric = Number(text);
+      return Number.isSafeInteger(numeric) && numeric > 0 && String(numeric) === text ? numeric : text;
+    };
+    const validEquipIds = (values) => {
+      const seen = new Set(), out = [];
+      for (const value of P.array(values)) {
+        const id = validEquipId(value);
+        if (id == null) continue;
+        const key = String(id);
+        if (!seen.has(key)) { seen.add(key); out.push(id); }
+      }
+      return out;
+    };
+    function makeRequestId() {
+      return globalThis.crypto?.randomUUID?.() || 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'
+        .replace(/[xy]/g, (c) => {
+          const r = Math.floor(Math.random() * 16);
+          return (c === 'x' ? r : (r & 3) | 8).toString(16);
+        });
+    }
     function ensureRequestId(action) {
       if ((responseHasId(action) || action.ringsPotion || action.type === 'TRIAL_COMMAND' || action.strictErrorId) &&
           action.payload?.requestId == null)
-        action.payload = { ...action.payload, requestId:
-          globalThis.crypto?.randomUUID?.() || 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'
-            .replace(/[xy]/g, (c) => {
-              const r = Math.floor(Math.random() * 16);
-              return (c === 'x' ? r : (r & 3) | 8).toString(16);
-            }) };
+        action.payload = { ...action.payload, requestId: makeRequestId() };
     }
     function matchesResponse(waiter, packet, soleSaleOwner = true) {
       if (waiter.towerCommand && packet.type === 'TRIAL_RESPONSE') {
@@ -1031,7 +1051,7 @@ import { TLPolicy } from './policy.mjs';
         this.partyFrameWait = null;
         this.packetTypes = [];
         this.cache = { potions: [], activityStatus: {}, market: new Map(), marketVersion: 0, viewedPlayers: new Map(),
-          materialFair: {} };
+          materialFair: {}, recycle: null };
         const potions = readStorage(PREFIX + ':potions', null);
         if (Number.isFinite(potions?.at) && Array.isArray(potions.list) && potions.list.every((p) => p && typeof p === 'object' && !Array.isArray(p)))
           this.cache.potions = potions.list;
@@ -1157,6 +1177,8 @@ import { TLPolicy } from './policy.mjs';
       }
       attachLane(socket) {
         (this.laneSockets ||= new WeakSet()).add(socket);
+        (this.lanes ||= new Set()).add(socket);
+        socket.addEventListener?.('close', () => { this.lanes?.delete(socket); });
         const battle = this.laneName(socket.url) === 'battle';
         if (battle) this.battleLaneSocket = socket;
         let frame = null;
@@ -1196,6 +1218,8 @@ import { TLPolicy } from './policy.mjs';
         this.resetPets(this.character()?.role?.id);
         this.cache.lottery = null;
         this.cache.materialFair = {};
+        const cooldownUntil = id ? (this.recycleCooldownByRole?.get(String(id)) || 0) : 0;
+        this.cache.recycle = cooldownUntil > Date.now() ? { cooldownUntil } : null;
         this.fairRequests.clear();
         this.cache.arena = null;
         this.cache.arenaMatch = null;
@@ -1350,9 +1374,9 @@ import { TLPolicy } from './policy.mjs';
             this.manualEquipmentLocks ||= [];
             if (packet.type === 'SET_EQUIPMENT_LOCK' && !this.sending && this.socket === socket &&
                 !this.pendingWaiters().some(waiter => waiter.type === packet.type)) {
-              const roleId = P.num(this.character()?.role?.id), equipId = P.num(packet.payload?.roleEquipId);
+              const roleId = P.num(this.character()?.role?.id), equipId = validEquipId(packet.payload?.roleEquipId);
               this.manualEquipmentLocks = this.manualEquipmentLocks.filter(entry => Date.now() - entry.at < 30000);
-              if (roleId > 0 && equipId > 0 && typeof packet.payload?.locked === 'boolean') {
+              if (roleId > 0 && equipId != null && typeof packet.payload?.locked === 'boolean') {
                 this.manualEquipmentLocks.push({ roleId, equipId, locked: packet.payload.locked, at: Date.now() });
                 if (this.manualEquipmentLocks.length > 10) this.manualEquipmentLocks.shift();
               }
@@ -1720,8 +1744,11 @@ import { TLPolicy } from './policy.mjs';
         this.filler?.response(packet);
         const manual = this.manualResponse;
         if (manual && manual.type === type) {
-          this.manualResponse = null;
-          manual.resolve(packet);
+          const replyId = packet.data?.requestId ?? packet.requestId;
+          if (manual.requestId == null || (replyId != null && String(replyId) === String(manual.requestId))) {
+            this.manualResponse = null;
+            manual.resolve(packet);
+          }
         }
         setTimeout(() => {
           try {
@@ -1781,9 +1808,20 @@ import { TLPolicy } from './policy.mjs';
       get connected() {
         return this.socket?.readyState === 1;
       }
+      saleWirePayload(type, payload) {
+        if (!['SHOP_SELL', 'SHOP_SELL_BATCH'].includes(type)) return { payload, requestId: null };
+        const viewVersion = P.num(this.character()?.viewVersion);
+        if (!(this.lanes?.size > 0 && viewVersion > 0) || payload?.baseVersion != null)
+          return { payload, requestId: payload?.requestId ?? null };
+        const requestId = payload?.requestId ?? makeRequestId();
+        return { payload: { ...payload, requestId, baseVersion: viewVersion }, requestId };
+      }
       sendManual(type, payload, owned = false) {
         if (!this.connected || !this.sessionReady || this.waiter) return false;
-        const data = JSON.stringify({ type, payload });
+        const { payload: wirePayload, requestId } = this.saleWirePayload(type, payload);
+        if (this.manualResponse && this.manualResponse.type === type + '_RESPONSE')
+          this.manualResponse.requestId = requestId ?? null;
+        const data = JSON.stringify({ type, ...(requestId != null && { requestId }), payload: wirePayload });
         if (owned) sendOwned(this, () => this.socket.send(data));
         else this.socket.send(data);
         return true;
@@ -1961,6 +1999,7 @@ import { TLPolicy } from './policy.mjs';
           arena: this.cache.arena || null,
           lottery: this.cache.lottery || null,
           materialFair: copy(this.cache.materialFair || {}),
+          recycle: this.cache.recycle ? copy(this.cache.recycle) : null,
           combat: this.statsRates?.() || null,
           arenaMatch: this.cache.arenaMatch || null,
           arenaLosses: this.arenaLosses(r.id),
@@ -2083,6 +2122,8 @@ import { TLPolicy } from './policy.mjs';
         if (!this.connected || !this.sessionReady)
           return Promise.reject(Object.assign(new Error('角色连接尚未恢复'), { code: 'CONNECTION_NOT_READY' }));
         const query = parallelQuery(action);
+        const saleWire = this.saleWirePayload(action.type, action.payload);
+        if (saleWire.payload !== action.payload) action.payload = saleWire.payload;
         ensureRequestId(action);
         const reservationAvailable = () => (query || !this.waiter) && !this.responsePending(action);
         if (!reservationAvailable())
@@ -2178,7 +2219,12 @@ import { TLPolicy } from './policy.mjs';
           if (query) (this.queryWaiters ||= new Map()).set(waiter.key, waiter);
           else this.waiter = waiter;
           try {
-            sendOwned(this, () => this.socket.send(JSON.stringify({ type: action.type, payload: action.payload })));
+            const wireRequestId = ['SHOP_SELL', 'SHOP_SELL_BATCH'].includes(action.type) ? action.payload?.requestId : null;
+            sendOwned(this, () => this.socket.send(JSON.stringify({
+              type: action.type,
+              ...(wireRequestId != null && { requestId: wireRequestId }),
+              payload: action.payload,
+            })));
           } catch (error) {
             this.rejectWaiter(waiter, this.sendError(action, error, waiter));
           }
@@ -2457,41 +2503,36 @@ import { TLPolicy } from './policy.mjs';
         const saved = readStorage(PREFIX + ':autoLocked:' + id, []),
           owned = Array.isArray(saved) ? saved : P.array(saved?.ids),
           clear = Array.isArray(saved) ? [] : P.array(saved?.clearIds);
-        const positiveIds = values => [...new Set(P.array(values).map(value => P.num(value))
-          .filter(value => Number.isSafeInteger(value) && value > 0))];
-        this.autoLockedIds = positiveIds(owned);
-        this.autoLockClearIds = positiveIds(clear);
+        this.autoLockedIds = validEquipIds(owned);
+        this.autoLockClearIds = validEquipIds(clear);
         this.autoLockMoveIds = new Map();
         this.saveAutoLockState();
       }
       saveAutoLockState() {
         if (!this.autoLockRoleId) return;
-        const positiveIds = values => [...new Set(P.array(values).map(value => P.num(value))
-          .filter(value => Number.isSafeInteger(value) && value > 0))];
         writeStorage(PREFIX + ':autoLocked:' + this.autoLockRoleId, {
-          ids: positiveIds(this.autoLockedIds),
-          clearIds: positiveIds(this.autoLockClearIds),
+          ids: validEquipIds(this.autoLockedIds),
+          clearIds: validEquipIds(this.autoLockClearIds),
         });
       }
       autoLockContext(s) {
         const roleId = P.num(s?.role?.id);
         if (roleId) this.ensureAutoLockState(roleId);
-        const moveIds = [...(this.autoLockMoveIds?.values?.() || [])].flat()
-          .map(value => P.num(value)).filter(value => Number.isSafeInteger(value) && value > 0);
+        const moveIds = validEquipIds([...(this.autoLockMoveIds?.values?.() || [])].flat());
         return { ...s, ledger: this.ledger, autoLockedIds: P.array(this.autoLockedIds), autoLockClearIds: P.array(this.autoLockClearIds),
           autoLockClearRequested: P.array(this.autoLockClearIds).length > 0,
-          autoLockMoveIds: [...new Set(moveIds)] };
+          autoLockMoveIds: moveIds };
       }
       reconcileAutoLockState(s) {
         if (!Array.isArray(s?.equipments) || !Array.isArray(s?.warehouseEquips)) return;
-        const bag = new Map(s.equipments.map(eq => [P.num(eq?.id), eq])),
-          warehouse = new Set(s.warehouseEquips.map(eq => P.num(eq?.id)).filter(id => id > 0)),
-          owned = this.autoLockedIds.filter(id => {
-            const eq = bag.get(P.num(id));
-            return eq ? !!eq.isLocked || !!P.autoLockReason(eq, s, this.prefs, this.ledger) : warehouse.has(P.num(id));
+        const bag = new Map(s.equipments.filter((eq) => eq != null).map((eq) => [P.eqKey(eq), eq])),
+          warehouse = new Set(s.warehouseEquips.filter((eq) => eq != null).map((eq) => P.eqKey(eq))),
+          owned = this.autoLockedIds.filter((id) => {
+            const eq = bag.get(String(id));
+            return eq ? !!eq.isLocked || !!P.autoLockReason(eq, s, this.prefs, this.ledger) : warehouse.has(String(id));
           }),
-          clear = this.autoLockClearIds.filter(id => {
-            const eq = bag.get(P.num(id));
+          clear = this.autoLockClearIds.filter((id) => {
+            const eq = bag.get(String(id));
             return !!eq?.isLocked;
           });
         if (owned.length !== this.autoLockedIds.length || clear.length !== this.autoLockClearIds.length) {
@@ -2515,14 +2556,15 @@ import { TLPolicy } from './policy.mjs';
         const roleId = P.num(this.bridge?.character?.()?.role?.id) || P.num(this.roleId) || P.num(this.roleHint);
         if (!roleId) return { queued: 0, roleId: 0 };
         this.ensureAutoLockState(roleId);
-        const ids = new Set([...P.array(this.autoLockedIds), ...P.array(this.autoLockClearIds)]
-          .map(value => P.num(value)).filter(value => Number.isSafeInteger(value) && value > 0));
-        if (this.autoLockInflight?.roleId === roleId && this.autoLockInflight.locked)
-          ids.add(this.autoLockInflight.equipId);
-        const queued = ids.size;
+        const ids = validEquipIds([
+          ...P.array(this.autoLockedIds),
+          ...P.array(this.autoLockClearIds),
+          ...(this.autoLockInflight?.roleId === roleId && this.autoLockInflight.locked ? [this.autoLockInflight.equipId] : []),
+        ]);
+        const queued = ids.length;
         if (!queued) return { queued: 0, roleId };
         this.autoLockedIds = [];
-        this.autoLockClearIds = [...ids];
+        this.autoLockClearIds = ids;
         this.autoLockMoveIds.clear();
         for (const id of ids)
           this.suppressed?.delete('SET_EQUIPMENT_LOCK:' + JSON.stringify({ roleEquipId: id, locked: false }));
@@ -2532,37 +2574,41 @@ import { TLPolicy } from './policy.mjs';
         return { queued, roleId };
       }
       manualEquipmentLockResponse(roleId, equipId, locked) {
-        roleId = P.num(roleId); equipId = P.num(equipId);
+        roleId = P.num(roleId);
+        const id = validEquipId(equipId);
         const currentRole = P.num(this.autoLockRoleId) || P.num(this.roleId) || P.num(this.roleHint) ||
           P.num(this.bridge?.character?.()?.role?.id);
-        if (!roleId || !equipId || roleId !== currentRole || typeof locked !== 'boolean') return false;
+        if (!roleId || id == null || roleId !== currentRole || typeof locked !== 'boolean') return false;
         this.ensureAutoLockState(roleId);
-        this.autoLockedIds = this.autoLockedIds.filter(id => P.num(id) !== equipId);
-        this.autoLockClearIds = this.autoLockClearIds.filter(id => P.num(id) !== equipId);
-        for (const [key, ids] of this.autoLockMoveIds || []) {
-          const remaining = ids.filter(id => P.num(id) !== equipId);
-          if (remaining.length) this.autoLockMoveIds.set(key, remaining);
-          else this.autoLockMoveIds.delete(key);
+        const key = String(id);
+        this.autoLockedIds = this.autoLockedIds.filter((item) => String(item) !== key);
+        this.autoLockClearIds = this.autoLockClearIds.filter((item) => String(item) !== key);
+        for (const [moveKey, ids] of this.autoLockMoveIds || []) {
+          const remaining = ids.filter((item) => String(item) !== key);
+          if (remaining.length) this.autoLockMoveIds.set(moveKey, remaining);
+          else this.autoLockMoveIds.delete(moveKey);
         }
         this.saveAutoLockState();
         this.paint();
         return true;
       }
       autoLockResult(a, roleId, success, message) {
-        const id = P.num(a?.payload?.roleEquipId);
-        if (!id) return;
+        const id = validEquipId(a?.payload?.roleEquipId);
+        if (id == null) return;
         this.ensureAutoLockState(roleId);
-        const owned = new Set(this.autoLockedIds), clear = new Set(this.autoLockClearIds);
+        const key = String(id);
+        const owned = new Map(this.autoLockedIds.map((v) => [String(v), v]));
+        const clear = new Map(this.autoLockClearIds.map((v) => [String(v), v]));
         if (a.payload.locked) {
-          if (success && !clear.has(id)) owned.add(id);
-          else owned.delete(id);
+          if (success && !clear.has(key)) owned.set(key, id);
+          else owned.delete(key);
         } else if (success) {
-          if (a.autoLockStale) owned.delete(id);
-          if (a.autoLockClear) clear.delete(id);
-          if (a.autoLockMove) owned.delete(id);
+          if (a.autoLockStale) owned.delete(key);
+          if (a.autoLockClear) clear.delete(key);
+          if (a.autoLockMove) owned.delete(key);
         }
-        this.autoLockedIds = [...owned];
-        this.autoLockClearIds = [...clear];
+        this.autoLockedIds = [...owned.values()];
+        this.autoLockClearIds = [...clear.values()];
         this.saveAutoLockState();
         if (success) this.log(a.label + '：完成', 'success');
         else {
@@ -2609,11 +2655,12 @@ import { TLPolicy } from './policy.mjs';
         let switched = false, dirty = false;
         if (target !== g.worn && (!g.changedAt || now - g.changedAt >= 60000 || mode !== g.mode)) {
           const equipped = bag.filter((e) => e.isEquipped && P.num(P.template(e).slotType) !== 12);
-          for (const e of equipped) g.names[e.id] = P.template(e).name;
-          g.loadouts[g.worn] = equipped.map((e) => P.num(e.id));
+          for (const e of equipped) g.names[P.eqKey(e)] = P.template(e).name;
+          g.loadouts[g.worn] = equipped.map((e) => validEquipId(P.entityId(e))).filter((id) => id != null);
           this.log('装备方案：' + P.profileLabel(g.worn) + ' → ' + P.profileLabel(target) + '（' +
             (mode !== 'auto' ? '手动' : target === 'rings' ? '新三环' : '自动') + '）');
-          g.pending = g.loadouts[target].filter((id) => !g.loadouts[g.worn].includes(id));
+          const wornSet = new Set(g.loadouts[g.worn].map(String));
+          g.pending = g.loadouts[target].filter((id) => !wornSet.has(String(id)));
           // The destination is restored once, including when coming back to farm.
           Object.assign(g, { worn: target, changedAt: now, failures: {}, changed: 0 });
           switched = dirty = true;
@@ -2623,12 +2670,13 @@ import { TLPolicy } from './policy.mjs';
         if (mode !== g.mode) { g.mode = mode; dirty = true; }
         const hadPending = g.pending.length;
         g.pending = g.pending.filter((id) => {
-          const eq = bag.find((e) => P.num(e.id) === id), stored = warehouse.find((e) => P.num(e.id) === id);
+          const key = String(id);
+          const eq = bag.find((e) => P.eqKey(e) === key), stored = warehouse.find((e) => P.eqKey(e) === key);
           if (eq?.isEquipped) g.changed++;
           else {
             const owned = eq || (this.prefs.gear.fromWarehouse && stored);
-            if (owned && P.profileWearable(owned, s, this.prefs) && !(g.failures[id] >= 2)) return true;
-            this.log('方案装备「' + (P.template(eq || stored).name || g.names[id] || id) + '」不在背包或仓库，已跳过');
+            if (owned && P.profileWearable(owned, s, this.prefs) && !(g.failures[key] >= 2)) return true;
+            this.log('方案装备「' + (P.template(eq || stored).name || g.names[key] || id) + '」不在背包或仓库，已跳过');
           }
           dirty = true;
           return false;
@@ -2665,9 +2713,9 @@ import { TLPolicy } from './policy.mjs';
               .find((v) => P.gearChange(v) && !this.bridge.responsePending?.(v));
             if (!a) break;
             run.steps++;
-            const id = P.num(a.payload.roleEquipId);
+            const id = String(a.payload.roleEquipId);
             await this.execute(strictErrorId ? { ...a, strictErrorId } : a);
-            if (a.type === 'EQUIP_ITEM' && P.array(this.bridge.state()?.equipments).some((e) => P.num(e.id) === id && e.isEquipped))
+            if (a.type === 'EQUIP_ITEM' && P.array(this.bridge.state()?.equipments).some((e) => P.eqKey(e) === id && e.isEquipped))
               run.changed++;
             await this.delay(ACTION_GAP_MS);
           }
@@ -2683,14 +2731,15 @@ import { TLPolicy } from './policy.mjs';
         if (!g || !s) return;
         this.updateProfile(s, Date.now());
         // The loadout is what the profile now wears, so the next switch restores it.
-        g.loadouts[g.worn] = P.array(s.equipments).filter((e) => e.isEquipped && P.num(P.template(e).slotType) !== 12).map((e) => P.num(e.id));
+        g.loadouts[g.worn] = P.array(s.equipments).filter((e) => e.isEquipped && P.num(P.template(e).slotType) !== 12)
+          .map((e) => validEquipId(P.entityId(e))).filter((id) => id != null);
         g.done = { name: g.worn, changed: run.changed, at: Date.now() };
         this.saveProfile();
         this.log('已更换为' + P.longLabel(g.worn) + '（换装 ' + run.changed + ' 件）', 'success');
       }
       // EQUIP_ITEM on a worn item takes it off (live 2026-11-26), so the equip that follows fills exactly that slot.
       async takeOff(a) {
-        const id = P.num(a.unequipFirst);
+        const id = validEquipId(a.unequipFirst) ?? a.unequipFirst;
         let message = '';
         try {
           const result = await this.bridge.request(P.action('EQUIP_ITEM', { roleEquipId: id },
@@ -3642,7 +3691,7 @@ import { TLPolicy } from './policy.mjs';
             active: s?.pets?.pets.find((entry) => entry.pet.id === s.pets.activePetId) || null,
             eggs: s ? P.petEggs(s).reduce((sum, item) => sum + P.num(item.count), 0) : null,
             list: s?.pets?.pets || null },
-          version: '2.3.7',
+          version: '2.4.0',
         };
       }
       loadTower(roleId) {
@@ -4478,6 +4527,111 @@ import { TLPolicy } from './policy.mjs';
         if (batch.multiple && completed.length)
           this.log('查询完成：' + completed.map((a) => a.label).join('、'), 'success');
       }
+      recycleResult(a, after, result) {
+        const data = result?.data || {};
+        const today = this.ledger.day || day();
+        const prev = this.bridge.cache.recycle || {};
+        const prevZeroKeys = prev.zeroYieldDay === today && prev.zeroYieldBagSig === a.recycleBagSig && prev.zeroYieldKeys && typeof prev.zeroYieldKeys === 'object'
+          ? { ...prev.zeroYieldKeys } : {};
+        const equipGroups = { ...(prev.equipGroups || {}) };
+        const mergeUsed = (rows) => {
+          this.ledger.recycle ||= { usedByGroup: {} };
+          for (const row of P.array(rows)) {
+            if (row?.key?.startsWith('equip') && row.group) equipGroups[row.key] = row.group;
+            if (!row?.group) continue;
+            this.ledger.recycle.usedByGroup[row.group] = Math.max(
+              P.num(this.ledger.recycle.usedByGroup[row.group]),
+              P.num(row.used),
+            );
+          }
+        };
+        if (a.recycleStep === 'list') {
+          const rows = copy(P.array(data.panel?.rows));
+          mergeUsed(rows);
+          const doneKey = P.recycleDoneKey(a.recycleBagSig, this.prefs);
+          const next = {
+            day: today, at: Date.now(), bagSig: a.recycleBagSig, rows, equipGroups,
+            quote: null, previewItems: null,
+            zeroYieldKeys: prevZeroKeys, zeroYieldBagSig: prev.zeroYieldBagSig, zeroYieldDay: prev.zeroYieldDay,
+            doneKey: '', doneDay: '',
+            cooldownUntil: 0,
+          };
+          this.bridge.cache.recycle = next;
+          const nextPlans = P.recyclePlans({ ...after, recycle: next }, this.prefs, this.ledger, Date.now());
+          if (!nextPlans.length) {
+            next.doneKey = doneKey;
+            next.doneDay = today;
+          }
+          this.saveLedger();
+          return;
+        }
+        if (a.recycleStep === 'preview') {
+          const quote = data.quote ? copy(data.quote) : null;
+          const lines = P.array(quote?.lines);
+          const newlyZero = lines.filter((l) => P.num(l.received) <= 0);
+          for (const line of newlyZero) prevZeroKeys[line.key] = P.integer(line.count);
+          const hasZero = newlyZero.length > 0;
+          this.bridge.cache.recycle = {
+            ...prev,
+            equipGroups,
+            quote: hasZero ? null : quote,
+            previewItems: hasZero ? null : copy(a.payload.items),
+            zeroYieldKeys: prevZeroKeys,
+            zeroYieldBagSig: hasZero ? a.recycleBagSig : prev.zeroYieldBagSig,
+            zeroYieldDay: hasZero ? today : prev.zeroYieldDay,
+          };
+          return;
+        }
+        if (a.recycleStep === 'commit') {
+          const rows = data.panel?.rows ? copy(data.panel.rows) : null;
+          if (rows) mergeUsed(rows);
+          const afterBagSig = P.recycleBagSignature(after);
+          const doneKeyAfter = P.recycleDoneKey(afterBagSig, this.prefs);
+          const next = {
+            ...prev,
+            day: today,
+            at: Date.now(),
+            bagSig: afterBagSig,
+            rows,
+            equipGroups,
+            quote: null,
+            previewItems: null,
+            doneKey: '', doneDay: '',
+            cooldownUntil: 0,
+          };
+          this.bridge.cache.recycle = next;
+          if (rows) {
+            const nextPlans = P.recyclePlans({ ...after, recycle: next }, this.prefs, this.ledger, Date.now());
+            if (!nextPlans.length) {
+              next.doneKey = doneKeyAfter;
+              next.doneDay = today;
+            }
+          }
+          this.saveLedger();
+          const receipt = data.receipt || {};
+          const rewards = [
+            P.num(receipt.gift) > 0 ? `+${receipt.gift} 赠送元宝` : '',
+            P.num(receipt.cotton) > 0 ? `+${receipt.cotton} 棉布碎片` : '',
+            P.num(receipt.mithril) > 0 ? `+${receipt.mithril} 秘银碎片` : '',
+          ].filter(Boolean).join('、') || '无新增收益';
+          this.log(`顾惜物回收完成（${P.array(a.payload.items).length} 项）：${rewards}`, 'success');
+        }
+      }
+      recycleFailure(a, message, code = '') {
+        const text = safeMessage(message || '操作未成功');
+        const pending = code === 'RECYCLE_PENDING' || text.includes('RECYCLE_PENDING');
+        const cooldownMs = pending ? 1800000 : 600000;
+        const cooldownUntil = Date.now() + cooldownMs;
+        const roleId = P.num(this.bridge.sessionRoleId || this.bridge.state?.()?.role?.id);
+        if (roleId) (this.bridge.recycleCooldownByRole ||= new Map()).set(String(roleId), cooldownUntil);
+        this.bridge.cache.recycle = {
+          ...(this.bridge.cache.recycle || {}),
+          quote: null,
+          previewItems: null,
+          cooldownUntil,
+        };
+        this.log('顾惜物回收：' + text, 'warning');
+      }
       async execute(a, queryBatch = null) {
         if (this.reloading) return;
         this.refreshReservationWaits();
@@ -4601,7 +4755,7 @@ import { TLPolicy } from './policy.mjs';
           this.reason = a.label;
         }
         const autoLockRequest = a.autoLock ? { roleId: P.num(before.role.id),
-          equipId: P.num(a.payload?.roleEquipId), locked: !!a.payload?.locked } : null;
+          equipId: validEquipId(a.payload?.roleEquipId), locked: !!a.payload?.locked } : null;
         let dispatched = false;
         const beforeSend = () => {
           dispatched = true;
@@ -4658,6 +4812,8 @@ import { TLPolicy } from './policy.mjs';
             ensureRequestId(a);
             this.lotteryRequests.set(lotteryRequestKey, a.payload.requestId);
           }
+          if (a.type === 'RECYCLE_COMMAND' && a.payload?.action === 'commit' && a.payload.requestId == null)
+            a.payload = { ...a.payload, requestId: makeRequestId() };
           const result = await this.requestAction(a, beforeSend);
           if (lotteryDraw && ((result.success ?? result.code === 200) || !result.data?.retryable))
             this.lotteryRequests.delete(lotteryRequestKey);
@@ -4746,6 +4902,11 @@ import { TLPolicy } from './policy.mjs';
             P.recordExperience(this.ledger, a.type, extraExp);
           }
           const success = result.success ?? result.code === 200;
+          if (a.type === 'RECYCLE_COMMAND') {
+            if (!success) this.recycleFailure(a, result.message || '操作未成功', result.data?.code || '');
+            else this.recycleResult(a, after, result);
+            return;
+          }
           if (!success && a.profileSwitch) { this.profileFailure(a); return; }
           if (!success && trialClaim) {
             this.log(a.label + '：' + (result.message || '操作未成功'), 'warning');
@@ -4852,6 +5013,10 @@ import { TLPolicy } from './policy.mjs';
           if (a.breedSuccess || a.payload?.action === 'breedingList') {
             this.log(safeMessage(e.serverMessage || e.message), 'warning');
             this.suppress(a, 300000);
+            return;
+          }
+          if (a.type === 'RECYCLE_COMMAND') {
+            this.recycleFailure(a, e.serverMessage || e.message, e.code || '');
             return;
           }
           const timedOut = e.code === 'RESPONSE_TIMEOUT', now = Date.now();
@@ -5337,7 +5502,9 @@ import { TLPolicy } from './policy.mjs';
         const queries = plans.filter(a => a.type !== 'MARKET_COMMAND' && parallelQuery(a));
         if (queries.length) this.executeQueries(queries).catch((e) => this.pause(e.message));
         if (actionBlocked) return;
-        const errandTown = (a) => a.townId ? { id: a.townId } : P.townFor(s, a.npc);
+        const errandTown = (a) => a.townId
+          ? { id: a.townId, name: a.townName || P.array(s.maps).find((m) => P.num(m.id) === P.num(a.townId))?.name || '洛阳' }
+          : P.townFor(s, a.npc);
         const candidate = plans.find((a) => !parallelQuery(a) && !this.bridge.responsePending?.(a) &&
           (!a.requiresTown || !!errandTown(a)));
         if (candidate) {

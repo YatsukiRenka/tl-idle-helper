@@ -85,6 +85,7 @@ const ROLE_INFO_SUCCESS_TYPES = new Set([
   'MATERIAL_FAIR_RESPONSE',
   'NPC_CHAT_RESPONSE',
   'ONLINE_LOTTERY_RESPONSE',
+  'RECYCLE_RESPONSE',
   'RINGS_RESPONSE',
   'TRIAL_RESPONSE',
   'USE_ITEM_RESPONSE',
@@ -574,10 +575,17 @@ function autoSaleSettings(role, override) {
   }
 }
 
-function matchingEquipmentForAutoSale(character, settings) {
+function matchingEquipmentForAutoSale(character, settings, policyPrefs = TLPolicy.DEFAULTS) {
   const equipped = character.equipments.filter((item) => item.isEquipped);
+  const artifactContext = {
+    role: character.role,
+    artifactSkills: Array.from(character.artifactSkillConfigs?.values?.() || []),
+  };
   return character.equipments.filter((item) =>
-    !item.isLocked && !TLPolicy.specialEquipment(item) && qualifiesForAutoSale(item, settings, character.gemInfos, equipped));
+    !item.isLocked &&
+    !TLPolicy.specialEquipment(item, artifactContext) &&
+    !TLPolicy.nativeSectEffectReason(item, artifactContext, policyPrefs) &&
+    qualifiesForAutoSale(item, settings, character.gemInfos, equipped));
 }
 
 function snapshotMutableState(state, data) {
@@ -864,16 +872,64 @@ export class GameState {
     if (data.viewVersion <= this.character.viewVersion) return true;
     if (data.baseVersion !== this.character.viewVersion) return false;
 
-    const removed = new Set(data.removedEquipment || []);
-    this.character.equipments = this.character.equipments.filter((equipment) => !removed.has(String(equipment.id)));
+    const removed = new Set((data.removedEquipment || []).map(String));
+    this.character.equipments = this.character.equipments.filter((equipment) => !removed.has(String(equipment.exactId ?? equipment.id)));
     const counts = data.bagCounts || {};
     this.character.bagItems = this.character.bagItems.flatMap((item) => {
-      const count = counts[String(item.id)];
+      const count = counts[String(item.exactId ?? item.id)];
       if (count === undefined) return [item];
       return count ? [{ ...item, count }] : [];
     });
     this.character.role.moneyCopper = data.moneyCopper;
     this.character.role.money = Number(data.moneyCopper);
+    this.character.viewVersion = data.viewVersion;
+    this.recomputeAttributes();
+    return true;
+  }
+
+  applyWarehouseTransfer(data) {
+    if (!this.character.role || String(this.character.role.id) !== String(data.roleId)) return false;
+    if (data.viewVersion <= this.character.viewVersion) return true;
+    if (data.baseVersion !== this.character.viewVersion) return false;
+
+    const upsertOrRemove = (list, id, nextItem) => {
+      const targetId = id ?? nextItem?.exactId ?? nextItem?.id;
+      if (targetId == null) return;
+      const index = list.findIndex((item) => String(item.exactId ?? item.id) === String(targetId));
+      if (index === -1) {
+        if (nextItem) list.push(nextItem);
+      } else if (nextItem) {
+        list[index] = nextItem;
+      } else {
+        list.splice(index, 1);
+      }
+    };
+
+    if (data.items) {
+      const { bagId, bag, warehouseId, warehouse } = data.items;
+      upsertOrRemove(this.character.bagItems, bagId, bag || null);
+      upsertOrRemove(
+        this.character.warehouseItems,
+        warehouseId,
+        warehouse ? normalizeWarehouseItem(warehouse) : null,
+      );
+    } else if (data.equipment) {
+      const { bagId, bag, warehouseId, warehouse } = data.equipment;
+      upsertOrRemove(this.character.equipments, bagId, bag ? normalizeEquipment(bag) : null);
+      upsertOrRemove(
+        this.character.warehouseEquips,
+        warehouseId,
+        warehouse ? normalizeWarehouseEquipment(warehouse, this.character.allEquipTemplates) : null,
+      );
+      if (Array.isArray(data.gemInfo)) {
+        for (const gem of data.gemInfo) {
+          if (gem && gem.id != null) this.character.gemInfos.set(gem.id, gem);
+        }
+      }
+    } else {
+      return false;
+    }
+
     this.character.viewVersion = data.viewVersion;
     this.recomputeAttributes();
     return true;
@@ -906,8 +962,9 @@ export class GameState {
   rewardSaleCandidates() {
     const settings = autoSaleSettings(this.character.role);
     if (!settings.enabled || !settings.autoSellOnDrop) return [];
-    const candidates = matchingEquipmentForAutoSale(this.character, settings);
-    return this.filterSaleEquipment?.(candidates, (item) => item.id, true) ?? candidates;
+    const policyPrefs = this.getSellPolicyPrefs?.() || TLPolicy.DEFAULTS;
+    const candidates = matchingEquipmentForAutoSale(this.character, settings, policyPrefs);
+    return this.filterSaleEquipment?.(candidates, (item) => item.exactId ?? item.id, true) ?? candidates;
   }
 
   autoSellAfterReward() {
@@ -917,15 +974,16 @@ export class GameState {
     if (!candidates.length) return undefined;
 
     this.autoSaleGuardUntil = now + 600;
-    return { type: 'SHOP_SELL_BATCH', payload: { roleEquipIds: candidates.map((item) => item.id) } };
+    return { type: 'SHOP_SELL_BATCH', payload: { roleEquipIds: candidates.map((item) => item.exactId ?? item.id) } };
   }
 
   autoSalePreview(override) {
     const settings = { ...autoSaleSettings(this.character.role, override), enabled: true };
-    const matches = matchingEquipmentForAutoSale(this.character, settings);
-    const candidates = this.filterSaleEquipment?.(matches, (item) => item.id) ?? matches;
+    const policyPrefs = this.getSellPolicyPrefs?.() || TLPolicy.DEFAULTS;
+    const matches = matchingEquipmentForAutoSale(this.character, settings, policyPrefs);
+    const candidates = this.filterSaleEquipment?.(matches, (item) => item.exactId ?? item.id) ?? matches;
     return {
-      roleEquipIds: candidates.map((item) => item.id),
+      roleEquipIds: candidates.map((item) => item.exactId ?? item.id),
       count: candidates.length,
       proceeds: candidates.reduce((total, item) => total + (item.equipTmpl?.price ?? 0), 0),
     };
@@ -1080,6 +1138,14 @@ export class GameState {
       if (!packet.success || !data) return undefined;
       if (data.removedEquipment) {
         return this.applySale(data) ? undefined : { type: 'ROLE_SYNC', payload: {} };
+      }
+      this.setCharacterData(data);
+      return undefined;
+    }
+    if (type === 'WAREHOUSE_DEPOSIT_RESPONSE' || type === 'WAREHOUSE_WITHDRAW_RESPONSE') {
+      if (!packet.success || !data) return undefined;
+      if ('items' in data || 'equipment' in data) {
+        return this.applyWarehouseTransfer(data) ? undefined : { type: 'ROLE_SYNC', payload: {} };
       }
       this.setCharacterData(data);
       return undefined;

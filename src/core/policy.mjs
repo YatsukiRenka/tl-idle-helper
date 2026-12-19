@@ -108,6 +108,7 @@
         party: true },
       activities: {
         enabled: true,
+        zlClaim: true,
         zl: true,
         zlRuns: 1,
         camp: true,
@@ -164,6 +165,7 @@
         enabled: true,
         maxQuality: 1,
         keepSets: true,
+        keepSectEffect: 'own',
         keepFuture: true,
         keepBestBackup: true,
         keepCrafted: true,
@@ -172,6 +174,21 @@
         keepTemplateIds: [],
         materialIds: [],
         maxPerDay: 100,
+      },
+      recycle: {
+        enabled: false,
+        wanling: true,
+        talisman: false,
+        talismanMaxLevel: 1,
+        talismanKeep: 10,
+        gems: false,
+        gemMaxLevel: 1,
+        gemKeepPure: true,
+        starEquip: false,
+        starMax: 3,
+        itemIds: [],
+        keepPerItem: 0,
+        maxPerGroup: 100,
       },
       warehouse: { enabled: false, items: false, materials: false, minQuality: 3, sets: true, perfect: false },
       shop: { enabled: true, minimumStock: 8, targetStock: 30, maxBatch: 20 },
@@ -667,6 +684,9 @@
       if (budget && Object.hasOwn(budget, 'expPerDay') && !Object.hasOwn(budget, 'skillExpPerDay'))
         value = { ...value, budget: { ...budget, skillExpPerDay: budget.expPerDay } };
       const p = merge(DEFAULTS, value);
+      if (value?.activities && value.activities.zlClaim === undefined && value.activities.zl !== undefined)
+        p.activities.zlClaim = Boolean(value.activities.zl);
+      if (!['own', 'all', 'off'].includes(p.sell.keepSectEffect)) p.sell.keepSectEffect = DEFAULTS.sell.keepSectEffect;
       p.trade = tradeConfig(value?.trade);
       p.smithy.appraisal = value?.smithy?.enabled !== false && value?.smithy?.appraisal !== false;
       for (const key of ['depositKeys', 'sellKeys'])
@@ -683,6 +703,13 @@
       p.logs.keepDays = Math.max(1, Math.min(90, integer(p.logs.keepDays, 7)));
       p.logs.showCount = Math.max(20, Math.min(500, integer(p.logs.showCount, 100)));
       p.sell.batchMin = Math.max(1, Math.min(20, integer(p.sell.batchMin, 5)));
+      p.recycle.talismanMaxLevel = num(p.recycle.talismanMaxLevel) >= 2 ? 2 : 1;
+      p.recycle.talismanKeep = Math.max(0, Math.min(999, integer(p.recycle.talismanKeep, 10)));
+      p.recycle.gemMaxLevel = Math.max(1, Math.min(3, integer(p.recycle.gemMaxLevel, 1)));
+      p.recycle.starMax = Math.max(1, Math.min(5, integer(p.recycle.starMax, 3)));
+      p.recycle.itemIds = [...new Set(array(p.recycle.itemIds).map(integer).filter((id) => id > 0))];
+      p.recycle.keepPerItem = Math.max(0, Math.min(9999, integer(p.recycle.keepPerItem, 0)));
+      p.recycle.maxPerGroup = Math.max(1, Math.min(1000, integer(p.recycle.maxPerGroup, 100)));
       p.pets.keepMinAverage = Math.max(0, Math.min(200, num(p.pets.keepMinAverage)));
       if (!['off', '普通', '优秀', '杰出'].includes(p.pets.releaseQuality))
         p.pets.releaseQuality = DEFAULTS.pets.releaseQuality;
@@ -820,19 +847,53 @@
       const quality = stats(e?.appraisalStats);
       return num(quality.extScore) > 1500 && num(quality.intScore) > 1500;
     }
+    const entityId = (x) => x?.exactId ?? x?.id;
     const isQinwu = eq => {
       const id = equipmentTemplateId(eq);
       return id >= 661001 && id <= 661006;
     };
-    const isExtractionCharm = id => id >= 66000 && id <= 66045;
-    function specialEquipment(eq) {
-      if (!eq) return '';
-      const id = equipmentTemplateId(eq);
-      if (isQinwu(eq)) return '秦武装备';
-      if (id >= 662001 && id <= 662013) return '神器';
+    const isSpirit = eq => !!(eq && (eq.spirit || num(eq.quality, eq.equipTmpl?.qualityBase) === 6));
+    const sectOfEffect = (tid) => (tid >= 660001 && tid <= 660045 ? Math.floor((tid - 660001) / 5) + 1 : 0);
+    const isAssignedSectEffect = (eq) => {
+      if (!eq) return false;
       const meta = parse(eq.affixData, null);
-      if (eq.sectEffect || meta?.sectEffectId) return '门派特效装备';
-      if (eq.sectEffectExtracted || meta?.sectEffectExtracted) return '已萃取装备';
+      return meta?.sectEffectId != null || eq.sectEffect?.origin === 'assigned';
+    };
+    const nativeSectEffectId = (eq) => {
+      if (!eq || isAssignedSectEffect(eq)) return 0;
+      const meta = parse(eq.affixData, null);
+      if (eq.sectEffectExtracted || meta?.sectEffectExtracted) return 0;
+      const explicit = num(eq.sectEffect?.sourceTmplId ?? eq.sectEffect?.effectId);
+      if (explicit > 0) return explicit;
+      const tid = equipmentTemplateId(eq);
+      if (eq.sectEffect) return tid;
+      return tid >= 660001 && tid <= 660045 && eq.sectEffect !== null ? tid : 0;
+    };
+    function nativeSectEffectReason(eq, s, p) {
+      const mode = p.sell.keepSectEffect;
+      if (mode === 'off') return '';
+      const effectId = nativeSectEffectId(eq);
+      if (!(effectId > 0)) return '';
+      if (mode === 'all') return '门派特效装备';
+      const effectSect = sectOfEffect(effectId), roleSect = num(s.role?.sect);
+      return roleSect === 0 || effectSect === roleSect ? '本门派特效装备' : '';
+    }
+    const eqKey = (x) => String(entityId(x));
+    const isExtractionCharm = id => id >= 66000 && id <= 66045;
+    function isArtifactEquipment(eq, s) {
+      if (!eq) return false;
+      const id = equipmentTemplateId(eq);
+      if (id >= 662001 && id <= 662013) return true;
+      if (num(eq.habaExperience) > 0) return true;
+      if (num(template(eq).slotType) === 1 && equipQuality(eq) >= 5) return true;
+      return array(s?.artifactSkills).some((a) => num(a.weaponId) === id);
+    }
+    function specialEquipment(eq, s) {
+      if (!eq) return '';
+      if (isQinwu(eq)) return '秦武装备';
+      if (isArtifactEquipment(eq, s)) return '神器';
+      if (isSpirit(eq)) return '灵装';
+      if (isAssignedSectEffect(eq)) return '已赋予门派特效';
       return '';
     }
     function artifactSource(eq) {
@@ -842,29 +903,27 @@
     // Never offered for smelting: an artifact weapon (listed in the game's artifact skills, or red quality),
     // a set weapon, and a crafted weapon (made by a player, or by the autopilot itself).
     function smeltProtected(e, s, ledger) {
-      const special = specialEquipment(e);
+      const special = specialEquipment(e, s);
       if (special) return special;
       const id = num(e?.tmplId || template(e).id);
       if (array(s?.artifactSkills).some((a) => num(a.weaponId) === id) || equipQuality(e) >= 5) return '神器';
       if (setTemplateIds(s || {}).has(id)) return '套装武器';
-      if (e?.crafterName || num(e?.creatorId) > 0 || array(ledger?.keptEquipIds).includes(num(e?.id))) return '打造武器';
+      if (e?.crafterName || num(e?.creatorId) > 0 || array(ledger?.keptEquipIds).some((kept) => String(kept) === eqKey(e))) return '打造武器';
       return '';
     }
     function autoLockReason(eq, s, prefs, ledger, profileItems) {
       const lock = prefs?.lock;
       if (!lock?.enabled || !eq) return '';
-      const id = num(eq.id), templateId = num(eq.tmplId || template(eq).id);
+      const key = eqKey(eq), templateId = num(eq.tmplId || template(eq).id);
       if (lock.worn && eq.isEquipped) return '穿戴中';
-      if (lock.profiles && (profileItems ?? loadoutProtection(s)).has(id)) return '装备方案保存';
+      if (lock.profiles && (profileItems ?? loadoutProtection(s)).has(key)) return '装备方案保存';
       if (lock.sets && setTemplateIds(s).has(templateId)) return '套装部件';
       if (lock.invested && (num(eq.enhanceLevel) > 0 || slots(eq).some((gemId) => gemId > 0) || eq.inscribed))
         return '强化、镶嵌宝石或刻铭';
-      const special = lock.invested && specialEquipment(eq);
+      const special = lock.invested && specialEquipment(eq, s);
       if (special) return special;
-      const artifact = num(eq.habaExperience) > 0 ||
-        array(s?.artifactSkills).some((a) => num(a.weaponId) === templateId) ||
-        num(template(eq).slotType) === 1 && equipQuality(eq) >= 5;
-      if (lock.crafted && (eq.crafterName || num(eq.creatorId) > 0 || array(ledger?.keptEquipIds).includes(id) || artifact))
+      const artifact = isArtifactEquipment(eq, s);
+      if (lock.crafted && (eq.crafterName || num(eq.creatorId) > 0 || array(ledger?.keptEquipIds).some((kept) => String(kept) === key) || artifact))
         return '打造的装备和神器';
       const minQuality = lock.minQuality;
       if (minQuality !== 'off' && num(minQuality) > 0 && equipQuality(eq) >= num(minQuality))
@@ -872,7 +931,7 @@
       return '';
     }
     function autoLockedByScript(eq, s) {
-      return !!eq && array(s?.autoLockedIds).some(id => num(id) === num(eq.id));
+      return !!eq && array(s?.autoLockedIds).some((id) => String(id) === eqKey(eq));
     }
     // Worn gear the scoring may take off: unlocked, or locked by the script itself.
     function wornReplaceable(eq, s) {
@@ -880,10 +939,10 @@
     }
     function equipMoveItems(a, s) {
       const equipments = array(s?.equipments);
-      const candidate = equipments.find(e => num(e.id) === num(a.payload?.roleEquipId));
+      const candidate = equipments.find((e) => eqKey(e) === String(a.payload?.roleEquipId));
       if (!candidate || candidate.isEquipped) return { candidate };
       const slot = num(template(candidate).slotType);
-      const outgoing = a.unequipFirst != null ? equipments.find(e => num(e.id) === num(a.unequipFirst)) :
+      const outgoing = a.unequipFirst != null ? equipments.find((e) => eqKey(e) === String(a.unequipFirst)) :
         slotCapacity(slot) === 1 ? wornOfSlot(equipments, slot)[0] : null;
       return { candidate, outgoing };
     }
@@ -893,35 +952,35 @@
         const { candidate, outgoing } = equipMoveItems(a, s);
         targets = [outgoing, candidate];
       } else if (a?.type === 'WAREHOUSE_DEPOSIT' && a.payload?.roleEquipId != null) {
-        targets = array(s?.equipments).filter(e => num(e.id) === num(a.payload.roleEquipId));
+        targets = array(s?.equipments).filter((e) => eqKey(e) === String(a.payload.roleEquipId));
       }
-      return [...new Set(targets.filter(eq => eq?.isLocked && autoLockedByScript(eq, s)).map(eq => num(eq.id)))];
+      return [...new Set(targets.filter((eq) => eq?.isLocked && autoLockedByScript(eq, s)).map(entityId))];
     }
     function autoLockPendingCount(s, prefs) {
-      const p = config(prefs), pendingMoves = new Set(array(s?.autoLockMoveIds).map((value) => num(value))),
-        clearIds = new Set(array(s?.autoLockClearIds).map((value) => num(value)));
+      const p = config(prefs), pendingMoves = new Set(array(s?.autoLockMoveIds).map(String)),
+        clearIds = new Set(array(s?.autoLockClearIds).map(String));
       if (!p.lock.enabled || s?.autoLockClearRequested) return 0;
-      return array(s?.equipments).filter((eq) => !eq.isLocked && !pendingMoves.has(num(eq.id)) &&
-        !clearIds.has(num(eq.id)) && !!autoLockReason(eq, s, p, s.ledger)).length;
+      return array(s?.equipments).filter((eq) => !eq.isLocked && !pendingMoves.has(eqKey(eq)) &&
+        !clearIds.has(eqKey(eq)) && !!autoLockReason(eq, s, p, s.ledger)).length;
     }
     function autoLockPlan(s, prefs, ledger) {
-      const p = config(prefs), remembered = new Set(array(s.autoLockedIds).map((value) => num(value))),
-        clearIds = new Set(array(s.autoLockClearIds).map((value) => num(value))),
-        pendingMoves = new Set(array(s.autoLockMoveIds).map((value) => num(value))), equipped = array(s.equipments);
+      const p = config(prefs), remembered = new Set(array(s.autoLockedIds).map(String)),
+        clearIds = new Set(array(s.autoLockClearIds).map(String)),
+        pendingMoves = new Set(array(s.autoLockMoveIds).map(String)), equipped = array(s.equipments);
       const request = (eq, locked, reason, options = {}) => action('SET_EQUIPMENT_LOCK',
-        { roleEquipId: num(eq.id), locked }, locked ? `锁定「${template(eq).name || eq.id}」（${reason}）`
-          : `解除脚本锁定「${template(eq).name || eq.id}」${reason}`, 'lock',
+        { roleEquipId: entityId(eq), locked }, locked ? `锁定「${template(eq).name || entityId(eq)}」（${reason}）`
+          : `解除脚本锁定「${template(eq).name || entityId(eq)}」${reason}`, 'lock',
         { inBattle: true, autoLock: true, ...options });
       if (s.autoLockClearRequested) {
-        const eq = equipped.find((item) => clearIds.has(num(item.id)) && item.isLocked);
+        const eq = equipped.find((item) => clearIds.has(eqKey(item)) && item.isLocked);
         return eq ? request(eq, false, '', { autoLockClear: true }) : null;
       }
       if (!p.lock.enabled) return null;
-      const stale = equipped.find((eq) => remembered.has(num(eq.id)) && eq.isLocked &&
-        !pendingMoves.has(num(eq.id)) && !autoLockReason(eq, s, p, ledger));
+      const stale = equipped.find((eq) => remembered.has(eqKey(eq)) && eq.isLocked &&
+        !pendingMoves.has(eqKey(eq)) && !autoLockReason(eq, s, p, ledger));
       if (stale) return request(stale, false, '（不再符合锁定条件）', { autoLockStale: true });
-      const target = equipped.find((eq) => !eq.isLocked && !pendingMoves.has(num(eq.id)) &&
-        !clearIds.has(num(eq.id)) && !!autoLockReason(eq, s, p, ledger));
+      const target = equipped.find((eq) => !eq.isLocked && !pendingMoves.has(eqKey(eq)) &&
+        !clearIds.has(eqKey(eq)) && !!autoLockReason(eq, s, p, ledger));
       if (!target) return null;
       return request(target, true, autoLockReason(target, s, p, ledger));
     }
@@ -939,15 +998,15 @@
     function loadoutProtection(s) {
       const reasons = new Map(), profile = s.gearProfile;
       for (const name of PROFILE_IDS)
-        for (const id of array(profile?.loadouts?.[name])) reasons.set(num(id), longLabel(name) + '的装备');
-      for (const id of array(profile?.pending)) reasons.set(num(id), longLabel(profile.worn) + '的装备');
+        for (const id of array(profile?.loadouts?.[name])) reasons.set(String(id), longLabel(name) + '的装备');
+      for (const id of array(profile?.pending)) reasons.set(String(id), longLabel(profile.worn) + '的装备');
       return reasons;
     }
     function filterUnsavedGear(items, protectedIds, idOf) {
       if (!protectedIds.size) return items;
       return items.filter((item) => {
         const id = idOf(item);
-        return id == null || !protectedIds.has(num(id));
+        return id == null || !protectedIds.has(String(id));
       });
     }
     function profileItemRefusal(a, s) {
@@ -961,14 +1020,15 @@
         ids = array(payload.assets).filter((asset) => asset?.kind === 'EQUIP').map((asset) => asset.id);
       if (!ids?.length) return '';
       const protectedIds = loadoutProtection(s);
-      return ids.some((id) => protectedIds.has(num(id))) ? '方案装备已保留' : '';
+      return ids.some((id) => protectedIds.has(String(id))) ? '方案装备已保留' : '';
     }
     function sellPlanFrom(s, prefs, ledger, now, onLocked) {
       const p = config(prefs), sell = [], keep = [],
         scores = new Map(),
         provisional = p.gear.scoring === 'combat' && combatWeights(s, p) === null,
         setIds = setTemplateIds(s), backups = new Set(),
-        protectedGear = new Set([...gearRejected(s.gearRejected, now).map((e) => e.id), s.gearCheck?.oldItemId]);
+        protectedGear = new Set([...gearRejected(s.gearRejected, now).map((e) => String(e.id)), ...(s.gearCheck?.oldItemId != null ? [String(s.gearCheck.oldItemId)] : [])]);
+      const keptIds = new Set(array(ledger?.keptEquipIds).map(String));
       const protection = loadoutProtection(s), reserve = new Map();
       const available = ASSAULT_IDS.filter((id) => assaultAvailable(s, p, id));
       if (available.length) {
@@ -987,15 +1047,16 @@
               if (!best.has(slot) || value > best.get(slot).value) best.set(slot, { e, value });
             }
             for (const [slot, { e, value }] of best) {
-              if (p.sell.keepBestBackup && !reserve.has(num(e.id)))
-                reserve.set(num(e.id), '该部位' + (name === 'farm' ? '' : profileLabel(name)) + '最佳备用');
-              if (name === (s.gearProfile?.worn || 'farm') || reserve.has(num(e.id))) continue;
+              const key = eqKey(e);
+              if (p.sell.keepBestBackup && !reserve.has(key))
+                reserve.set(key, '该部位' + (name === 'farm' ? '' : profileLabel(name)) + '最佳备用');
+              if (name === (s.gearProfile?.worn || 'farm') || reserve.has(key)) continue;
               // Better than the weakest of a full ring or amulet pair, or than nothing in a free slot.
               const listed = owned.filter((v) => num(template(v).slotType) === slot &&
-                array(s.gearProfile?.loadouts?.[name]).includes(num(v.id)));
+                array(s.gearProfile?.loadouts?.[name]).some((lid) => String(lid) === eqKey(v)));
               const baseline = listed.length ? listed : owned.filter((v) => v.isEquipped && num(template(v).slotType) === slot);
               const floor = baseline.length < slotCapacity(slot) ? 0 : Math.min(...baseline.map(score));
-              if (value > floor) reserve.set(num(e.id), longLabel(name) + '更优');
+              if (value > floor) reserve.set(key, longLabel(name) + '更优');
             }
           });
         }
@@ -1005,13 +1066,13 @@
             .filter((e) => !e.isEquipped && num(template(e).slotType) === slot)
             .map((e) => { scores.set(e, equipmentScore(e, s, p)); return e; })
             .sort((a, b) => scores.get(b) - scores.get(a))[0];
-          if (best) backups.add(num(best.id));
+          if (best) backups.add(eqKey(best));
         }
       for (const eq of array(s.equipments)) {
         if (eq.isEquipped) continue;
-        const t = eq.equipTmpl, id = num(eq.id), tid = num(eq.tmplId || t?.id);
+        const t = eq.equipTmpl, id = eqKey(eq), tid = num(eq.tmplId || t?.id);
         // The first matching protection explains why this bag item cannot be sold.
-        const reasonWithoutLock = specialEquipment(eq) || autoLockReason(eq, s, p, ledger, protection) || protection.get(id) || reserve.get(id) || (provisional ? '实战评分还没有数据，暂不出售'
+        const reasonWithoutLock = specialEquipment(eq, s) || nativeSectEffectReason(eq, s, p) || autoLockReason(eq, s, p, ledger, protection) || protection.get(id) || reserve.get(id) || (provisional ? '实战评分还没有数据，暂不出售'
           : protectedGear.has(id) ? '换装核对中或在换回名单'
           : eq.hiddenWeapon || num(t?.slotType) === 12 ? '暗器'
           : p.warehouse.enabled && warehouseEligible(eq, p, setIds, true) ? '符合存仓条件'
@@ -1020,13 +1081,13 @@
           : num(eq.starLevel) !== 0 ? '有星级'
           : eq.isAppraisal && p.sell.keepAppraised ? '已鉴定'
           : eq.isAppraisal && doublePerfect(eq) ? '双完美武器'
-          : slots(eq).some((id) => id > 0) ? '镶了宝石'
+          : slots(eq).some((gid) => gid > 0) ? '镶了宝石'
           : !t || num(t.price) <= 0 ? '商店不收'
           : p.sell.keepFuture && num(t.reqLevel) > num(s.role?.level) ? '还没到穿戴等级'
           : p.sell.keepSets && setIds.has(tid) ? '套装'
           : p.sell.keepTemplateIds.map(num).includes(tid) ? '在永不出售名单'
           : backups.has(id) ? '该部位最佳备用'
-          : p.sell.keepCrafted && array(ledger?.keptEquipIds).includes(id) ? '托管新打造'
+          : p.sell.keepCrafted && keptIds.has(id) ? '托管新打造'
           : '');
         if (eq.isLocked && !reasonWithoutLock) reportLockedEquipment(onLocked, eq, '不出售');
         const reason = eq.isLocked ? '已上锁，不出售' : reasonWithoutLock;
@@ -1110,6 +1171,8 @@
       if (out.critRate > FEIHUANG_CRIT_CAP && equipmentTemplateId(eq) === FEIHUANG_ID) out.critRate = FEIHUANG_CRIT_CAP;
       for (const [k, n] of Object.entries(qinwuStats(eq) || parse(eq?.extraStats || t.extraStats, {}) || {}))
         if (Number.isFinite(Number(n))) addStats(out, { [camel(k)]: itemStat(num(n) * (1 + bloodJadeLevel(eq, k) / 10)) });
+      for (const line of array(eq?.spirit?.lines))
+        if (line?.key && Number.isFinite(Number(line.value))) addStats(out, { [camel(line.key)]: num(line.value) });
       const qual = stats(eq?.appraisalStats);
       if (eq?.isAppraisal && [1, 12].includes(num(t.slotType)) && num(t.reqLevel) >= 50) {
         out.extAtk = (out.extAtk || 0) + itemStat(((base.extAtk || 0) * (qual.extScore || 0)) / 10000);
@@ -1165,7 +1228,7 @@
       const t = template(eq);
       return [eq?.id, eq?.tmplId, t.id, t.slotType, t.reqLevel, t.baseStats, t.extraStats,
         eq?.enhanceLevel, eq?.gemSlots, eq?.isAppraisal, eq?.appraisalStats, eq?.extraStats,
-        eq?.qinwu, eq?.affixData, eq?.artifactSkillSource, eq?.quality, t.qualityBase, !!eq?.inscribed, eq?.bloodJade,
+        eq?.qinwu, eq?.affixData, eq?.artifactSkillSource, eq?.spirit, eq?.quality, t.qualityBase, !!eq?.inscribed, eq?.bloodJade,
         slots(eq).filter((id) => id > 0).map((id) => {
           const gem = gemOf(eq, state.gemInfos, id);
           return [id, gem?.id, gem?.subType, gem?.value, copyScoringInput(gem?.gemAttributes)];
@@ -2020,13 +2083,16 @@
     }
     const drillRange = (item) => itemRange(item, '装备');
     const materialId = (bag) => num(bag?.itemId ?? bag?.itemTmpl?.id);
+    const validInstanceId = (x) => {
+      const raw = entityId(x);
+      return typeof raw === 'string' ? /^\d+$/.test(raw) && raw !== '0' : Number.isSafeInteger(num(raw)) && num(raw) > 0;
+    };
     function bagUsable(s, bag, quantity = 1, checkLevel = true) {
       const t = bag?.itemTmpl,
         id = materialId(bag);
       return (
         !!t &&
-        Number.isSafeInteger(num(bag.id)) &&
-        num(bag.id) > 0 &&
+        validInstanceId(bag) &&
         id > 0 &&
         Number.isSafeInteger(id) &&
         (!t.id || num(t.id) === id) &&
@@ -2181,12 +2247,12 @@
     }
     function equipmentLockRefusal(a, s, prefs, ledger) {
       const p = config(prefs), payload = a.payload || {},
-        bagEquipment = (id) => array(s.equipments).find((e) => String(e.id) === String(id)),
-        storedEquipment = (id) => array(s.warehouseEquips).find((e) => String(e.id) === String(id)),
+        bagEquipment = (id) => array(s.equipments).find((e) => String(entityId(e)) === String(id)),
+        storedEquipment = (id) => array(s.warehouseEquips).find((e) => String(entityId(e)) === String(id)),
         reasons = [];
       const add = (eq, reason, { allowAutoMove = false, protectAuto = false } = {}) => {
         if (!eq) return;
-        const special = ['SHOP_SELL', 'SHOP_SELL_BATCH', 'MARKET_COMMAND'].includes(a.type) && specialEquipment(eq);
+        const special = ['SHOP_SELL', 'SHOP_SELL_BATCH', 'MARKET_COMMAND'].includes(a.type) && specialEquipment(eq, s);
         if (special) {
           reasons.push(special + '，' + reason);
           return;
@@ -2222,8 +2288,8 @@
       const fail = (reason) => ({ ok: false, reason }),
         ok = { ok: true, reason: '' },
         payload = a.payload || {},
-        byId = (id) => array(s.bagItems).find((b) => num(b.id) === num(id));
-      const equipment = (id) => array(s.equipments).find((e) => num(e.id) === num(id));
+        byId = (id) => array(s.bagItems).find((b) => eqKey(b) === String(id));
+      const equipment = (id) => array(s.equipments).find((e) => eqKey(e) === String(id));
       const lockRefusal = equipmentLockRefusal(a, s, prefs, ledger);
       if (lockRefusal) return lockRefusal;
       const profileRefusal = profileItemRefusal(a, s);
@@ -2234,7 +2300,7 @@
           if (!Array.isArray(ids) || ids.length < 2 || ids.length > 5)
             return fail('合成需2至5颗相同宝石');
           const amounts = new Map();
-          for (const id of ids) amounts.set(num(id), (amounts.get(num(id)) || 0) + 1);
+          for (const id of ids) amounts.set(String(id), (amounts.get(String(id)) || 0) + 1);
           const bags = [...amounts].map(([id, count]) => ({ bag: byId(id), count }));
           if (bags.some(({ bag, count }) => !gemSynthUsable(bag, s) || !bagUsable(s, bag, count)))
             return fail('合成宝石不存在、等级不可用或数量不足');
@@ -2274,7 +2340,7 @@
           level = num(template(eq).reqLevel);
         if (
           !eq ||
-          !Number.isSafeInteger(num(eq.id)) ||
+          !validInstanceId(eq) ||
           !holes ||
           level <= 0 ||
           !Number.isInteger(level)
@@ -2337,8 +2403,8 @@
       if (a.type === 'SHOP_SELL_BATCH' || (a.type === 'SHOP_SELL' && payload.bagItemId == null)) {
         const ids = a.type === 'SHOP_SELL_BATCH' ? payload.roleEquipIds : [payload.roleEquipId];
         return Array.isArray(ids) && ids.length > 0 && ids.length <= 20 &&
-          new Set(ids.map(num)).size === ids.length && ids.every(id => array(s.equipments).some(e =>
-            num(e.id) === num(id) && !e.isEquipped && e.equipTmpl && !specialEquipment(e) &&
+          new Set(ids.map(String)).size === ids.length && ids.every(id => array(s.equipments).some(e =>
+            String(entityId(e)) === String(id) && !e.isEquipped && e.equipTmpl && !specialEquipment(e, s) &&
             (!e.isAppraisal || (prefs.sell.keepAppraised === false && !doublePerfect(e)))))
           ? ok : fail('装备状态已变化，不再符合出售条件');
       }
@@ -2503,7 +2569,8 @@
     const gearChange = (a) => a.family === 'gear' && ['EQUIP_ITEM', 'WAREHOUSE_WITHDRAW'].includes(a.type);
     function profileWearAction(s, eq, inBag, profile, outgoing) {
       const off = inBag ? takeOffFirst(s, eq, outgoing?.id) : {};
-      return action(inBag ? 'EQUIP_ITEM' : 'WAREHOUSE_WITHDRAW', { roleEquipId: num(eq.id) },
+      return action(inBag ? 'EQUIP_ITEM' : 'WAREHOUSE_WITHDRAW',
+        inBag ? { roleEquipId: entityId(eq) } : { roleEquipId: entityId(eq), warehouseDelta: true },
         longLabel(profile) + '：' + (inBag ? '穿戴' : '取出') + '「' + template(eq).name + '」' +
           (off.unequipName ? '（换下「' + off.unequipName + '」）' : ''),
         'gear', { inBattle: true, profileSwitch: profile, ...off });
@@ -2849,11 +2916,12 @@
     }
     function gearRejected(entries, now) {
       const seen = new Set();
-      return array(entries).filter((e) => e && Number.isSafeInteger(e.id) && e.id > 0 &&
+      return array(entries).filter((e) => e && validInstanceId(e) &&
         typeof e.name === 'string' && Number.isFinite(e.at) && now - e.at <= 30 * 86400000)
         .sort((a, b) => b.at - a.at).filter((e) => {
-          if (seen.has(e.id)) return false;
-          seen.add(e.id);
+          const key = eqKey(e);
+          if (seen.has(key)) return false;
+          seen.add(key);
           return true;
         }).slice(0, 200);
     }
@@ -3359,6 +3427,7 @@
         petHatched: [],
         petClaimed: [],
         keptEquipIds: [],
+        recycle: { usedByGroup: {} },
       };
     }
     function normalizeLedger(value, day) {
@@ -3379,6 +3448,12 @@
       out.exp = Math.max(out.exp, out.levelExp + out.skillExp + num(out.smeltExp) + out.unclassifiedExp);
       out.ops = out.ops || {};
       out.activities = { zl: 0, camp: 0, bear: 0, ...out.activities };
+      const recycleUsed = out.recycle?.usedByGroup && typeof out.recycle.usedByGroup === 'object' ? out.recycle.usedByGroup : {};
+      out.recycle = {
+        usedByGroup: Object.fromEntries(
+          Object.entries(recycleUsed).map(([k, v]) => [k, Math.max(0, integer(v))]),
+        ),
+      };
       out.arena = { attempts: 0, lost: [], ...out.arena };
       out.petHatched = array(out.petHatched);
       out.petClaimed = array(out.petClaimed);
@@ -3607,7 +3682,7 @@
       const now = Number.isFinite(Number(options.now)) ? Number(options.now) : Date.now();
       if (s.warehouseSuppressed?.get(actionKey) > now || s.warehouseSuppressed?.get(key) > now) return null;
       const blockedReason = withdrawalBagFull(s, item, itemId, count) ? '\u80cc\u5305\u5df2\u6ee1' : '';
-      const a = action('WAREHOUSE_WITHDRAW', { warehouseItemId: item.id, count },
+      const a = action('WAREHOUSE_WITHDRAW', { warehouseItemId: entityId(item), count, warehouseDelta: true },
         options.label || '\u4ece\u4ed3\u5e93\u53d6\u51fa\u300c' + (item.itemTmpl?.name || String(itemId)) + '\u300d\u00d7' + count,
         options.family || 'warehouse', { inBattle: true, warehouseMove: true });
       a.key = key;
@@ -3990,7 +4065,7 @@
       const [item] = sortDepositPlan(bagItems, s.warehouseItems, bag => warehouseKeepsItem(s, p, rules, bag));
       if (!item) return null;
       const { bagItemId, count, name } = item;
-      const a = action('WAREHOUSE_DEPOSIT', { bagItemId, count }, '存入仓库「' + name + '」×' + count,
+      const a = action('WAREHOUSE_DEPOSIT', { bagItemId, count, warehouseDelta: true }, '存入仓库「' + name + '」×' + count,
         'warehouse', { inBattle: true, warehouseMove: true });
       a.key = WAREHOUSE_ITEM_DEPOSIT_KEY;
       return a;
@@ -4038,7 +4113,7 @@
       for (const item of items) {
         const key = 'WAREHOUSE_DEPOSIT:materials:' + item.id;
         if (s.warehouseSuppressed?.get(key) > now) continue;
-        const count = integer(item.count), payload = { bagItemId: item.id, count };
+        const count = integer(item.count), payload = { bagItemId: entityId(item), count, warehouseDelta: true };
         const stackLimit = num(item.itemTmpl?.maxStack, num(item.maxStack));
         const canStack = stackLimit > 0 && stored.some(b => materialId(b) === materialId(item) &&
           !!b.isBound === !!item.isBound && num(b.count) + count <= stackLimit);
@@ -4069,6 +4144,228 @@
       const arena = prefs?.arena;
       return !!(arena && arena.enabled && arena.challenge && arena.rushMinutes > 0 &&
         left <= arena.rushMinutes * 60000);
+    }
+    const RECYCLE_TOWN_ID = 4;
+    const isWanling = (b) => {
+      const id = materialId(b);
+      return (id >= 5273 && id <= 5277) || String(b?.itemTmpl?.name || '').startsWith('万灵石');
+    };
+    function recycleTalismanNeed(s, level) {
+      const sectionId = 5031 + level;
+      const req = level === 1 ? 5 : 6;
+      let total = 0;
+      for (const b of [...array(s?.bagItems), ...array(s?.warehouseItems)]) {
+        if (materialId(b) !== sectionId) continue;
+        const count = Math.max(0, integer(b.count));
+        if (!count) continue;
+        const progress = Math.max(0, Math.min(req, integer(stats(b.extraData).repairs, 0)));
+        total += Math.max(0, req - progress) + (count > 1 ? req * (count - 1) : 0);
+      }
+      return total;
+    }
+    function recycleBagSignature(s) {
+      return JSON.stringify([
+        array(s?.bagItems).map((b) => [String(entityId(b)), materialId(b), integer(b.count), !!b.isBound]),
+        array(s?.equipments).filter((e) => !e.isEquipped && num(e.starLevel) >= 1 && num(e.starLevel) <= 5)
+          .map((e) => [String(entityId(e)), num(e.starLevel), !!e.isLocked, num(e.enhanceLevel)]),
+      ]);
+    }
+    function recycleDoneKey(bagSig, p) {
+      return JSON.stringify([bagSig, p?.recycle || {}]);
+    }
+    const isDedicatedRecycleItem = (b) => {
+      const id = materialId(b);
+      if (isWanling(b)) return true;
+      if (id >= 5038 && id <= 5043) return true;
+      if (num(b?.itemTmpl?.gemLevel) >= 1) return true;
+      if (String(b?.itemTmpl?.name || '').includes('冥')) return true;
+      return false;
+    };
+    function recycleBestBackups(s, p) {
+      const backups = new Set();
+      withScoringPass(s, () => {
+        for (let slot = 1; slot <= 11; slot++) {
+          const best = array(s.equipments)
+            .filter((e) => !e.isEquipped && num(template(e).slotType) === slot)
+            .map((e) => ({ e, value: equipmentScore(e, s, p) }))
+            .sort((a, b) => b.value - a.value)[0];
+          if (best) backups.add(eqKey(best.e));
+        }
+      });
+      return backups;
+    }
+    function recycleEligibleBagItems(s, p, ledger, now = Date.now()) {
+      const cfg = p.recycle;
+      if (!cfg?.enabled) return [];
+      const out = [];
+      const claimedKeys = new Set();
+      const customIds = new Set(array(cfg.itemIds).map(integer).filter((id) => id > 0));
+      const allBag = array(s.bagItems).filter((b) => b && entityId(b) != null && integer(b.count) > 0);
+      const allWh = array(s.warehouseItems).filter((b) => b && integer(b.count) > 0);
+      const dedicatedIds = new Set([...allBag, ...allWh].filter(isDedicatedRecycleItem).map(materialId));
+      const totalHeldById = (id) =>
+        [...allBag, ...allWh].filter((b) => materialId(b) === id).reduce((sum, b) => sum + integer(b.count), 0);
+      const pushWithExcess = (id, keepTotal, category) => {
+        let excess = Math.max(0, totalHeldById(id) - keepTotal);
+        if (excess <= 0) return;
+        const stacks = allBag.filter((b) => materialId(b) === id && !claimedKeys.has('bag' + eqKey(b)))
+          .sort((a, b) => Number(!!b.isBound) - Number(!!a.isBound));
+        for (const b of stacks) {
+          if (excess <= 0) break;
+          const take = Math.min(integer(b.count), excess);
+          if (take <= 0) continue;
+          const key = 'bag' + eqKey(b);
+          claimedKeys.add(key);
+          out.push({ key, category, itemId: id, group: 'item' + id, count: take, bound: !!b.isBound, stars: 0, name: b.itemTmpl?.name || String(id) });
+          excess -= take;
+        }
+      };
+
+      if (cfg.wanling) {
+        for (const b of allBag) {
+          if (!isWanling(b)) continue;
+          const id = materialId(b), key = 'bag' + eqKey(b);
+          if (claimedKeys.has(key)) continue;
+          claimedKeys.add(key);
+          out.push({ key, category: '材料', itemId: id, group: 'item' + id, count: integer(b.count), bound: !!b.isBound, stars: 0, name: b.itemTmpl?.name || '万灵石' });
+        }
+      }
+      if (cfg.talisman) {
+        const maxLv = num(cfg.talismanMaxLevel) >= 2 ? 2 : 1;
+        for (let lv = 1; lv <= maxLv; lv++) {
+          const id = 5037 + lv;
+          pushWithExcess(id, Math.max(0, integer(cfg.talismanKeep)) + recycleTalismanNeed(s, lv), '材料');
+        }
+      }
+      if (cfg.gems) {
+        const maxGemLv = Math.max(1, Math.min(3, integer(cfg.gemMaxLevel, 1)));
+        for (const b of allBag) {
+          const gemLv = num(b.itemTmpl?.gemLevel);
+          if (!(gemLv >= 1 && gemLv <= maxGemLv)) continue;
+          const name = String(b.itemTmpl?.name || '');
+          if (cfg.gemKeepPure && name.includes('纯净')) continue;
+          if (name.includes('冥')) continue;
+          const id = materialId(b), key = 'bag' + eqKey(b);
+          if (claimedKeys.has(key)) continue;
+          claimedKeys.add(key);
+          out.push({ key, category: '宝石', itemId: id, group: 'item' + id, count: integer(b.count), bound: !!b.isBound, stars: 0, name: name || String(id) });
+        }
+      }
+      // Dedicated categories (万灵石, 新莽神符, 宝石/冥石) are exclusive: custom itemIds must never bypass them.
+      for (const id of customIds) {
+        if (isExtractionCharm(id) || dedicatedIds.has(id) || (id >= 5038 && id <= 5043) || (id >= 5273 && id <= 5277)) continue;
+        pushWithExcess(id, Math.max(0, integer(cfg.keepPerItem)), '材料');
+      }
+      if (cfg.starEquip) {
+        const starMax = Math.max(1, Math.min(5, integer(cfg.starMax, 3)));
+        const candidates = array(s.equipments).filter((eq) => {
+          const stars = num(eq?.starLevel);
+          return eq && !eq.isEquipped && !eq.isLocked && eq.equipTmpl && stars >= 1 && stars <= starMax;
+        });
+        if (candidates.length) {
+          const protection = loadoutProtection(s);
+          const backups = recycleBestBackups(s, p);
+          const protectedGear = new Set([...gearRejected(s.gearRejected, now).map((e) => String(e.id)), ...(s.gearCheck?.oldItemId != null ? [String(s.gearCheck.oldItemId)] : [])]);
+          for (const eq of candidates) {
+            const idKey = eqKey(eq);
+            if (specialEquipment(eq, s)) continue;
+            if (autoLockReason(eq, s, p, ledger, protection)) continue;
+            if (protection.has(idKey) || protectedGear.has(idKey) || backups.has(idKey)) continue;
+            if (eq.hiddenWeapon || num(eq.equipTmpl?.slotType) === 12) continue;
+            if (num(eq.enhanceLevel) !== 0 || slots(eq).some((gid) => gid > 0) || eq.inscribed) continue;
+            if (eq.isAppraisal && doublePerfect(eq)) continue;
+            const key = 'equip' + idKey;
+            if (claimedKeys.has(key)) continue;
+            claimedKeys.add(key);
+            out.push({ key, category: '装备', itemId: 0, group: '', count: 1, bound: !!eq.isBound, stars: num(eq.starLevel), name: template(eq).name || idKey });
+          }
+        }
+      }
+      out.sort((a, b) => Number(!!b.bound) - Number(!!a.bound));
+      return out;
+    }
+    function sameRecycleItems(a, b) {
+      if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+      return a.every((x, i) => x.key === b[i].key && integer(x.count) === integer(b[i].count));
+    }
+    function recycleMatchedItems(rows, eligible, usedLedger, maxPerGroup, zeroKeys) {
+      const allowedByKey = new Map(eligible.map((c) => [c.key, c.count]));
+      const sorted = [...array(rows)].sort((a, b) => Number(!!b.bound) - Number(!!a.bound));
+      const batchUsed = new Map();
+      const items = [];
+      const rowByKey = new Map();
+      for (const row of sorted) {
+        rowByKey.set(row.key, row);
+        if (row.blocked || num(row.stars) >= 6 || !allowedByKey.has(row.key)) continue;
+        if (Object.hasOwn(zeroKeys, row.key)) continue;
+        const group = row.group || '';
+        const usedSoFar = group ? Math.max(num(row.used), num(usedLedger[group])) + (batchUsed.get(group) || 0) : 0;
+        const remainingGroup = group ? Math.max(0, maxPerGroup - usedSoFar) : integer(row.count);
+        const take = Math.min(integer(row.count), integer(allowedByKey.get(row.key)), remainingGroup);
+        if (take <= 0) continue;
+        items.push({ key: row.key, count: take });
+        allowedByKey.set(row.key, allowedByKey.get(row.key) - take);
+        if (group) batchUsed.set(group, (batchUsed.get(group) || 0) + take);
+      }
+      return { items, rowByKey };
+    }
+    function recyclePlans(s, p, ledger, now = Date.now()) {
+      const cfg = p.recycle;
+      if (!cfg?.enabled || arenaRush(p, now) || s.gearCheck) return [];
+      const cache = s.recycle || {};
+      if (num(cache.cooldownUntil) > now) return [];
+      const bagSig = recycleBagSignature(s);
+      const day = ledger?.day || '';
+      const doneKey = recycleDoneKey(bagSig, p);
+      if (cache.doneDay === day && cache.doneKey === doneKey) return [];
+      const usedLedger = ledger?.recycle?.usedByGroup || {};
+      const equipGroups = cache.equipGroups && typeof cache.equipGroups === 'object' ? cache.equipGroups : {};
+      const zeroKeys = cache.zeroYieldDay === day && cache.zeroYieldBagSig === bagSig && cache.zeroYieldKeys && typeof cache.zeroYieldKeys === 'object'
+        ? cache.zeroYieldKeys : {};
+      const maxPerGroup = Math.max(1, Math.min(1000, integer(cfg.maxPerGroup, 100)));
+      const eligible = recycleEligibleBagItems(s, p, ledger, now).filter((c) => {
+        if (Object.hasOwn(zeroKeys, c.key)) return false;
+        const group = c.group || equipGroups[c.key] || '';
+        if (!group) return true;
+        return num(usedLedger[group]) < maxPerGroup;
+      });
+      if (!eligible.length) return [];
+      const panelFresh = cache.day === day && Array.isArray(cache.rows) &&
+        now - num(cache.at) <= 60000 && cache.bagSig === bagSig;
+      if (!panelFresh) {
+        return [action('RECYCLE_COMMAND', { action: 'list' }, '查询顾惜物可回收物品', 'recycle', {
+          requiresTown: true, townId: RECYCLE_TOWN_ID, townName: '洛阳',
+          responseType: 'RECYCLE_RESPONSE', readOnly: true, recycleStep: 'list', recycleBagSig: bagSig,
+        })];
+      }
+      const { items, rowByKey } = recycleMatchedItems(cache.rows, eligible, usedLedger, maxPerGroup, zeroKeys);
+      if (!items.length) return [];
+      if (cache.quote && sameRecycleItems(cache.previewItems, items)) {
+        const lines = array(cache.quote.lines);
+        const good = lines.filter((line) => num(line.received) > 0 && num(rowByKey.get(line.key)?.stars) < 6);
+        if (!good.length) return [];
+        if (good.length < items.length) {
+          const filtered = good.map((line) => ({ key: line.key, count: integer(line.count) }));
+          return [action('RECYCLE_COMMAND', { action: 'preview', items: filtered },
+            '预览顾惜物回收（' + filtered.length + ' 项）', 'recycle', {
+              requiresTown: true, townId: RECYCLE_TOWN_ID, townName: '洛阳',
+              responseType: 'RECYCLE_RESPONSE', readOnly: true, recycleStep: 'preview', recycleBagSig: bagSig,
+            })];
+        }
+        const token = cache.quote.receipt?.token;
+        if (token) {
+          return [action('RECYCLE_COMMAND', { action: 'commit', items, token },
+            '确认顾惜物回收（' + items.length + ' 项）', 'recycle', {
+              requiresTown: true, townId: RECYCLE_TOWN_ID, townName: '洛阳',
+              responseType: 'RECYCLE_RESPONSE', recycleStep: 'commit', recycleBagSig: bagSig,
+            })];
+        }
+      }
+      return [action('RECYCLE_COMMAND', { action: 'preview', items },
+        '预览顾惜物回收（' + items.length + ' 项）', 'recycle', {
+          requiresTown: true, townId: RECYCLE_TOWN_ID, townName: '洛阳',
+          responseType: 'RECYCLE_RESPONSE', readOnly: true, recycleStep: 'preview', recycleBagSig: bagSig,
+        })];
     }
     // 苏州 limited event of 2026-12-03 (12-03 to 12-13 UTC+8): 棉布仙人 and 秘银仙人, MATERIAL_FAIR_COMMAND {kind, action}.
     // `state` reads anywhere, in battle too; 赐福 (drop rate doubled for 24 h, `limit` claims) and 赠礼 (once per account)
@@ -4119,7 +4416,7 @@
           add(
             action(
               batch ? 'SHOP_SELL_BATCH' : 'SHOP_SELL',
-              batch ? { roleEquipIds: items.map(e => num(e.id)) } : { roleEquipId: num(sellable[0].id), count: 1 },
+              batch ? { roleEquipIds: items.map(entityId) } : { roleEquipId: entityId(sellable[0]), count: 1 },
               '出售普通装备「' + sellable[0].equipTmpl.name + '」' + (batch && items.length > 1 ? '等 ' + items.length + ' 件' : ''),
               'sell',
               { inBattle: true, responseType: 'SHOP_SELL_RESPONSE' },
@@ -4137,7 +4434,7 @@
             add(
               action(
                 'SHOP_SELL',
-                { bagItemId: num(material.id), count: Math.min(integer(material.count), 99) },
+                { bagItemId: entityId(material), count: Math.min(integer(material.count), 99) },
                 '出售指定材料「' + material.itemTmpl.name + '」',
                 'sell',
                 { inBattle: true },
@@ -4201,8 +4498,8 @@
         return plans;
       }
       const protection = loadoutProtection(s), pending = array(s.gearProfile?.pending);
-      const rejected = new Set(materials ? gearRejected(s.gearRejected, now).map((e) => e.id) : []),
-        protectedGear = new Set([...rejected, s.gearCheck?.oldItemId, ...protection.keys()]);
+      const rejected = new Set(materials ? gearRejected(s.gearRejected, now).map((e) => eqKey(e)) : []),
+        protectedGear = new Set([...rejected, ...(s.gearCheck?.oldItemId != null ? [String(s.gearCheck.oldItemId)] : []), ...protection.keys()]);
       if (!profileLocked(s) && !pending.length && !s.profileRun && s.gearCheck?.verdict?.state === 'worse') {
         const rollback = gearCheckRollback(s.gearCheck, s);
         if (rollback) add(rollback);
@@ -4295,22 +4592,20 @@
                 }));
           }
         }
-        if (
-          p.activities.zl &&
-          num(role.level) >= 15 &&
-          num(ledger.activities.zl) < p.activities.zlRuns
-        ) {
+        const wantZlClaim = p.activities.zlClaim;
+        const wantZlEnter = p.activities.zl && num(ledger.activities.zl) < p.activities.zlRuns;
+        if ((wantZlClaim || wantZlEnter) && num(role.level) >= 15) {
           if (!state.zl)
             add(action('ZL_STATUS', {}, '查询珍珑棋局资格', 'read', { readOnly: true }));
           else {
-            if (!state.zl.claimedToday)
+            if (wantZlClaim && !state.zl.claimedToday)
               add(
                 action('ZL_CLAIM_TOKEN', {}, '领取珍珑棋局令牌', 'activity', {
                   requiresTown: true,
                   npc: NPC.zl,
                 }),
               );
-            if (num(state.zl.tokenCount) > 0 && !holdDungeons)
+            if (wantZlEnter && num(state.zl.tokenCount) > 0 && !holdDungeons)
               add(
                 action('ZL_ENTER', {}, '进入珍珑棋局', 'activity', {
                   requiresTown: true,
@@ -4539,20 +4834,20 @@
       let gearChosenId = null;
       const warehouseSetIds = setTemplateIds(s);
       if (pending.length && !profileLocked(s)) {
-        const id = num(pending[0]), bag = array(s.equipments).find((e) => num(e.id) === id),
-          warehouse = p.gear.fromWarehouse && array(s.warehouseEquips).find((e) => num(e.id) === id), eq = bag || warehouse;
+        const id = String(pending[0]), bag = array(s.equipments).find((e) => eqKey(e) === id),
+          warehouse = p.gear.fromWarehouse && array(s.warehouseEquips).find((e) => eqKey(e) === id), eq = bag || warehouse;
         if (eq?.isLocked && !autoLockedByScript(eq, s)) {
           reportLockedEquipment(onLocked, eq, bag ? '不换装' : '不取出穿戴');
         } else if ((!eq?.isLocked || autoLockedByScript(eq, s)) && profileWearable(eq, s, p) && !eq.isEquipped) {
           gearChosenId = id;
           // A full ring or amulet pair gives up an item the profile does not list.
-          const loadout = array(s.gearProfile.loadouts?.[s.gearProfile.worn]).map(num),
-            outgoing = wornOfSlot(s.equipments, template(eq).slotType).find((e) => !loadout.includes(num(e.id)));
+          const loadout = new Set(array(s.gearProfile.loadouts?.[s.gearProfile.worn]).map(String)),
+            outgoing = wornOfSlot(s.equipments, template(eq).slotType).find((e) => !loadout.has(eqKey(e)));
           add(profileWearAction(s, eq, bag, s.gearProfile.worn, outgoing));
         }
       // A manual profile switch (profileRun) picks by the profile's score even during a field check, which it ends.
       } else if (p.gear.enabled && (!s.gearCheck || s.profileRun) && !profileLocked(s)) {
-        const wearableCandidate = (e) => !e.isEquipped && !rejected.has(num(e.id)) && e.equipTmpl &&
+        const wearableCandidate = (e) => !e.isEquipped && !rejected.has(eqKey(e)) && e.equipTmpl &&
           num(e.equipTmpl.reqLevel) <= num(role.level) && num(e.equipTmpl.slotType) > 0 &&
           (!(!e.isBound && num(e.equipTmpl.bindOnEquip) === 1) || p.gear.allowBinding);
         const candidatesFrom = (items) => {
@@ -4577,19 +4872,19 @@
           add(
             action(
               'WAREHOUSE_WITHDRAW',
-              { roleEquipId: num(warehouseBest.eq.id) },
+              { roleEquipId: entityId(warehouseBest.eq), warehouseDelta: true },
               runLabel + '从仓库取出「' + template(warehouseBest.eq).name + '」准备穿戴',
               'gear',
               { gain: warehouseBest.gain.gain, inBattle: true, ...runFlag },
             ),
           );
         } else if (candidates[0]) {
-          gearChosenId = num(candidates[0].eq.id);
+          gearChosenId = eqKey(candidates[0].eq);
           const off = takeOffFirst(s, candidates[0].eq, candidates[0].gain.replaceId);
           add(
             action(
               'EQUIP_ITEM',
-              { roleEquipId: num(candidates[0].eq.id) },
+              { roleEquipId: entityId(candidates[0].eq) },
               runLabel + '穿戴「' + template(candidates[0].eq).name + '」' +
                 (off.unequipName ? '（换下「' + off.unequipName + '」）' : ''),
               'gear',
@@ -4600,7 +4895,7 @@
       }
       if (p.warehouse.enabled && num(s.warehouseEquipCount) < WAREHOUSE_CAPACITY) {
         const candidates = array(s.equipments).filter((e) =>
-          num(e.id) !== gearChosenId && !protectedGear.has(num(e.id)));
+          eqKey(e) !== gearChosenId && !protectedGear.has(eqKey(e)));
         candidates.filter((e) => e.isLocked && !autoLockedByScript(e, s) && warehouseEligible(e, p, warehouseSetIds, true))
           .forEach((e) => reportLockedEquipment(onLocked, e, '不存入仓库'));
         const e = candidates.find((e) => warehouseEligible(e, p, warehouseSetIds) ||
@@ -4609,7 +4904,7 @@
           add(
             action(
               'WAREHOUSE_DEPOSIT',
-              { roleEquipId: num(e.id) },
+              { roleEquipId: entityId(e), warehouseDelta: true },
               '存入仓库「' + template(e).name + '」',
               'warehouse',
               { inBattle: true },
@@ -4617,6 +4912,7 @@
           );
       }
       upkeepPlans(s, p, ledger, now, farmState, farmPrefs, add, onLocked);
+      for (const recycle of recyclePlans(s, p, ledger, now)) add(recycle);
       for (const trade of tradePlans(s, p, now)) add(trade);
       if (materials && p.gems.enabled) {
         if (p.gems.synth) {
@@ -4670,13 +4966,13 @@
             const ids = [];
             for (const b of bagGems) {
               const use = Math.min(integer(b.count), need - ids.length);
-              for (let n = 0; n < use; n++) ids.push(num(b.id));
+              for (let n = 0; n < use; n++) ids.push(entityId(b));
             }
             if (ids.length !== need) continue;
             const payload = { gemBagItemIds: ids },
               consumedItems = [{ itemId: materialId(representative), count: need }];
             if (bagCharm) {
-              payload.charmBagItemId = num(bagCharm.id);
+              payload.charmBagItemId = entityId(bagCharm);
               consumedItems.push({ itemId: materialId(bagCharm), count: 1 });
             }
             const synthesis = action(
@@ -4775,7 +5071,7 @@
           e.appraisalStats,
           !!e.inscribed,
           e.bloodJade,
-          e.qinwu, e.affixData, e.artifactSkillSource, e.sectEffect, e.sectEffectExtracted,
+          e.qinwu, e.affixData, e.artifactSkillSource, e.sectEffect, e.sectEffectExtracted, e.spirit,
         ]),
         bag: array(s.bagItems).map((b) => [
           b.id,
@@ -4884,7 +5180,7 @@
       if (mode === 'SMITHY_REINFORCE') return result([equipped.filter((e) => !isFashion(e) && num(e.enhanceLevel) < 9 && (num(template(e).reqLevel) < 40 ? find(5050) : find(5051, 5079))).sort((a, b) => num(a.enhanceLevel) - num(b.enhanceLevel))[0]]);
       if (mode === 'SMITHY_SMELT') {
         const protectedIds = loadoutProtection(s);
-        return result([eqs.filter((e) => !e.isEquipped && !protectedIds.has(num(e.id)) &&
+        return result([eqs.filter((e) => !e.isEquipped && !protectedIds.has(eqKey(e)) &&
           num(template(e).slotType) === 1 && num(template(e).reqLevel) >= 50 &&
           doublePerfect(e) && !smeltProtected(e, s))
           .sort((a, b) => num(template(a).reqLevel) - num(template(b).reqLevel))[0]],
@@ -4949,7 +5245,7 @@
       if (mode === 'SMITHY_REINFORCE') return eqs.filter((e) => !isFashion(e) && num(e.enhanceLevel) < 9).sort((a, b) => worn(a, b) || num(a.enhanceLevel) - num(b.enhanceLevel));
       if (mode === 'SMITHY_SMELT') {
         const protectedIds = loadoutProtection(s);
-        return eqs.filter((e) => !protectedIds.has(num(e.id)) && num(template(e).slotType) === 1 &&
+        return eqs.filter((e) => !protectedIds.has(eqKey(e)) && num(template(e).slotType) === 1 &&
           num(template(e).reqLevel) >= 50 && doublePerfect(e) && !specialEquipment(e))
           .sort((a, b) => -worn(a, b) || num(template(a).reqLevel) - num(template(b).reqLevel));
       }
@@ -5050,7 +5346,7 @@
       CRIT_CHANCE_CAP, CRIT_MULT_CAP, critChance,
       MAIN_SOFTCAP, ELEMENT_RATE, hitDamage, combatDamage, setEffects, combatContext, combatParts, combatValue, combatWeights, gearWeights, statScore,
       hiddenClaimElement,
-      equipmentStats, bloodJadeLevel, bloodJadeSet, qinwuStats, specialEquipment, artifactSource,
+      equipmentStats, bloodJadeLevel, bloodJadeSet, qinwuStats, isArtifactEquipment, specialEquipment, isSpirit, sectOfEffect, isAssignedSectEffect, nativeSectEffectId, nativeSectEffectReason, artifactSource, entityId, eqKey,
       scoreStats,
       equipmentScore, equipmentValues, characterScore, SCORE_UNIT, CRIT_CHANCE_OFFSET, scoringDetail, SCORE_ATTRIBUTES,
       scorePrefs, bagScoreLabel, equipmentTooltipInfo, equipmentTooltipScoreText, profileScoreInfo,
@@ -5105,6 +5401,7 @@
       autoLockReason, autoLockMoveTargets, autoLockPendingCount, autoLockPlan,
       plans,
       arenaRush, arenaLostTo,
+      RECYCLE_TOWN_ID, recycleTalismanNeed, recycleBagSignature, recycleDoneKey, recycleEligibleBagItems, recyclePlans,
       signature,
       conflictNotice,
     };

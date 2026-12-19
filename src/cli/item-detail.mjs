@@ -305,6 +305,9 @@ export function itemDetailLines(item, { width = 80 } = {}) {
     } else {
       lines.push(...statLines(item.qinwu ? '秦武属性（含强化）' : '随机属性', enhancedRandom, lineWidth));
     }
+    if (Array.isArray(item.attributes?.spirit) && item.attributes.spirit.length) {
+      lines.push(...statLines('灵装属性', item.attributes.spirit, lineWidth));
+    }
     lines.push(...appraisalLines(item, lineWidth));
     const gems = parseGemSlots(item);
     if (gems.length) lines.push('宝石', ...gems.flatMap((slot, index) => gemLine(slot, index, lineWidth)));

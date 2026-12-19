@@ -645,11 +645,13 @@ function checkLevel66() {
   const attributes = deriveAttributes(66, levelTmpls, [{ ...equip, isEquipped: true }], new Map(), [], []);
   assert.equal(attributes.hp, 126);
   const sale = { type: 'SHOP_SELL_BATCH', payload: { roleEquipIds: [10] } };
-  for (const item of [equip, { tmplId: 662013 }, { sectEffect: { origin: 'assigned' } }, { sectEffectExtracted: true }]) {
+  for (const item of [equip, { tmplId: 662013 }, { sectEffect: { origin: 'assigned' } }, { spirit: { lines: [{ key: 'hp', value: 100 }] } }, { quality: 6 }]) {
     const equipment = { id: 10, equipTmpl: { slotType: 1 }, ...item };
     assert.ok(TLPolicy.smeltProtected(equipment, {}));
     assert.equal(TLPolicy.materialCheck(sale, { role, equipments: [equipment] }, prefs).ok, false);
   }
+  assert.equal(TLPolicy.smeltProtected({ id: 10, equipTmpl: { slotType: 1 }, sectEffectExtracted: true }, {}), '');
+  assert.equal(TLPolicy.materialCheck(sale, { role, equipments: [{ id: 10, equipTmpl: { slotType: 1 }, sectEffectExtracted: true }] }, prefs).ok, true);
   assert.equal(TLPolicy.materialCheck(sale, { role, equipments: [{ id: 10, equipTmpl: { slotType: 2 } }] }, prefs).ok, true);
   assert.equal(TLPolicy.artifactSource({ tmplId: 662001, affixData: '{"artifactSkillSource":662002}' }), 662002);
 }

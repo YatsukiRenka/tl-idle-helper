@@ -471,7 +471,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         this.root = this.host.attachShadow({ mode: 'open' });
         const icon = (action, glyph, label) => `<button type="button" class="icon-button" data-action="${action}" aria-label="${label}" title="${label}">${glyph}</button>`;
         this.root.innerHTML = `<style>${CSS}</style><div class="hud"><span class="dot"></span><span class="hud-reason" role="button" tabindex="0"></span><button type="button" class="chip hud-update" data-action="showUpdates" hidden></button><span class="sep income-sep" hidden></span><span class="hud-income" hidden></span><span class="sep"></span>${icon('toggleRun','▶','开始托管')}${icon('stopBattle','■','停止战斗')}${icon('toggleDisguise','◐','开启伪装')}${icon('settingsWindow','⚙','打开设置')}</div>
-          <section class="shell" role="dialog" tabindex="-1" aria-label="TL挂机助手设置" hidden><header class="head"><div class="head-title"><strong>TL挂机助手</strong><button type="button" class="version" data-action="showUpdates" disabled>v2.3.7</button></div><button type="button" class="text-button theme" data-action="theme"></button>${icon('close','✕','关闭设置')}</header>
+          <section class="shell" role="dialog" tabindex="-1" aria-label="TL挂机助手设置" hidden><header class="head"><div class="head-title"><strong>TL挂机助手</strong><button type="button" class="version" data-action="showUpdates" disabled>v2.4.0</button></div><button type="button" class="text-button theme" data-action="theme"></button>${icon('close','✕','关闭设置')}</header>
           <div class="main"><aside class="side"><div class="search-box"><input class="search control-input" aria-label="搜索设置" placeholder="搜索设置…">${icon('clearSearch','✕','清除搜索')}</div>${this.navigationHTML()}</aside><div class="content"><header class="page-header"><strong class="page-title"></strong><span class="dirty"></span></header><div class="body"></div><footer class="footer"><button type="button" class="btn subtle" data-action="revert" hidden>撤销</button><button type="button" class="btn" data-action="save">保存策略</button></footer></div></div></section>`;
         this.hud = this.root.querySelector('.hud');
         if (this.cover) this.hud.classList.toggle('compact', true);
@@ -1562,7 +1562,8 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             '<div class="smart-map-status">' + this.smartMapHTML(status.smartMap, s?.role?.mapId) + '</div>', true) +
             g('日常活动',
             f('自动完成日常', 'activities.enabled') +
-            f('珍珑棋局', 'activities.zl') +
+            f('每日领取珍珑棋局令牌', 'activities.zlClaim', { help: '需回洛阳' }) +
+            f('自动进入珍珑棋局', 'activities.zl') +
             f('珍珑每日最多进入', 'activities.zlRuns', { unit: '次', dependsOn: 'activities.zl' }) +
             f('伪宋军领地', 'activities.camp') +
             f('伪宋军每日最多进入', 'activities.campRuns', { max: 5, unit: '次', dependsOn: 'activities.camp' }) +
@@ -1680,7 +1681,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
           html = g('显示',
             f('背包和仓库图标显示评分', 'market.bagScore') +
             f('背包仓库评分类型', 'market.bagScoreType', { dependsOn: 'market.bagScore' }) +
-            f('背包和仓库显示部位筛选条', 'market.bagFilter', { help: '筛选条在背包和仓库窗口旁。「未」只看未绑定，「绑」只看已绑定，再点一次取消。仓库的道具和材料页也能用这两个按钮。筛选只调暗不匹配的格子，不会移动或隐藏。角标是套装名的第一个字，集齐为金色。套装列表里绿点是已穿戴，金点是在背包或仓库，空心是还缺。' }) +
+            f('仓库显示部位筛选条', 'market.bagFilter', { help: '筛选条在仓库窗口旁；背包已使用游戏原生筛选条。「未」只看未绑定，「绑」只看已绑定，再点一次取消。仓库的道具和材料页也能用这两个按钮。筛选只调暗不匹配的格子，不会移动或隐藏。角标是套装名的第一个字，集齐为金色。套装列表里绿点是已穿戴，金点是在背包或仓库，空心是还缺。' }) +
             f('套装装备显示角标', 'market.setTag'), true) +
           g('存取',
             f('打开仓库时，背包“整理”顺便存入仓库已有的物品', 'convenience.sortDeposit', { help: '只存道具和材料里仓库已经有的种类，整组存入；绑定和未绑定算不同种类；回复气血和内力的药品不存' }) +
@@ -1722,6 +1723,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             f('自动出售普通装备', 'sell.enabled') +
             f('出售最高品质', 'sell.maxQuality', { help: '≤此品质' }) +
             f('出售时排除套装装备', 'sell.keepSets') +
+            f('门派特效装备保留策略', 'sell.keepSectEffect', { help: '已赋予门派特效的装备、灵装、秦武和神器始终保留；已萃取的空壳装备不额外保留。' }) +
             f('保留尚未达到等级的装备', 'sell.keepFuture') +
             f('保留各部位最佳备用装', 'sell.keepBestBackup') +
             f('保留托管新打造装备', 'sell.keepCrafted') +
@@ -1732,6 +1734,21 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             f('每日出售操作上限', 'sell.maxPerDay', { unit: '次', help: '0 不限' }) +
             '<div class="sell-preview">' + this.sellPreview(s) + '</div>' +
             '', true, { help: HELP.sell }) +
+            g('顾惜物自动回收',
+            f('启用顾惜物自动回收', 'recycle.enabled') +
+            f('自动回收万灵石', 'recycle.wanling', { dependsOn: 'recycle.enabled' }) +
+            f('自动回收溢出新莽神符', 'recycle.talisman', { dependsOn: 'recycle.enabled' }) +
+            f('回收神符最高等级', 'recycle.talismanMaxLevel', { dependsOn: 'recycle.talisman' }) +
+            f('每种神符额外保留', 'recycle.talismanKeep', { min: 0, max: 999, unit: '枚', dependsOn: 'recycle.talisman', help: '额外叠加背包和仓库中未修完的残缺神节所需枚数' }) +
+            f('自动回收低级宝石', 'recycle.gems', { dependsOn: 'recycle.enabled' }) +
+            f('回收宝石最高等级', 'recycle.gemMaxLevel', { min: 1, max: 3, unit: '级', dependsOn: 'recycle.gems' }) +
+            f('排除纯净宝石', 'recycle.gemKeepPure', { dependsOn: 'recycle.gems' }) +
+            f('自动回收低星手工装备', 'recycle.starEquip', { dependsOn: 'recycle.enabled' }) +
+            f('回收装备最高星级', 'recycle.starMax', { min: 1, max: 5, unit: '星', dependsOn: 'recycle.starEquip', help: '仅收未穿戴、未锁定、未强化镶嵌、非方案装、非灵装、非最佳备用的低星手工装，绝不回收 6 星及以上' }) +
+            f('额外回收物品模板ID', 'recycle.itemIds', { dependsOn: 'recycle.enabled', help: '逗号分隔' }) +
+            f('额外物品每类保留', 'recycle.keepPerItem', { min: 0, max: 9999, unit: '个', dependsOn: 'recycle.enabled' }) +
+            f('同类每日回收上限', 'recycle.maxPerGroup', { min: 1, max: 1000, unit: '个', dependsOn: 'recycle.enabled', help: '游戏每天前 100 个为全价，之后每 100 个降 10%；默认 100 只回全价档' }) +
+            '', false, { help: '需回洛阳找顾惜物回收，仅处理背包内物品，不自动从仓库取出。' }) +
             g('装备自动存入仓库',
             f('自动将装备存入仓库', 'warehouse.enabled') +
             f('存仓最低品质', 'warehouse.minQuality', { help: '≥此品质', dependsOn: 'warehouse.enabled' }) +
@@ -2923,7 +2940,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
       paintUpdates(u) {
         const chip = this.versionChip, newer = !!u?.newer;
         if (chip) {
-          const text = newer ? '可更新 v' + u.latestVersion : 'v' + (u?.currentVersion || '2.3.7'),
+          const text = newer ? '可更新 v' + u.latestVersion : 'v' + (u?.currentVersion || '2.4.0'),
             title = newer ? '点击查看更新内容' : '';
           if (chip.textContent !== text) chip.textContent = text;
           if (chip.classList.contains('has-update') !== newer) chip.classList.toggle('has-update', newer);

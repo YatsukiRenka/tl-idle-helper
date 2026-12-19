@@ -83,8 +83,10 @@ function validCount(value, maximum) {
 }
 
 function rowById(rows, id) {
-  return rows?.find((row) => String(row.id) === String(id)) ?? null;
+  return rows?.find((row) => String(row.exactId ?? row.id) === String(id)) ?? null;
 }
+
+const exactItemId = (item) => item?.exactId ?? item?.id;
 
 function itemName(item) {
   return item?.equipTmpl?.name ?? item?.itemTmpl?.name ?? item?.name ?? '物品';
@@ -310,9 +312,10 @@ function actionPlan(name, args, state, connection, now, storage, market) {
       if (name === 'takeOff' && !gear.isEquipped) return { error: '该装备当前未穿戴' };
       const offline = requireConnection(connection);
       if (offline) return { error: offline };
-      return { type: 'EQUIP_ITEM', payload: { roleEquipId: gear.id }, responseType: 'EQUIP_ITEM_RESPONSE',
+      const gearId = exactItemId(gear);
+      return { type: 'EQUIP_ITEM', payload: { roleEquipId: gearId }, responseType: 'EQUIP_ITEM_RESPONSE',
         success: '装备操作成功', failure: '装备失败',
-        data: { roleEquipId: gear.id } };
+        data: { roleEquipId: gearId } };
     }
     case 'setEquipmentLock': {
       if (args.kind != null && !['gear', 'warehouse'].includes(args.kind)) return { error: '装备不存在' };
@@ -326,9 +329,10 @@ function actionPlan(name, args, state, connection, now, storage, market) {
       if (Boolean(gear.isLocked) === Boolean(args.locked)) return { error: '装备锁定状态已更新' };
       const offline = requireConnection(connection);
       if (offline) return { error: offline };
-      return { type: 'SET_EQUIPMENT_LOCK', payload: { roleEquipId: gear.id, locked: Boolean(args.locked) },
+      const gearId = exactItemId(gear);
+      return { type: 'SET_EQUIPMENT_LOCK', payload: { roleEquipId: gearId, locked: Boolean(args.locked) },
         responseType: 'SET_EQUIPMENT_LOCK_RESPONSE', success: '操作成功',
-        failure: (message) => message || '操作失败', data: { roleEquipId: gear.id, locked: Boolean(args.locked) } };
+        failure: (message) => message || '操作失败', data: { roleEquipId: gearId, locked: Boolean(args.locked) } };
     }
     case 'levelUp': {
       if (!currentRole) return { error: '角色资料尚未加载' };
@@ -354,15 +358,16 @@ function actionPlan(name, args, state, connection, now, storage, market) {
       const offline = requireConnection(connection);
       if (offline) return { error: offline };
       const hasHatch = effects.some((effect) => effect.type === 'HATCH_PET');
-      const payload = { bagItemId: item.id, count: 1 };
+      const id = exactItemId(item);
+      const payload = { bagItemId: id, count: 1 };
       const retainsRequestId = [98001, 98002].includes(itemTemplateId(item)) && currentRole;
-      if (retainsRequestId) payload.requestId = retainedUseRequestId(currentRole.id, item.id, storage);
+      if (retainsRequestId) payload.requestId = retainedUseRequestId(currentRole.id, id, storage);
       else if (hasHatch) payload.requestId = randomUUID();
       const clearRequestIdOnSuccess = retainsRequestId ? (packet) => {
-        if (packet.success === true) clearRetainedUseRequestId(currentRole.id, item.id, storage);
+        if (packet.success === true) clearRetainedUseRequestId(currentRole.id, id, storage);
       } : null;
       return { type: 'USE_ITEM', payload, responseType: 'USE_ITEM_RESPONSE', success: '道具使用成功',
-        failure: '使用失败', data: { bagItemId: item.id }, potionKinds: [...potionKinds],
+        failure: '使用失败', data: { bagItemId: id }, potionKinds: [...potionKinds],
         retainLateResponse: Boolean(retainsRequestId),
         onSent: () => {
           for (const kind of potionKinds) state.pendingPotionUses[kind] = now + POTION_PENDING_MS;
@@ -376,21 +381,33 @@ function actionPlan(name, args, state, connection, now, storage, market) {
       const gemSlotIndex = holes.indexOf(0);
       if (!gear || gemSlotIndex < 0 || (args.gemSlotIndex != null && Number(args.gemSlotIndex) !== gemSlotIndex))
         return { error: '装备或开放孔位数据无法确认' };
-      const payload = { roleEquipId: gear.id, gemBagItemId: Number(args.gemBagItemId),
-        charmBagItemId: Number(args.charmBagItemId), gemSlotIndex };
+      const gemBagItem = rowById(state.character.bagItems, args.gemBagItemId);
+      const charmBagItem = rowById(state.character.bagItems, args.charmBagItemId);
+      const payload = {
+        roleEquipId: exactItemId(gear),
+        gemBagItemId: gemBagItem ? exactItemId(gemBagItem) : args.gemBagItemId,
+        charmBagItemId: charmBagItem ? exactItemId(charmBagItem) : args.charmBagItemId,
+        gemSlotIndex,
+      };
       const invalid = workshopCheck('GEM_INLAY', payload, state);
       if (invalid) return { error: invalid };
       const offline = requireConnection(connection);
       if (offline) return { error: offline };
       return { type: 'GEM_INLAY', payload, responseType: 'GEM_INLAY_RESPONSE',
         success: '宝石镶嵌成功', failure: '宝石镶嵌失败',
-        data: { roleEquipId: gear.id, gemBagItemId: payload.gemBagItemId, gemSlotIndex } };
+        data: { roleEquipId: payload.roleEquipId, gemBagItemId: payload.gemBagItemId, gemSlotIndex } };
     }
     case 'synthesizeGems': {
       if (battleStage !== 'idle') return { error: '战斗中无法合成宝石' };
-      const gemBagItemIds = Array.isArray(args.gemBagItemIds) ? args.gemBagItemIds.map(Number) : [];
+      const gemBagItemIds = Array.isArray(args.gemBagItemIds)
+        ? args.gemBagItemIds.map((id) => {
+          const gemBag = rowById(state.character.bagItems, id);
+          return gemBag ? exactItemId(gemBag) : id;
+        })
+        : [];
+      const charmBagItem = args.charmBagItemId == null ? null : rowById(state.character.bagItems, args.charmBagItemId);
       const payload = { gemBagItemIds,
-        ...(args.charmBagItemId == null ? {} : { charmBagItemId: Number(args.charmBagItemId) }) };
+        ...(args.charmBagItemId == null ? {} : { charmBagItemId: charmBagItem ? exactItemId(charmBagItem) : args.charmBagItemId }) };
       const invalid = workshopCheck('GEM_SYNTH', payload, state);
       if (invalid) return { error: invalid };
       const offline = requireConnection(connection);
@@ -409,7 +426,8 @@ function actionPlan(name, args, state, connection, now, storage, market) {
       if (!(price > 0)) return { error: '该物品无法出售' };
       const count = gear ? 1 : validCount(args.count, item.count);
       if (count === null) return { error: '请输入有效数量' };
-      const payload = gear ? { roleEquipId: item.id, count } : { bagItemId: item.id, count };
+      const id = exactItemId(item);
+      const payload = gear ? { roleEquipId: id, count } : { bagItemId: id, count };
       return { type: 'SHOP_SELL', payload: salePayload(payload, connection), responseType: 'SHOP_SELL_RESPONSE',
         serializedResponse: true,
         success: '出售成功', failure: '出售失败',
@@ -426,9 +444,10 @@ function actionPlan(name, args, state, connection, now, storage, market) {
         return { error: '装备已锁定，请先按住 Shift 左键点击装备解锁' };
       if (equipments.some((item) => item.isEquipped)) return { error: '该装备无法出售' };
       if (equipments.some((item) => !(itemPrice(item) > 0))) return { error: '该装备无法出售' };
-      return { type: 'SHOP_SELL_BATCH', payload: salePayload({ roleEquipIds: ids }, connection),
+      const exactIds = equipments.map(exactItemId);
+      return { type: 'SHOP_SELL_BATCH', payload: salePayload({ roleEquipIds: exactIds }, connection),
         responseType: 'SHOP_SELL_RESPONSE', serializedResponse: true, success: '出售成功',
-        failure: '出售失败', data: { count: ids.length } };
+        failure: '出售失败', data: { count: exactIds.length } };
     }
     case 'deposit':
     case 'withdraw': {
@@ -441,12 +460,13 @@ function actionPlan(name, args, state, connection, now, storage, market) {
       if (depositing && gear && item.isEquipped) return { error: '已穿戴的装备无法存入仓库' };
       const count = gear ? undefined : validCount(args.count, item.count);
       if (!gear && count === null) return { error: '请输入有效数量' };
+      const id = exactItemId(item);
       const payload = gear
-        ? { roleEquipId: item.id }
-        : depositing ? { bagItemId: item.id, count } : { warehouseItemId: item.id, count };
+        ? { roleEquipId: id, warehouseDelta: true }
+        : depositing ? { bagItemId: id, count, warehouseDelta: true } : { warehouseItemId: id, count, warehouseDelta: true };
       const type = depositing ? 'WAREHOUSE_DEPOSIT' : 'WAREHOUSE_WITHDRAW';
       return { type, payload, responseType: `${type}_RESPONSE`, success: '操作成功',
-        failure: (message) => message || '操作失败', data: { kind: args.kind, id: item.id, count } };
+        failure: (message) => message || '操作失败', data: { kind: args.kind, id, count } };
     }
     case 'potionList':
       return { type: 'GET_POTION_LIST', payload: {}, responseType: 'GET_POTION_LIST_RESPONSE',
@@ -1132,11 +1152,14 @@ export class ManualActions {
         ? (packet) => {
           if (packet?.success !== true) return;
           const roleId = Number(this.controller?.roleId || this.state.character?.role?.id);
-          const equipmentId = Number(plan.payload?.roleEquipId);
+          const rawEquipId = plan.payload?.roleEquipId;
+          const equipText = rawEquipId == null ? '' : String(rawEquipId);
           if (!Number.isSafeInteger(roleId) || roleId <= 0 ||
-              !Number.isSafeInteger(equipmentId) || equipmentId <= 0) return;
+              !/^\d+$/.test(equipText) || equipText === '0') return;
+          const equipNum = Number(equipText);
+          const equipId = Number.isSafeInteger(equipNum) && String(equipNum) === equipText ? equipNum : equipText;
           this.controller?.manualEquipmentLockResponse?.(
-            roleId, equipmentId, Boolean(plan.payload?.locked));
+            roleId, equipId, Boolean(plan.payload?.locked));
         }
         : null;
       const onLateResponse = plan.onLateResponse;

@@ -344,6 +344,7 @@ async function runLocked() {
     host.session.setItem(`${TLRuntime.PREFIX}:role`, String(savedGameRoleId));
   TLRuntime.useHost(host);
   controller = new HeadlessController({ logStore });
+  state.getSellPolicyPrefs = () => controller.prefs;
   state.filterSaleEquipment = (items, idOf, respectAutoLock = false) => {
     if (!items.length) return items;
     const character = state.character;
@@ -353,11 +354,15 @@ async function runLocked() {
     const gearProfile = controller.gearProfile;
     const profileItems = TLPolicy.loadoutProtection({ gearProfile });
     const unsaved = TLPolicy.filterUnsavedGear(items, profileItems, idOf);
-    if (!respectAutoLock || !controller.prefs.lock.enabled || !unsaved.length) return unsaved;
+    if (!unsaved.length) return unsaved;
     const current = { ...character,
       artifactSkills: Array.from(character.artifactSkillConfigs?.values?.() || []),
       gearProfile };
-    return unsaved.filter((item) => !TLPolicy.autoLockReason(item, current, controller.prefs, controller.ledger, profileItems));
+    const protectedFiltered = unsaved.filter((item) =>
+      !TLPolicy.specialEquipment(item, current) &&
+      !TLPolicy.nativeSectEffectReason(item, current, controller.prefs));
+    if (!respectAutoLock || !controller.prefs.lock.enabled || !protectedFiltered.length) return protectedFiltered;
+    return protectedFiltered.filter((item) => !TLPolicy.autoLockReason(item, current, controller.prefs, controller.ledger, profileItems));
   };
   const controllerTakeOff = controller.takeOff.bind(controller);
   controller.takeOff = async (...args) => {
@@ -697,7 +702,7 @@ async function runLocked() {
         return false;
       }
       const currentCandidates = new Set(state.rewardSaleCandidates()
-        .filter((item) => !item.isLocked).map((item) => String(item.id)));
+        .filter((item) => !item.isLocked).map((item) => String(item.exactId ?? item.id)));
       const roleEquipIds = [...scan.roleEquipIds]
         .filter(([key]) => currentCandidates.has(key)).map(([, id]) => id);
       if (!roleEquipIds.length) {

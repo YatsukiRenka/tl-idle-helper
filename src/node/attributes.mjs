@@ -118,6 +118,13 @@ function addEquipmentAttributes(attributes, equipment, gemInfos) {
       }
     }
 
+    if (Array.isArray(equipment.spirit?.lines)) {
+      for (const line of equipment.spirit.lines) {
+        const value = Number(line?.value);
+        if (line?.key && Number.isFinite(value)) addAttribute(attributes, line.key, value);
+      }
+    }
+
     if (equipment.gemSlots && gemInfos) {
       const gemSlots = typeof equipment.gemSlots === 'string'
         ? JSON.parse(equipment.gemSlots)
