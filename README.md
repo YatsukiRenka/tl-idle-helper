@@ -2,7 +2,7 @@
 
 # TL挂机助手
 
-[![油猴脚本](https://img.shields.io/github/v/release/YatsukiRenka/tl-idle-helper?label=%E6%B2%B9%E7%8C%B4%E8%84%9A%E6%9C%AC&logo=tampermonkey)](https://github.com/YatsukiRenka/tl-idle-helper/releases/latest) [![Greasy Fork](https://img.shields.io/greasyfork/v/606230?label=Greasy%20Fork)](https://greasyfork.org/zh-CN/scripts/606230) [![命令行版](https://img.shields.io/npm/v/tl-idle-helper?label=%E5%91%BD%E4%BB%A4%E8%A1%8C%E7%89%88&logo=npm)](https://www.npmjs.com/package/tl-idle-helper) [![Node.js](https://img.shields.io/node/v/tl-idle-helper?label=Node.js&logo=nodedotjs)](https://nodejs.org/) [![构建](https://img.shields.io/github/actions/workflow/status/YatsukiRenka/tl-idle-helper/cli-release.yml?label=%E6%9E%84%E5%BB%BA)](https://github.com/YatsukiRenka/tl-idle-helper/actions/workflows/cli-release.yml) [![许可证](https://img.shields.io/github/license/YatsukiRenka/tl-idle-helper?label=%E8%AE%B8%E5%8F%AF%E8%AF%81)](https://github.com/YatsukiRenka/tl-idle-helper/blob/main/LICENSE)
+[![油猴脚本](https://img.shields.io/github/v/release/YatsukiRenka/tl-idle-helper?label=%E6%B2%B9%E7%8C%B4%E8%84%9A%E6%9C%AC&logo=tampermonkey)](https://github.com/YatsukiRenka/tl-idle-helper/releases/latest) [![Greasy Fork](https://img.shields.io/greasyfork/v/606230?label=Greasy%20Fork)](https://greasyfork.org/zh-CN/scripts/606230) [![命令行版](https://img.shields.io/npm/v/tl-idle-helper?label=%E5%91%BD%E4%BB%A4%E8%A1%8C%E7%89%88&logo=npm)](https://www.npmjs.com/package/tl-idle-helper) [![Node.js](https://img.shields.io/node/v/tl-idle-helper?label=Node.js&logo=nodedotjs)](https://nodejs.org/) [![构建](https://img.shields.io/github/actions/workflow/status/YatsukiRenka/tl-idle-helper/cli-release.yml?label=%E6%9E%84%E5%BB%BA)](https://github.com/YatsukiRenka/tl-idle-helper/actions/workflows/cli-release.yml) [![许可证](https://img.shields.io/badge/license-MITNC--1.0-64748b)](https://github.com/YatsukiRenka/tl-idle-helper/blob/main/LICENSE)
 
 **[从 GitHub 安装脚本](https://raw.githubusercontent.com/YatsukiRenka/tl-idle-helper/main/tl-autopilot.user.js) · [从 Greasy Fork 安装脚本](https://greasyfork.org/zh-CN/scripts/606230) · [命令行版](#命令行版) · [使用文档](https://github.com/YatsukiRenka/tl-idle-helper/wiki) · [更新日志](https://github.com/YatsukiRenka/tl-idle-helper/releases)**
 
@@ -98,4 +98,4 @@ tl                        # 打开终端界面；服务器上用 tl run 无界�
 
 ## 许可证
 
-本仓库以 [MIT 许可](https://github.com/YatsukiRenka/tl-idle-helper/blob/main/LICENSE) 发布。
+YatsukiRenka 有权授权的原创部分采用 [MIT + NO CLAUDE（MITNC-1.0）](https://github.com/YatsukiRenka/tl-idle-helper/blob/main/LICENSE)。doai、JimChan 的上游代码和其他已按 MIT 授权的贡献保留原许可。
