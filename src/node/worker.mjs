@@ -296,7 +296,7 @@ async function runLocked() {
     if (controller) controller.log(message, 'warning');
     else hostWarnings.push(message);
   }
-  const storage = fileStorage(paths.storage, { onWarning: warnHost });
+  const storage = fileStorage(paths.storage, { debounceMs: 5000, onWarning: warnHost });
   const logStore = fileLogStore(paths.logs, { onWarning: warnHost });
   const transferPrefix = `${TLRuntime.PREFIX}:`;
   const initialConfigImportData = workerData.importOnly ? configImportLocalData(
@@ -452,7 +452,11 @@ async function runLocked() {
   const version = controller.status().version;
   let autostart = account.autostart !== false;
   let connectionStatus = { state: 'connecting', message: '' };
-  let lastStatus;
+  let lastRawStatus;
+  let tickStatus = null;
+  let cachedRatesKey = null;
+  let cachedRatesStats = null;
+  let cachedRatesValue = null;
 
   if (!autostart) {
     controller.enabled = false;
@@ -897,11 +901,27 @@ async function runLocked() {
     return value;
   }
 
-  function status(includeTower = false) {
+  function currentRates(role) {
+    const stats = controller.stats;
+    if (!role || controller.statsRoleId !== role.id || !stats) {
+      cachedRatesKey = null;
+      cachedRatesStats = null;
+      cachedRatesValue = null;
+      return null;
+    }
+    const timeBucket = Math.floor(Date.now() / 5000);
+    const key = `${role.id}:${controller.statsRoleId}:${role.currentExp ?? ''}:${role.moneyCopper ?? role.money ?? ''}:${timeBucket}`;
+    if (key === cachedRatesKey && stats === cachedRatesStats) return cachedRatesValue;
+    cachedRatesKey = key;
+    cachedRatesStats = stats;
+    cachedRatesValue = hourlyRates(stats.summary().recent);
+    return cachedRatesValue;
+  }
+
+  function buildStatus(includeTower = false) {
     const role = state.character.role, battle = page.battle(), { stage, player, party } = battle;
-    const recent = role && controller.statsRoleId === role.id ? controller.stats?.summary().recent : null;
     const hud = controller.hudStatus();
-    return {
+    const base = {
       connection: connectionStatus,
       role: role ? { id: role.id, name: role.nickname ?? '', level: role.level ?? null, sect: role.sect ?? '',
         mapId: role.mapId ?? null, mapName: TLPolicy.roleMap(state.character)?.name ?? '',
@@ -916,10 +936,16 @@ async function runLocked() {
       reloginAt: revocation?.retryAt ?? null,
       battle: { stage, party: party.length, hpPct: percent(player?.currentHp, player?.base?.hp),
         mpPct: percent(player?.currentMp, player?.base?.mp) },
-      ...(includeTower && { tower: controller.towerStatus(battle, role) }),
-      rates: hourlyRates(recent),
+      rates: currentRates(role),
       version,
     };
+    if (!includeTower) return { base, full: base };
+    return { base, full: { ...base, tower: controller.towerStatus(battle, role) } };
+  }
+
+  function status(includeTower = false) {
+    if (!includeTower && tickStatus) return tickStatus;
+    return buildStatus(includeTower).full;
   }
 
   const sentLogHistoryRoles = new Set();
@@ -949,18 +975,25 @@ async function runLocked() {
 
   function publishStatus() {
     resumeAfterPersistence();
-    const value = publicData(status(true)), serialized = JSON.stringify(value);
-    publishLogHistory(TLPolicy.num(value.role?.id));
-    if (serialized === lastStatus) return;
-    lastStatus = serialized;
-    parentPort.postMessage({ type: 'status', status: value });
+    const { base, full } = buildStatus(true);
+    publishLogHistory(TLPolicy.num(full.role?.id));
+    const rawSerialized = JSON.stringify(full);
+    if (rawSerialized !== lastRawStatus) {
+      lastRawStatus = rawSerialized;
+      parentPort.postMessage({ type: 'status', status: publicData(full) });
+    }
+    return base;
   }
 
   const statusTimer = setInterval(() => {
     manual.refreshPreparation();
     refreshVisiblePets();
-    publishStatus();
-    views.update();
+    tickStatus = publishStatus();
+    try {
+      views.update();
+    } finally {
+      tickStatus = null;
+    }
   }, 250);
   connection.addEventListener('socket', ({ detail }) => controller.bridge.attach(detail));
   connection.addEventListener('fresh-login', () => {

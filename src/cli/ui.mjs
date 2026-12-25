@@ -22,10 +22,19 @@ import { configExportName } from './config-export.mjs';
 const html = htm.bind(React.createElement);
 const ScreenInputContext = React.createContext(null);
 const EMPTY_PARAMS = Object.freeze({});
+const EMPTY_MODEL = Object.freeze({});
+const EMPTY_LOGS = Object.freeze([]);
+const EMPTY_ROLES = Object.freeze([]);
 const ROSTER_WIDTH = 20;
 const TOAST_DURATION = 3500;
 const QUIT_INTERVAL = 1500;
 const NOOP = () => {};
+const DEFAULT_ON_ACTION = async () => ({ ok: false, message: '操作不可用' });
+const DEFAULT_ON_COMMAND = async () => ({ ok: false, message: '指令不可用' });
+const DEFAULT_ON_ADD_ACCOUNT = async () => { throw new Error('添加账号不可用'); };
+const DEFAULT_ON_REMOVE_ACCOUNT = async () => { throw new Error('删除账号不可用'); };
+const DEFAULT_ON_SET_ACCOUNT_OFFLINE = async () => { throw new Error('下线或上线账号不可用'); };
+const DEFAULT_ON_UPDATE = async () => {};
 
 export const SCREEN_TABS = Object.freeze([
   { id: 'battle', label: '战斗' },
@@ -286,7 +295,7 @@ function preparingRole(overlay) {
   return null;
 }
 
-function ScreenContent({ screen, model, status, params, roleId, overlayOpen, columns, rows, onAction, onPreview, onCommand, onNavigate, onToast, onRequestImport, onRequestExport }) {
+const ScreenContent = React.memo(function ScreenContent({ screen, model, status, params, roleId, overlayOpen, columns, rows, onAction, onPreview, onCommand, onNavigate, onToast, onRequestImport, onRequestExport }) {
   const Component = SCREEN_COMPONENTS[screen];
   useFocusZone('content', { main: true, staticPanel: true, enabled: !Component });
   if (!Component) {
@@ -295,12 +304,12 @@ function ScreenContent({ screen, model, status, params, roleId, overlayOpen, col
       <${Text} wrap="truncate-end">下一版本提供</${Text}>
     </${Panel}>`;
   }
-  return html`<${Component} model=${model ?? {}} status=${status ?? undefined} params=${params} roleId=${roleId} overlayOpen=${overlayOpen} columns=${columns} rows=${rows}
+  return html`<${Component} model=${model ?? EMPTY_MODEL} status=${status ?? undefined} params=${params} roleId=${roleId} overlayOpen=${overlayOpen} columns=${columns} rows=${rows}
     onAction=${onAction} onPreview=${onPreview} onCommand=${onCommand} onNavigate=${onNavigate} onToast=${onToast}
     onRequestImport=${onRequestImport} onRequestExport=${onRequestExport} />`;
-}
+});
 
-function Roster({ roles, selectedRoleId, onSelectRole, onAdd, onAccountMenu, rows, columns, wide }) {
+const Roster = React.memo(function Roster({ roles, selectedRoleId, onSelectRole, onAdd, onAccountMenu, rows, columns, wide }) {
   const active = roles.findIndex((role) => String(role.account?.id) === String(selectedRoleId));
   const [pending, setPending] = React.useState(null);
   const cursor = pending?.roleId === selectedRoleId ? Math.min(pending.index, roles.length) : Math.max(0, active);
@@ -363,9 +372,9 @@ function Roster({ roles, selectedRoleId, onSelectRole, onAdd, onAccountMenu, row
     })}
     </${MouseTarget}>
   </${Panel}>`;
-}
+});
 
-function ScreenTabs({ active, columns, onNavigate, joinTop }) {
+const ScreenTabs = React.memo(function ScreenTabs({ active, columns, onNavigate, joinTop }) {
   const requestFocus = useRequestFocus();
   return html`<${Panel} title="页签" zone="tabs" columns=${columns} rows=${2} joinTop=${joinTop}
     topLeftGlyph=${joinTop ? undefined : '┬'} joinBottom>
@@ -373,12 +382,12 @@ function ScreenTabs({ active, columns, onNavigate, joinTop }) {
       active=${SCREEN_TABS.findIndex(({ id }) => id === active)} columns=${columns - 2} zone="tabs" order=${-900}
       onSelect=${(index) => onNavigate(SCREEN_TABS[index].id)} onLeftBoundary=${() => requestFocus('roster')} />
   </${Panel}>`;
-}
+});
 
 const GLOBAL_KEYS = 'Tab/Shift+Tab 焦点  [/] 切页  ,/. 角色  Ctrl+T 托管  Ctrl+P 命令  Ctrl+L 日志  ? 帮助  Esc 上一级  Ctrl+C/Q 退出';
 const COMPACT_KEYS = 'Tab 焦点 [/] 切页 ,/. 角色 ^T 托管 ^P 命令 ^L 日志 ? 帮助 Esc 上一级 ^C/Q 退出';
 
-function RecentLog({ entries, columns, limit, show, wide }) {
+const RecentLog = React.memo(function RecentLog({ entries, columns, limit, show, wide }) {
   if (!show) return null;
   const lines = entries.slice(-limit);
   return html`<${Panel} title="日志" columns=${columns} rows=${limit + 2} joinTop
@@ -390,7 +399,7 @@ function RecentLog({ entries, columns, limit, show, wide }) {
       return html`<${Text} key=${index} color=${color} wrap="truncate-end">${[time, entry.text].filter(Boolean).join(' ')}</${Text}>`;
     }) : html`<${Text} dimColor>暂无日志</${Text}>`}
   </${Panel}>`;
-}
+});
 
 function ToastLine({ toast, columns }) {
   if (!toast) return null;
@@ -408,7 +417,7 @@ export function useScreenInput(handler) {
 }
 
 export function ClientApp({
-  roles: suppliedRoles = [],
+  roles: suppliedRoles = EMPTY_ROLES,
   selectedRoleId = null,
   screen: suppliedScreen = 'battle',
   screenParams: suppliedParams = EMPTY_PARAMS,
@@ -416,17 +425,17 @@ export function ClientApp({
   rows: suppliedRows,
   showLog = true,
   onToggleLog,
-  onSelectRole = () => {},
-  onNavigate = () => {},
+  onSelectRole = NOOP,
+  onNavigate = NOOP,
   onPreparing = NOOP,
-  onAction = async () => ({ ok: false, message: '操作不可用' }),
-  onCommand = async () => ({ ok: false, message: '指令不可用' }),
-  onAddAccount = async () => { throw new Error('添加账号不可用'); },
-  onRemoveAccount = async () => { throw new Error('删除账号不可用'); },
-  onSetAccountOffline = async () => { throw new Error('下线或上线账号不可用'); },
-  onQuit = () => {},
+  onAction = DEFAULT_ON_ACTION,
+  onCommand = DEFAULT_ON_COMMAND,
+  onAddAccount = DEFAULT_ON_ADD_ACCOUNT,
+  onRemoveAccount = DEFAULT_ON_REMOVE_ACCOUNT,
+  onSetAccountOffline = DEFAULT_ON_SET_ACCOUNT_OFFLINE,
+  onQuit = NOOP,
   update = null,
-  onUpdate = async () => {},
+  onUpdate = DEFAULT_ON_UPDATE,
   mouse,
 }) {
   const terminalSize = useWindowSize();
@@ -470,6 +479,18 @@ export function ClientApp({
     if (buttons.length) setOverlay({ type: 'rowMenu', buttons, selected: 0 });
   }, [setOverlay]);
   const focus = useClientFocus(screen, roleId, overlay, openRowMenu);
+  const staticZonesKey = [...focus.context.staticZones].join('\0');
+  const focusContext = React.useMemo(() => focus.context, [
+    focus.context.register,
+    focus.context.registerHint,
+    focus.context.requestFocus,
+    focus.context.focused,
+    focus.context.cursors,
+    staticZonesKey,
+    focus.context.cursorScope,
+    focus.context.overlay,
+    focus.context.openRowMenu,
+  ]);
   const scope = focus.context.cursorScope;
   const [actions, setActions] = React.useState(null);
   const actionRegistry = React.useRef(new Map());
@@ -565,22 +586,22 @@ export function ClientApp({
     onNavigate(roleIdRef.current, next, nextParams);
   }, [closeOverlay, onNavigate]);
 
-  const routeFor = (id, tab) => tabRoutes.current.get(JSON.stringify([id, tab]))
-    || { screen: tab, params: EMPTY_PARAMS };
+  const routeFor = React.useCallback((id, tab) => tabRoutes.current.get(JSON.stringify([id, tab]))
+    || { screen: tab, params: EMPTY_PARAMS }, []);
 
-  const openTab = (tab) => {
+  const openTab = React.useCallback((tab) => {
     const route = routeFor(roleId, tab);
     navigate(route.screen, route.params);
-  };
+  }, [navigate, roleId, routeFor]);
 
-  const selectRole = (id) => {
+  const selectRole = React.useCallback((id) => {
     if (id === roleId) return;
     closeOverlay();
     const route = routeFor(id, activeTab);
     setScreen(route.screen);
     setScreenParams(route.params);
     onSelectRole(id, route);
-  };
+  }, [activeTab, closeOverlay, onSelectRole, roleId, routeFor]);
 
   const selectAdjacentRole = (direction) => {
     if (roles.length < 2) return;
@@ -761,6 +782,8 @@ export function ClientApp({
       },
     });
   }, [requestAction, roles, toast]);
+
+  const requestImport = React.useCallback(() => beginConfigImport(), [beginConfigImport]);
 
   const connection = selectedRole?.status?.connection?.state;
   const buttons = React.useMemo(() => {
@@ -1501,7 +1524,7 @@ export function ClientApp({
   return html`<${ScreenInputContext.Provider} value=${registerScreenHandler}>
     <${MouseContext.Provider} value=${mouseContext}>
     <${HoverContext.Provider} value=${hover?.id}>
-    <${FocusContext.Provider} value=${focus.context}>
+    <${FocusContext.Provider} value=${focusContext}>
     <${ScreenActionsContext.Provider} value=${registerActions}>
     <${Box} flexDirection="column" width=${columns} height=${rows}>
       <${Box}>
@@ -1517,12 +1540,12 @@ export function ClientApp({
           <${Box} flexDirection="column" height=${overlayRows} flexShrink=${0} overflow="hidden">
             <${Box} display=${overlay && !rowMenu ? 'none' : 'flex'} flexDirection="column" height=${contentRows} flexShrink=${0} overflow="hidden">
               <${ActionBarDividersContext.Provider} value=${registerDividers}>
-              <${ScreenContent} key=${scope} screen=${screen} model=${screenModel ?? {}}
+              <${ScreenContent} key=${scope} screen=${screen} model=${screenModel ?? EMPTY_MODEL}
                 status=${selectedRole?.status} params=${screenParams} roleId=${roleId}
                 overlayOpen=${overlayOpen} columns=${screenColumns} rows=${contentRows}
                 onAction=${requestAction} onPreview=${previewAction}
                 onCommand=${requestCommand} onNavigate=${navigate} onToast=${toast}
-                onRequestImport=${() => beginConfigImport()} onRequestExport=${beginConfigExport} />
+                onRequestImport=${requestImport} onRequestExport=${beginConfigExport} />
               </${ActionBarDividersContext.Provider}>
             </${Box}>
             ${!overlay || rowMenu ? html`<${ActionBar} buttons=${buttons} buttonIndex=${buttonIndex}
@@ -1537,7 +1560,7 @@ export function ClientApp({
                   onWheel=${(delta) => handleKey('', { [delta < 0 ? 'upArrow' : 'downArrow']: true })} />`}
             </${MouseLayer.Provider}>` : null}
           </${Box}>
-          <${RecentLog} entries=${selectedRole?.logs || []} columns=${screenColumns}
+          <${RecentLog} entries=${selectedRole?.logs || EMPTY_LOGS} columns=${screenColumns}
             limit=${logLimit} show=${logVisible} wide=${wide} />
         </${Box}>
       </${Box}>

@@ -469,7 +469,7 @@ function modelBattle(context) {
 
   const skills = orderedSkills.map((skill, index) => {
     const availableAt = convertDeadline(skill.nextAvailableAt, serverOffset);
-    const cooldownSeconds = availableAt ? Math.max(0, (availableAt - now) / 1000) : 0;
+    const cooldownSeconds = availableAt > now ? Math.ceil((availableAt - now) / 1000) : 0;
     let stateName = 'ready';
     let stateText = '就绪';
     if (skill.stanceBlocked) {
@@ -477,7 +477,7 @@ function modelBattle(context) {
       stateText = '姿态';
     } else if (inCombat && cooldownSeconds > 0) {
       stateName = 'cooldown';
-      stateText = `${Math.ceil(cooldownSeconds)}s`;
+      stateText = `${cooldownSeconds}s`;
     } else if (inCombat && number(player?.currentMp) < number(skill.mpCost)) {
       stateName = 'no-mp';
       stateText = '缺蓝';
@@ -515,7 +515,7 @@ function modelBattle(context) {
       description: buff.desc || buff.description || '',
       icon: buff.icon || null,
       expiresAt: expiresAt || null,
-      remainingSeconds: expiresAt ? Math.max(0, (expiresAt - now) / 1000) : null,
+      remainingSeconds: expiresAt ? Math.max(0, Math.ceil((expiresAt - now) / 1000)) : null,
     };
   }).filter((buff, index, rows) => rows.findIndex((candidate) => candidate.id === buff.id) === index);
 
@@ -529,7 +529,7 @@ function modelBattle(context) {
     map: map ? { id: map.id, name: map.name || '', mapType: map.mapType ?? null } : null,
     stage: frame?.stage || 'idle',
     partySize: frame?.partyMembers?.length || (role ? 1 : 0),
-    battleSeconds: Math.max(0, battleSeconds),
+    battleSeconds: Math.max(0, Math.floor(battleSeconds)),
     rates: status?.rates ?? null,
     player: {
       id: role?.id ?? null,
@@ -1248,7 +1248,7 @@ export function createViewTracker() {
 
   function battleModel(frame, now) {
     const battleSeconds = !frame || frame.stage === 'idle' || battleStartedAt == null
-      ? 0 : Math.max(0, (now - battleStartedAt) / 1000);
+      ? 0 : Math.max(0, Math.floor((now - battleStartedAt) / 1000));
     return {
       lastDrop,
       battleSeconds,

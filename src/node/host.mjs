@@ -7,6 +7,8 @@ import { renameWithRetry, renameWithRetrySync } from './rename-retry.mjs';
 
 const visibleLog = (entry, role) => !role || !entry.role || entry.role === role;
 const validLogEntry = (entry) => entry && typeof entry === 'object' && !Array.isArray(entry) && Number.isFinite(entry.at);
+const LEASE_KEY_PREFIX = `${TLRuntime.PREFIX}:lease:`;
+const isEphemeralStorageKey = (key) => String(key).startsWith(LEASE_KEY_PREFIX);
 
 const fileReasons = {
   EACCES: '权限不足',
@@ -78,7 +80,9 @@ export function fileStorage(filePath, { debounceMs = 1000, onWarning = (message)
       }
       warn(onWarning, `存储文件无法读取，已重命名为 ${quarantine}，使用空存储启动`);
     } else {
-      for (const [key, value] of Object.entries(loaded)) values.set(key, String(value));
+      for (const [key, value] of Object.entries(loaded)) {
+        if (!isEphemeralStorageKey(key)) values.set(key, String(value));
+      }
     }
   }
 
@@ -92,7 +96,11 @@ export function fileStorage(filePath, { debounceMs = 1000, onWarning = (message)
     timer = null;
     if (!dirty) return;
     try {
-      atomicWriteSync(target, JSON.stringify(Object.fromEntries(values)) + '\n');
+      const persisted = Object.create(null);
+      for (const [key, value] of values) {
+        if (!isEphemeralStorageKey(key)) persisted[key] = value;
+      }
+      atomicWriteSync(target, JSON.stringify(persisted) + '\n');
     } catch (error) {
       writeError = fileOperationError('写入存储文件', target, error);
       scheduleWrite();
@@ -121,11 +129,14 @@ export function fileStorage(filePath, { debounceMs = 1000, onWarning = (message)
       const name = String(key), next = String(value);
       if (values.get(name) === next && values.has(name)) return;
       values.set(name, next);
+      if (isEphemeralStorageKey(name)) return;
       dirty = true;
       scheduleWrite();
     },
     removeItem(key) {
-      if (!values.delete(String(key))) return;
+      const name = String(key);
+      if (!values.delete(name)) return;
+      if (isEphemeralStorageKey(name)) return;
       dirty = true;
       scheduleWrite();
     },

@@ -3299,6 +3299,7 @@ import { TLPolicy } from './policy.mjs';
         const now = Date.now(),
           lease = readStorage(this.leaseKey(), null);
         if (lease?.id !== this.id && lease?.until > now) return false;
+        if (lease?.id === this.id && lease.until - now >= 5000) return true;
         writeStorage(this.leaseKey(), { id: this.id, until: now + 15000 });
         return readStorage(this.leaseKey(), {}).id === this.id;
       }
@@ -3691,7 +3692,7 @@ import { TLPolicy } from './policy.mjs';
             active: s?.pets?.pets.find((entry) => entry.pet.id === s.pets.activePetId) || null,
             eggs: s ? P.petEggs(s).reduce((sum, item) => sum + P.num(item.count), 0) : null,
             list: s?.pets?.pets || null },
-          version: '2.4.1',
+          version: '2.4.2',
         };
       }
       loadTower(roleId) {
@@ -4956,6 +4957,14 @@ import { TLPolicy } from './policy.mjs';
             this.log('自动回复策略已应用');
           } else if (!success && this.petRoomRefused(a, result.message, before)) {
             // Logged and remembered; hatching waits for room.
+          } else if (!success && a.type === 'GEM_SYNTH' && result.data?.role && (() => {
+            const targetId = P.num(a.consumedItems?.[0]?.itemId);
+            if (!(targetId > 0)) return false;
+            const gemCount = (s, id) => P.array(s?.bagItems).reduce((n, b) =>
+              P.num(b?.itemId ?? b?.itemTmpl?.id) === id ? n + Math.max(0, Math.trunc(P.num(b?.count))) : n, 0);
+            return gemCount(after, targetId) < gemCount(before, targetId);
+          })()) {
+            this.log(a.label + '：' + (result.message || '宝石合成失败'), 'warning');
           } else if (!success) {
             this.log(a.label + '：' + (result.message || '操作未成功'), 'warning');
             if (fairClaim) fairForget();

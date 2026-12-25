@@ -4918,7 +4918,7 @@
       upkeepPlans(s, p, ledger, now, farmState, farmPrefs, add, onLocked);
       for (const recycle of recyclePlans(s, p, ledger, now)) add(recycle);
       for (const trade of tradePlans(s, p, now)) add(trade);
-      if (materials && p.gems.enabled) {
+      if (p.gems.enabled) {
         if (p.gems.synth) {
           const bagItems = array(s.bagItems),
             warehouseItems = p.gems.fromWarehouse ? array(s.warehouseItems) : [],
@@ -4955,6 +4955,7 @@
             const activeBagCharm = useCharm ? bagCharm : null;
             if (units < need) continue;
             const key = `GEM_SYNTH:${materialId(representative)}:${need}:${activeCharm ? materialId(activeCharm) : 0}`;
+            if (num(s.warehouseSuppressed?.get(key)) > now) continue;
             if (p.gems.fromWarehouse && bagUnits < need) {
               const withdrawal = withdrawBagShortfall(s, materialId(representative), need, {
                 family: 'gem', key, label: '取出合成用「' + t.name + '」', actionType: 'GEM_SYNTH', now,

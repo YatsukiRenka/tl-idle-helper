@@ -51,6 +51,7 @@ export function PetServices({ service, model = {}, status, rows, columns, onActi
   const [filters, setFilters] = React.useState(defaults);
   const [form, setForm] = React.useState(null);
   const [busy, setBusy] = React.useState(false);
+  const [clockTick, setClockTick] = React.useState(0);
   const request = React.useRef(null);
   const focus = useRequestFocus();
   React.useLayoutEffect(() => { focus('pet-list'); }, [focus]);
@@ -64,6 +65,20 @@ export function PetServices({ service, model = {}, status, rows, columns, onActi
   const current = React.useRef();
   current.current = { model, block, page };
   React.useEffect(() => () => { request.current = null; current.current = null; }, []);
+  React.useEffect(() => {
+    if (service.page === 'care' || page !== 'mine' || !model.serverTime || !model.receivedAt) return undefined;
+    const estNow = model.serverTime + Math.max(0, Date.now() - model.receivedAt);
+    const steps = [];
+    for (const boarded of model.boardedPets || []) {
+      if (boarded.status === 'WAITING' || !(boarded.pair?.readyAt > estNow)) continue;
+      const rem = boarded.pair.readyAt - estNow;
+      steps.push(((rem - 1) % 60000) + 1);
+    }
+    if (!steps.length) return undefined;
+    const delay = Math.max(10, Math.min(...steps) + 10);
+    const timer = setTimeout(() => setClockTick((n) => n + 1), delay);
+    return () => clearTimeout(timer);
+  }, [service.page, page, model.serverTime, model.receivedAt, model.boardedPets, clockTick]);
   const go = name => {
     request.current = null;
     setBusy(false);
@@ -157,8 +172,8 @@ export function PetServices({ service, model = {}, status, rows, columns, onActi
   if (!buttons.some(b => b.key === 'r')) buttons.push({ key:'r', label:'刷新', reason: busy || !online ? block : '',
     run: () => onAction({ name:'listPets' }) });
   buttons.push({ key: 'Esc', label: '返回', run: back });
-  useScreenActions(buttons, JSON.stringify([model.roleId, page, active?.id, active?.stamp, pet?.stamp,
-    model.settingsStamp, form, detail?.revision, filters]));
+  useScreenActions(buttons, JSON.stringify([model.roleId, page, active?.id, active?.stamp, active?.label,
+    active?.reason, pet?.stamp, model.settingsStamp, form, detail?.revision, filters]));
   useActionBarDividers(...(tiny ? [] : [width - 1]));
   const lines = [...(view.intro || []), ...(active?.info || []), reason && active && [reason, 'yellow'],
     !active && (choices.length ? '选项已变化，请用 ↑↓ 重新选择' : view.empty)];

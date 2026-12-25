@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TL挂机助手
 // @namespace    https://github.com/YatsukiRenka/tl-idle-helper
-// @version      2.4.1
+// @version      2.4.2
 // @author       YatsukiRenka（基于 doai 的原作与 JimChan 的衍生版）
 // @description  日常、挂机、成长、装备回收、宝石与工艺；串行动作、资源预算、原页面战斗及每日版本检查。
 // @match        https://tl.jayczee.top/*
@@ -4940,7 +4940,7 @@
       upkeepPlans(s, p, ledger, now, farmState, farmPrefs, add, onLocked);
       for (const recycle of recyclePlans(s, p, ledger, now)) add(recycle);
       for (const trade of tradePlans(s, p, now)) add(trade);
-      if (materials && p.gems.enabled) {
+      if (p.gems.enabled) {
         if (p.gems.synth) {
           const bagItems = array(s.bagItems),
             warehouseItems = p.gems.fromWarehouse ? array(s.warehouseItems) : [],
@@ -4977,6 +4977,7 @@
             const activeBagCharm = useCharm ? bagCharm : null;
             if (units < need) continue;
             const key = `GEM_SYNTH:${materialId(representative)}:${need}:${activeCharm ? materialId(activeCharm) : 0}`;
+            if (num(s.warehouseSuppressed?.get(key)) > now) continue;
             if (p.gems.fromWarehouse && bagUnits < need) {
               const withdrawal = withdrawBagShortfall(s, materialId(representative), need, {
                 family: 'gem', key, label: '取出合成用「' + t.name + '」', actionType: 'GEM_SYNTH', now,
@@ -9387,6 +9388,7 @@ function formatSettingPath(path) {
         const now = Date.now(),
           lease = readStorage(this.leaseKey(), null);
         if (lease?.id !== this.id && lease?.until > now) return false;
+        if (lease?.id === this.id && lease.until - now >= 5000) return true;
         writeStorage(this.leaseKey(), { id: this.id, until: now + 15000 });
         return readStorage(this.leaseKey(), {}).id === this.id;
       }
@@ -9779,7 +9781,7 @@ function formatSettingPath(path) {
             active: s?.pets?.pets.find((entry) => entry.pet.id === s.pets.activePetId) || null,
             eggs: s ? P.petEggs(s).reduce((sum, item) => sum + P.num(item.count), 0) : null,
             list: s?.pets?.pets || null },
-          version: '2.4.1',
+          version: '2.4.2',
         };
       }
       loadTower(roleId) {
@@ -11044,6 +11046,14 @@ function formatSettingPath(path) {
             this.log('自动回复策略已应用');
           } else if (!success && this.petRoomRefused(a, result.message, before)) {
             // Logged and remembered; hatching waits for room.
+          } else if (!success && a.type === 'GEM_SYNTH' && result.data?.role && (() => {
+            const targetId = P.num(a.consumedItems?.[0]?.itemId);
+            if (!(targetId > 0)) return false;
+            const gemCount = (s, id) => P.array(s?.bagItems).reduce((n, b) =>
+              P.num(b?.itemId ?? b?.itemTmpl?.id) === id ? n + Math.max(0, Math.trunc(P.num(b?.count))) : n, 0);
+            return gemCount(after, targetId) < gemCount(before, targetId);
+          })()) {
+            this.log(a.label + '：' + (result.message || '宝石合成失败'), 'warning');
           } else if (!success) {
             this.log(a.label + '：' + (result.message || '操作未成功'), 'warning');
             if (fairClaim) fairForget();
@@ -13813,7 +13823,7 @@ function formatSettingPath(path) {
         if (e.button !== 0 || !this.controller.prefs.fill.enabled) return;
         const slot = e.target.closest?.('.item-slot');
         const root = slot?.closest('div.gem-shop-window, div.smithy-shop-window, div.tailor-shop-window');
-        if (!root || slot.matches('.remove-slot, .highlight-slot')) return;
+        if (!root || slot.matches('.remove-slot, .highlight-slot, button.item-slot')) return;
         if (root.matches('div.tailor-shop-window') && !slot.matches('.cursor-pointer')) return;
         if (!root.matches('div.gem-shop-window')) return setTimeout(() => {
           const repair = root.matches('div.smithy-shop-window') && this.controller.bridge.stores().get('interaction')?.mode === 'SMITHY_REPAIR';
@@ -14277,7 +14287,7 @@ function formatSettingPath(path) {
         this.source = source;
         // Greasy Fork allows a script one update check a day; a copy from GitHub checks hourly.
         this.interval = source.greasyFork ? 24 * HOUR : HOUR;
-        this.currentVersion = '2.4.1';
+        this.currentVersion = '2.4.2';
         this.busy = false;
         this.onChange = () => {};
         this.timer = null;
@@ -14880,7 +14890,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         this.root = this.host.attachShadow({ mode: 'open' });
         const icon = (action, glyph, label) => `<button type="button" class="icon-button" data-action="${action}" aria-label="${label}" title="${label}">${glyph}</button>`;
         this.root.innerHTML = `<style>${CSS}</style><div class="hud"><span class="dot"></span><span class="hud-reason" role="button" tabindex="0"></span><button type="button" class="chip hud-update" data-action="showUpdates" hidden></button><span class="sep income-sep" hidden></span><span class="hud-income" hidden></span><span class="sep"></span>${icon('toggleRun','▶','开始托管')}${icon('stopBattle','■','停止战斗')}${icon('toggleDisguise','◐','开启伪装')}${icon('settingsWindow','⚙','打开设置')}</div>
-          <section class="shell" role="dialog" tabindex="-1" aria-label="TL挂机助手设置" hidden><header class="head"><div class="head-title"><strong>TL挂机助手</strong><button type="button" class="version" data-action="showUpdates" disabled>v2.4.1</button></div><button type="button" class="text-button theme" data-action="theme"></button>${icon('close','✕','关闭设置')}</header>
+          <section class="shell" role="dialog" tabindex="-1" aria-label="TL挂机助手设置" hidden><header class="head"><div class="head-title"><strong>TL挂机助手</strong><button type="button" class="version" data-action="showUpdates" disabled>v2.4.2</button></div><button type="button" class="text-button theme" data-action="theme"></button>${icon('close','✕','关闭设置')}</header>
           <div class="main"><aside class="side"><div class="search-box"><input class="search control-input" aria-label="搜索设置" placeholder="搜索设置…">${icon('clearSearch','✕','清除搜索')}</div>${this.navigationHTML()}</aside><div class="content"><header class="page-header"><strong class="page-title"></strong><span class="dirty"></span></header><div class="body"></div><footer class="footer"><button type="button" class="btn subtle" data-action="revert" hidden>撤销</button><button type="button" class="btn" data-action="save">保存策略</button></footer></div></div></section>`;
         this.hud = this.root.querySelector('.hud');
         if (this.cover) this.hud.classList.toggle('compact', true);
@@ -17351,7 +17361,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
       paintUpdates(u) {
         const chip = this.versionChip, newer = !!u?.newer;
         if (chip) {
-          const text = newer ? '可更新 v' + u.latestVersion : 'v' + (u?.currentVersion || '2.4.1'),
+          const text = newer ? '可更新 v' + u.latestVersion : 'v' + (u?.currentVersion || '2.4.2'),
             title = newer ? '点击查看更新内容' : '';
           if (chip.textContent !== text) chip.textContent = text;
           if (chip.classList.contains('has-update') !== newer) chip.classList.toggle('has-update', newer);

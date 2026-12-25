@@ -2035,7 +2035,7 @@ import { TLRuntime } from '../core/runtime.mjs';
         if (e.button !== 0 || !this.controller.prefs.fill.enabled) return;
         const slot = e.target.closest?.('.item-slot');
         const root = slot?.closest('div.gem-shop-window, div.smithy-shop-window, div.tailor-shop-window');
-        if (!root || slot.matches('.remove-slot, .highlight-slot')) return;
+        if (!root || slot.matches('.remove-slot, .highlight-slot, button.item-slot')) return;
         if (root.matches('div.tailor-shop-window') && !slot.matches('.cursor-pointer')) return;
         if (!root.matches('div.gem-shop-window')) return setTimeout(() => {
           const repair = root.matches('div.smithy-shop-window') && this.controller.bridge.stores().get('interaction')?.mode === 'SMITHY_REPAIR';
