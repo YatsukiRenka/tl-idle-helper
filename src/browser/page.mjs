@@ -76,6 +76,7 @@ import { TLRuntime } from '../core/runtime.mjs';
       ['EXTRACTION_COMMAND', ['extract', 'apply']],
       ['TRIAL_COMMAND', ['claim', 'feed', 'washAttribute', 'washQuality', 'element', 'enter', 'autoContinue', 'surrender', 'inbox', 'exchange']],
       ['RINGS_COMMAND', ['enter', 'surrender', 'inbox', 'exchange']],
+      ['WUHUN_COMMAND', ['enter', 'claim', 'learn', 'upgrade', 'unlock', 'feed', 'exchange', 'merge', 'reroll', 'convert', 'skill']],
       ['QINHUANG_COMMAND', ['CREATE', 'JOIN', 'START', 'LEAVE']],
       ['XIAOXIAO_COMMAND', ['create', 'join', 'leave', 'claim', 'exchange', 'learn', 'exchangeStudyFragment']],
       ['MARKET_COMMAND', ['buy', 'legacyBuy', 'create', 'offer', 'accept', 'cancel', 'legacyCancel', 'withdraw', 'claim']],

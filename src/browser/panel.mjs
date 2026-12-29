@@ -28,7 +28,7 @@ import { TLUpdates } from './updates.mjs';
     const HELP = {
       gearAdvice: '提升指实战评分的变化（输出 × 生存^权重），怪物和生存权重同评分设置。神器建议只比较技能收益，换装还需考虑基础属性。燕侯每条词条在数值范围内随机，范围按 54 件实物估计。“洗炼期望”是把这一条洗成其他词条（不会与另外四条重复）后的平均变化，正数才值得洗；只看已穿戴的燕侯装备。',
       budgetStatus: "默认保留强化、镶宝、星级、鉴定装备和套装部件；自动回收品质1的普通装备。宝石默认目标3级，强化默认目标+3。",
-      activities: "珍珑需15级，伪宋军与熊林需30级。令牌、每日次数会结合游戏返回的资格数据核对。",
+      activities: "珍珑需15级，伪宋军与熊林需30级，追击葛荣需60级（当日击败伪宋军首领2次或千年熊王1次后开启，每日通关1次）。令牌、每日次数与进度会结合游戏返回的资格数据核对。",
       arena: "比武 30 级开放。挑战和领奖需要回洛阳找比武校尉，会中断挂机。点赞不中断。每天 0 点（东八区）结算前的这段时间，托管回洛阳驻守并连续挑战：榜单每 30 秒刷新一次，不受每日挑战次数上限限制，期间不进副本。输给某位玩家后，自身战力比当时高 3% 之前不再挑战他，跨天有效。",
       gear: "比较同一张图上换装前后的每小时击杀；只有下降超过设定值且统计上可信（约 2 个标准差）才换回，换装后出现阵亡也会换回。核对期间不换其他装备。被换下的装备留在背包，不会自动出售。",
       hiddenClaim: "领取前请确认属攻；领错后转换要 5 砂。",
@@ -471,7 +471,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         this.root = this.host.attachShadow({ mode: 'open' });
         const icon = (action, glyph, label) => `<button type="button" class="icon-button" data-action="${action}" aria-label="${label}" title="${label}">${glyph}</button>`;
         this.root.innerHTML = `<style>${CSS}</style><div class="hud"><span class="dot"></span><span class="hud-reason" role="button" tabindex="0"></span><button type="button" class="chip hud-update" data-action="showUpdates" hidden></button><span class="sep income-sep" hidden></span><span class="hud-income" hidden></span><span class="sep"></span>${icon('toggleRun','▶','开始托管')}${icon('stopBattle','■','停止战斗')}${icon('toggleDisguise','◐','开启伪装')}${icon('settingsWindow','⚙','打开设置')}</div>
-          <section class="shell" role="dialog" tabindex="-1" aria-label="TL挂机助手设置" hidden><header class="head"><div class="head-title"><strong>TL挂机助手</strong><button type="button" class="version" data-action="showUpdates" disabled>v2.4.3</button></div><button type="button" class="text-button theme" data-action="theme"></button>${icon('close','✕','关闭设置')}</header>
+          <section class="shell" role="dialog" tabindex="-1" aria-label="TL挂机助手设置" hidden><header class="head"><div class="head-title"><strong>TL挂机助手</strong><button type="button" class="version" data-action="showUpdates" disabled>v2.4.4</button></div><button type="button" class="text-button theme" data-action="theme"></button>${icon('close','✕','关闭设置')}</header>
           <div class="main"><aside class="side"><div class="search-box"><input class="search control-input" aria-label="搜索设置" placeholder="搜索设置…">${icon('clearSearch','✕','清除搜索')}</div>${this.navigationHTML()}</aside><div class="content"><header class="page-header"><strong class="page-title"></strong><span class="dirty"></span></header><div class="body"></div><footer class="footer"><button type="button" class="btn subtle" data-action="revert" hidden>撤销</button><button type="button" class="btn" data-action="save">保存策略</button></footer></div></div></section>`;
         this.hud = this.root.querySelector('.hud');
         if (this.cover) this.hud.classList.toggle('compact', true);
@@ -1569,6 +1569,8 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             f('伪宋军每日最多进入', 'activities.campRuns', { max: 5, unit: '次', dependsOn: 'activities.camp' }) +
             f('熊林', 'activities.bear') +
             f('熊林每日最多进入', 'activities.bearRuns', { unit: '次', dependsOn: 'activities.bear' }) +
+            f('除匪力破三关·追击葛荣', 'activities.gerong', { help: '60级开放，需回洛阳；当日击败伪宋军首领2次或击败千年熊王1次后可挑战，每日通关后不再进入' }) +
+            f('追击葛荣每日最多进入', 'activities.gerongRuns', { unit: '次', dependsOn: 'activities.gerong', help: '限时120秒，失败可重试；当日通关后不再进入' }) +
             f('每日领取天灵丹', 'activities.tianlingClaim', { help: '需回洛阳' }) +
             f('自动使用天灵丹', 'activities.tianlingUse', { help: '没有双倍经验时使用' }) +
             f('自动在线抽奖', 'activities.lotteryDraw', { help: '需回苏州' }) +
@@ -2942,7 +2944,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
       paintUpdates(u) {
         const chip = this.versionChip, newer = !!u?.newer;
         if (chip) {
-          const text = newer ? '可更新 v' + u.latestVersion : 'v' + (u?.currentVersion || '2.4.3'),
+          const text = newer ? '可更新 v' + u.latestVersion : 'v' + (u?.currentVersion || '2.4.4'),
             title = newer ? '点击查看更新内容' : '';
           if (chip.textContent !== text) chip.textContent = text;
           if (chip.classList.contains('has-update') !== newer) chip.classList.toggle('has-update', newer);

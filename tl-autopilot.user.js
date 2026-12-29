@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TL挂机助手
 // @namespace    https://github.com/YatsukiRenka/tl-idle-helper
-// @version      2.4.3
+// @version      2.4.4
 // @author       YatsukiRenka（基于 doai 的原作与 JimChan 的衍生版）
 // @description  日常、挂机、成长、装备回收、宝石与工艺；串行动作、资源预算、原页面战斗及每日版本检查。
 // @match        https://tl.jayczee.top/*
@@ -147,6 +147,8 @@
         campRuns: 5,
         bear: true,
         bearRuns: 1,
+        gerong: true,
+        gerongRuns: 1,
         tianlingClaim: true,
         lotteryDraw: false,
         lotteryTen: true,
@@ -889,6 +891,7 @@
       return id >= 661001 && id <= 661006;
     };
     const isSpirit = eq => !!(eq && (eq.spirit || num(eq.quality, eq.equipTmpl?.qualityBase) === 6));
+    const isWuhun = eq => !!(eq && (eq.wuhun || num(template(eq).slotType) === 14));
     const sectOfEffect = (tid) => (tid >= 660001 && tid <= 660045 ? Math.floor((tid - 660001) / 5) + 1 : 0);
     const isAssignedSectEffect = (eq) => {
       if (!eq) return false;
@@ -928,6 +931,7 @@
       if (!eq) return '';
       if (isQinwu(eq)) return '秦武装备';
       if (isArtifactEquipment(eq, s)) return '神器';
+      if (isWuhun(eq)) return '武魂';
       if (isSpirit(eq)) return '灵装';
       if (isAssignedSectEffect(eq)) return '已赋予门派特效';
       return '';
@@ -3516,7 +3520,7 @@
         unclassifiedExp: 0,
         ops: {},
         arena: { attempts: 0, lost: [] },
-        activities: { zl: 0, camp: 0, bear: 0 },
+        activities: { zl: 0, camp: 0, bear: 0, gerong: 0 },
         invasion: invasionDaily(day),
         tianlingUsedAt: 0,
         petHatched: [],
@@ -3542,7 +3546,7 @@
         out.smeltExp = source.expAccountingVersion === 2 ? Math.max(0, num(source.smeltExp)) : 0;
       out.exp = Math.max(out.exp, out.levelExp + out.skillExp + num(out.smeltExp) + out.unclassifiedExp);
       out.ops = out.ops || {};
-      out.activities = { zl: 0, camp: 0, bear: 0, ...out.activities };
+      out.activities = { zl: 0, camp: 0, bear: 0, gerong: 0, ...out.activities };
       const recycleUsed = out.recycle?.usedByGroup && typeof out.recycle.usedByGroup === 'object' ? out.recycle.usedByGroup : {};
       out.recycle = {
         usedByGroup: Object.fromEntries(
@@ -4766,6 +4770,35 @@
               activity: 'bear',
             }),
           );
+        if (
+          p.activities.gerong &&
+          num(role.level) >= 60 &&
+          num(ledger.activities.gerong) < p.activities.gerongRuns
+        ) {
+          const wuhun = state.wuhun;
+          if (!wuhun || (wuhun.day && ledger.day && wuhun.day !== ledger.day))
+            add(action('WUHUN_COMMAND', { action: 'status' }, '查询追击葛荣资格', 'read', {
+              readOnly: true,
+              responseType: 'WUHUN_RESPONSE',
+              strictErrorId: true,
+              key: 'WUHUN_COMMAND:status',
+            }));
+          else if ((wuhun.bear || num(wuhun.camps) >= 2) && (!wuhun.day || wuhun.day !== wuhun.lastWin) && !holdDungeons)
+            add(
+              action('WUHUN_COMMAND', {
+                action: 'enter',
+                ...(wuhun.revision !== undefined ? { revision: wuhun.revision } : {}),
+                ...(wuhun.day !== undefined ? { day: wuhun.day } : {}),
+              }, '进入除匪力破三关·追击葛荣', 'activity', {
+                requiresTown: true,
+                npc: NPC.camp,
+                activity: 'gerong',
+                responseType: 'WUHUN_RESPONSE',
+                strictErrorId: true,
+                key: 'WUHUN_COMMAND:enter',
+              }),
+            );
+        }
       }
       if (ring) add(ring);
       const invasion = invasionPlan(s, p, ledger, now);
@@ -5700,6 +5733,8 @@ const settingLabels = {
   'activities.campRuns': '伪宋军每日最多进入',
   'activities.bear': '熊林',
   'activities.bearRuns': '熊林每日最多进入',
+  'activities.gerong': '除匪力破三关·追击葛荣',
+  'activities.gerongRuns': '追击葛荣每日最多进入',
   'activities.tianlingClaim': '每日领取天灵丹',
   'activities.tianlingUse': '自动使用天灵丹',
   'activities.lotteryDraw': '自动在线抽奖',
@@ -5978,6 +6013,14 @@ const settingFieldDetails = {
   'activities.zlRuns': Object.freeze({ unit: '次', dependsOn: 'activities.zl' }),
   'activities.campRuns': Object.freeze({ max: 5, unit: '次', dependsOn: 'activities.camp' }),
   'activities.bearRuns': Object.freeze({ unit: '次', dependsOn: 'activities.bear' }),
+  'activities.gerong': Object.freeze({
+    help: '60级开放，需回洛阳；当日击败伪宋军首领2次或击败千年熊王1次后可挑战，每日通关后不再进入',
+  }),
+  'activities.gerongRuns': Object.freeze({
+    unit: '次',
+    help: '限时120秒，失败可重试；当日通关后不再进入',
+    dependsOn: 'activities.gerong',
+  }),
   'activities.tianlingClaim': Object.freeze({ help: '需回洛阳' }),
   'activities.tianlingUse': Object.freeze({ help: '没有双倍经验时使用' }),
   'activities.lotteryDraw': Object.freeze({ help: '需回苏州' }),
@@ -6073,6 +6116,7 @@ const SETTING_DEPENDENCIES = Object.freeze({
   'activities.zlRuns': 'activities.zl',
   'activities.campRuns': 'activities.camp',
   'activities.bearRuns': 'activities.bear',
+  'activities.gerongRuns': 'activities.gerong',
   'activities.lotteryTen': 'activities.lotteryDraw',
   'activities.lotteryBatch': 'activities.lotteryDraw',
   'arena.like': 'arena.enabled',
@@ -6678,10 +6722,11 @@ function formatSettingPath(path) {
     function requestAllowed(action) {
       if (action?.type === 'XIAOXIAO_COMMAND') return ['open', 'join', 'create', 'claim', 'report'].includes(action.payload?.action);
       if (action?.type === 'QINHUANG_COMMAND') return ['BROWSE', 'JOIN', 'CREATE'].includes(action.payload?.action);
+      if (action?.type === 'WUHUN_COMMAND') return ['status', 'enter'].includes(action.payload?.action);
       return ALLOWED.has(action?.type) || (action?.type === 'USE_ITEM' &&
         (action.petHatch === true || action.doubleExp === true || action.ringsPotion === true));
     }
-    const responseHasId = (action) => ['ARENA_COMMAND', 'PET_COMMAND', 'RINGS_COMMAND', 'XIAOXIAO_COMMAND', 'ONLINE_LOTTERY_COMMAND', 'MARKET_COMMAND', 'MATERIAL_FAIR_COMMAND'].includes(action.type) || action.petHatch ||
+    const responseHasId = (action) => ['ARENA_COMMAND', 'PET_COMMAND', 'RINGS_COMMAND', 'WUHUN_COMMAND', 'XIAOXIAO_COMMAND', 'ONLINE_LOTTERY_COMMAND', 'MARKET_COMMAND', 'MATERIAL_FAIR_COMMAND'].includes(action.type) || action.petHatch ||
       (['SHOP_SELL', 'SHOP_SELL_BATCH'].includes(action.type) && action.payload?.requestId != null);
     const responseType = (action) => action.responseType || action.type + '_RESPONSE';
     const responseKey = (action) => JSON.stringify([responseType(action),
@@ -6731,7 +6776,9 @@ function formatSettingPath(path) {
         return requestId == null ? soleSaleOwner : String(requestId) === String(waiter.requestId);
       }
       return packet.type === waiter.responseType && (!responseHasId(waiter) ||
-        packet.data?.requestId === waiter.requestId || (waiter.type === 'RINGS_COMMAND' &&
+        packet.data?.requestId === waiter.requestId ||
+        (waiter.type === 'WUHUN_COMMAND' && packet.requestId === waiter.requestId) ||
+        (waiter.type === 'RINGS_COMMAND' &&
           (packet.requestId ?? packet.ringsRequestId) === waiter.requestId));
     }
     const statsFields = 'wall battle exp expBase gold sell potion hpPotions mpPotions kills deaths hpLost mpUsed low'.split(' ');
@@ -7583,7 +7630,7 @@ function formatSettingPath(path) {
               this.fairRequests.set(packet.payload.requestId, packet.payload.kind);
               if (this.fairRequests.size > 20) this.fairRequests.delete(this.fairRequests.keys().next().value);
             }
-            if (!this.sending && this.waiter && !this.waiter.petHatch && !this.waiter.towerCommand && packet.type === this.waiter.type && !['ARENA_COMMAND', 'PET_COMMAND', 'RINGS_COMMAND', 'XIAOXIAO_COMMAND', 'MARKET_COMMAND', 'MATERIAL_FAIR_COMMAND'].includes(packet.type))
+            if (!this.sending && this.waiter && !this.waiter.petHatch && !this.waiter.towerCommand && packet.type === this.waiter.type && !['ARENA_COMMAND', 'PET_COMMAND', 'RINGS_COMMAND', 'WUHUN_COMMAND', 'XIAOXIAO_COMMAND', 'MARKET_COMMAND', 'MATERIAL_FAIR_COMMAND'].includes(packet.type))
               this.waiter.interference = true;
           } catch {}
         }
@@ -7811,6 +7858,11 @@ function formatSettingPath(path) {
             typeof packet.data.claimedToday !== 'undefined') {
           this.cache.activityStatus.wushuang = copy(packet.data);
           (this.cache.activityStamp || (this.cache.activityStamp = {})).wushuang = Date.now();
+        }
+        if (type === 'WUHUN_RESPONSE' && packet.success && packet.data?.wuhun &&
+            typeof packet.data.wuhun === 'object') {
+          this.cache.activityStatus.wuhun = copy(packet.data.wuhun);
+          (this.cache.activityStamp || (this.cache.activityStamp = {})).wuhun = Date.now();
         }
         const data = packet.data;
         if (type === 'SYSTEM_MSG' && data?.notificationId) {
@@ -8224,7 +8276,7 @@ function formatSettingPath(path) {
       }
       reconnectVisible() { return host.page.reconnectVisible(this); }
       expireActivityStatus() {
-        for (const key of ['zl', 'camp', 'wushuang'])
+        for (const key of ['zl', 'camp', 'wushuang', 'wuhun'])
           if (
             this.cache.activityStatus[key] &&
             Date.now() - P.num(this.cache.activityStamp?.[key]) > 300000
@@ -8267,8 +8319,9 @@ function formatSettingPath(path) {
           'BEAR_ENTER',
         ];
         const nested = [
-          'ARENA_RESPONSE', 'PET_RESPONSE', 'TRIAL_RESPONSE', 'RINGS_RESPONSE', 'XIAOXIAO_RESPONSE', 'XIAOXIAO_STATE', 'ONLINE_LOTTERY_RESPONSE',
+          'ARENA_RESPONSE', 'PET_RESPONSE', 'TRIAL_RESPONSE', 'RINGS_RESPONSE', 'WUHUN_RESPONSE', 'XIAOXIAO_RESPONSE', 'XIAOXIAO_STATE', 'ONLINE_LOTTERY_RESPONSE',
           'MATERIAL_FAIR_RESPONSE',
+          'RECYCLE_RESPONSE',
           'USE_ITEM_RESPONSE',
           'CALC_MONSTER_DROP_RESPONSE',
           'CALC_MAP_DROP_RESPONSE',
@@ -9879,7 +9932,7 @@ function formatSettingPath(path) {
             active: s?.pets?.pets.find((entry) => entry.pet.id === s.pets.activePetId) || null,
             eggs: s ? P.petEggs(s).reduce((sum, item) => sum + P.num(item.count), 0) : null,
             list: s?.pets?.pets || null },
-          version: '2.4.3',
+          version: '2.4.4',
         };
       }
       loadTower(roleId) {
@@ -10362,8 +10415,19 @@ function formatSettingPath(path) {
           delete this.bridge.cache.activityStatus.zl;
         if (type === 'ZL_ENTER_RESPONSE' && packet.success)
           delete this.bridge.cache.activityStatus.zl;
-        if (type === 'CAMP_ENTER_RESPONSE' && packet.success)
+        if (type === 'CAMP_ENTER_RESPONSE' && packet.success) {
           delete this.bridge.cache.activityStatus.camp;
+          delete this.bridge.cache.activityStatus.wuhun;
+        }
+        if (type === 'BEAR_ENTER_RESPONSE' && packet.success)
+          delete this.bridge.cache.activityStatus.wuhun;
+        if (type === 'WUHUN_RESPONSE' && packet.success && packet.data?.entered)
+          delete this.bridge.cache.activityStatus.wuhun;
+        if (type === 'COMBAT_ERROR' && this.activity?.name === 'gerong' &&
+            P.num(this.bridge.character()?.role?.mapId) === this.activity.mapId) {
+          this.activity = null;
+          this.bridge.cache.activityStatus = {};
+        }
         this.paint();
       }
       perfStatus() {
@@ -11132,12 +11196,19 @@ function formatSettingPath(path) {
               delete this.ledger.restock[a.stockItemId];
           }
           if (success && a.activity) {
-            this.ledger.activities[a.activity] = P.num(this.ledger.activities[a.activity]) + 1;
-            this.activity = {
-              name: a.activity,
-              mapId: P.num(after.role.mapId),
-              started: Date.now(),
-            };
+            const entered = a.type !== 'WUHUN_COMMAND' ||
+              (result.data?.entered !== false && P.num(after.role.mapId) !== P.num(before.role.mapId));
+            if (entered) {
+              this.ledger.activities[a.activity] = P.num(this.ledger.activities[a.activity]) + 1;
+              this.activity = {
+                name: a.activity,
+                mapId: P.num(after.role.mapId),
+                started: Date.now(),
+              };
+            } else {
+              this.suppress(a, 300000);
+              this.log(a.label + '：未进入副本，稍后复查', 'warning');
+            }
           }
           if (a.noResponse) {
             this.lastSettings = Date.now();
@@ -11667,7 +11738,7 @@ function formatSettingPath(path) {
         }
         if (!runtime.player || (!runtime.player.isDead && P.num(runtime.player.currentHp) > 0))
           this.lastDeathKey = '';
-        if (this.activity && !special) {
+        if (this.activity && (!special || (this.activity.name === 'gerong' && runtime.stage === 'idle' && now - this.activity.started > 150000))) {
           this.log('活动已离场，继续核对日常次数');
           this.activity = null;
           this.lastDeathKey = '';
@@ -11714,7 +11785,7 @@ function formatSettingPath(path) {
             return;
           }
           if (candidate.family === 'rings' && candidate.requiresTown &&
-              queries.some((q) => q.type === 'ZL_STATUS' || q.type === 'CAMP_STATUS')) return;
+              queries.some((q) => q.type === 'ZL_STATUS' || q.type === 'CAMP_STATUS' || (q.type === 'WUHUN_COMMAND' && q.readOnly))) return;
           if (
             candidate.readOnly && candidate.family === 'rings' || candidate.type === 'UPDATE_SETTINGS' ||
             (candidate.inBattle && !candidate.requiresTown)
@@ -11962,6 +12033,7 @@ function formatSettingPath(path) {
       ['EXTRACTION_COMMAND', ['extract', 'apply']],
       ['TRIAL_COMMAND', ['claim', 'feed', 'washAttribute', 'washQuality', 'element', 'enter', 'autoContinue', 'surrender', 'inbox', 'exchange']],
       ['RINGS_COMMAND', ['enter', 'surrender', 'inbox', 'exchange']],
+      ['WUHUN_COMMAND', ['enter', 'claim', 'learn', 'upgrade', 'unlock', 'feed', 'exchange', 'merge', 'reroll', 'convert', 'skill']],
       ['QINHUANG_COMMAND', ['CREATE', 'JOIN', 'START', 'LEAVE']],
       ['XIAOXIAO_COMMAND', ['create', 'join', 'leave', 'claim', 'exchange', 'learn', 'exchangeStudyFragment']],
       ['MARKET_COMMAND', ['buy', 'legacyBuy', 'create', 'offer', 'accept', 'cancel', 'legacyCancel', 'withdraw', 'claim']],
@@ -14387,7 +14459,7 @@ function formatSettingPath(path) {
         this.source = source;
         // Greasy Fork allows a script one update check a day; a copy from GitHub checks hourly.
         this.interval = source.greasyFork ? 24 * HOUR : HOUR;
-        this.currentVersion = '2.4.3';
+        this.currentVersion = '2.4.4';
         this.busy = false;
         this.onChange = () => {};
         this.timer = null;
@@ -14547,7 +14619,7 @@ function formatSettingPath(path) {
     const HELP = {
       gearAdvice: '提升指实战评分的变化（输出 × 生存^权重），怪物和生存权重同评分设置。神器建议只比较技能收益，换装还需考虑基础属性。燕侯每条词条在数值范围内随机，范围按 54 件实物估计。“洗炼期望”是把这一条洗成其他词条（不会与另外四条重复）后的平均变化，正数才值得洗；只看已穿戴的燕侯装备。',
       budgetStatus: "默认保留强化、镶宝、星级、鉴定装备和套装部件；自动回收品质1的普通装备。宝石默认目标3级，强化默认目标+3。",
-      activities: "珍珑需15级，伪宋军与熊林需30级。令牌、每日次数会结合游戏返回的资格数据核对。",
+      activities: "珍珑需15级，伪宋军与熊林需30级，追击葛荣需60级（当日击败伪宋军首领2次或千年熊王1次后开启，每日通关1次）。令牌、每日次数与进度会结合游戏返回的资格数据核对。",
       arena: "比武 30 级开放。挑战和领奖需要回洛阳找比武校尉，会中断挂机。点赞不中断。每天 0 点（东八区）结算前的这段时间，托管回洛阳驻守并连续挑战：榜单每 30 秒刷新一次，不受每日挑战次数上限限制，期间不进副本。输给某位玩家后，自身战力比当时高 3% 之前不再挑战他，跨天有效。",
       gear: "比较同一张图上换装前后的每小时击杀；只有下降超过设定值且统计上可信（约 2 个标准差）才换回，换装后出现阵亡也会换回。核对期间不换其他装备。被换下的装备留在背包，不会自动出售。",
       hiddenClaim: "领取前请确认属攻；领错后转换要 5 砂。",
@@ -14990,7 +15062,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
         this.root = this.host.attachShadow({ mode: 'open' });
         const icon = (action, glyph, label) => `<button type="button" class="icon-button" data-action="${action}" aria-label="${label}" title="${label}">${glyph}</button>`;
         this.root.innerHTML = `<style>${CSS}</style><div class="hud"><span class="dot"></span><span class="hud-reason" role="button" tabindex="0"></span><button type="button" class="chip hud-update" data-action="showUpdates" hidden></button><span class="sep income-sep" hidden></span><span class="hud-income" hidden></span><span class="sep"></span>${icon('toggleRun','▶','开始托管')}${icon('stopBattle','■','停止战斗')}${icon('toggleDisguise','◐','开启伪装')}${icon('settingsWindow','⚙','打开设置')}</div>
-          <section class="shell" role="dialog" tabindex="-1" aria-label="TL挂机助手设置" hidden><header class="head"><div class="head-title"><strong>TL挂机助手</strong><button type="button" class="version" data-action="showUpdates" disabled>v2.4.3</button></div><button type="button" class="text-button theme" data-action="theme"></button>${icon('close','✕','关闭设置')}</header>
+          <section class="shell" role="dialog" tabindex="-1" aria-label="TL挂机助手设置" hidden><header class="head"><div class="head-title"><strong>TL挂机助手</strong><button type="button" class="version" data-action="showUpdates" disabled>v2.4.4</button></div><button type="button" class="text-button theme" data-action="theme"></button>${icon('close','✕','关闭设置')}</header>
           <div class="main"><aside class="side"><div class="search-box"><input class="search control-input" aria-label="搜索设置" placeholder="搜索设置…">${icon('clearSearch','✕','清除搜索')}</div>${this.navigationHTML()}</aside><div class="content"><header class="page-header"><strong class="page-title"></strong><span class="dirty"></span></header><div class="body"></div><footer class="footer"><button type="button" class="btn subtle" data-action="revert" hidden>撤销</button><button type="button" class="btn" data-action="save">保存策略</button></footer></div></div></section>`;
         this.hud = this.root.querySelector('.hud');
         if (this.cover) this.hud.classList.toggle('compact', true);
@@ -16088,6 +16160,8 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             f('伪宋军每日最多进入', 'activities.campRuns', { max: 5, unit: '次', dependsOn: 'activities.camp' }) +
             f('熊林', 'activities.bear') +
             f('熊林每日最多进入', 'activities.bearRuns', { unit: '次', dependsOn: 'activities.bear' }) +
+            f('除匪力破三关·追击葛荣', 'activities.gerong', { help: '60级开放，需回洛阳；当日击败伪宋军首领2次或击败千年熊王1次后可挑战，每日通关后不再进入' }) +
+            f('追击葛荣每日最多进入', 'activities.gerongRuns', { unit: '次', dependsOn: 'activities.gerong', help: '限时120秒，失败可重试；当日通关后不再进入' }) +
             f('每日领取天灵丹', 'activities.tianlingClaim', { help: '需回洛阳' }) +
             f('自动使用天灵丹', 'activities.tianlingUse', { help: '没有双倍经验时使用' }) +
             f('自动在线抽奖', 'activities.lotteryDraw', { help: '需回苏州' }) +
@@ -17461,7 +17535,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
       paintUpdates(u) {
         const chip = this.versionChip, newer = !!u?.newer;
         if (chip) {
-          const text = newer ? '可更新 v' + u.latestVersion : 'v' + (u?.currentVersion || '2.4.3'),
+          const text = newer ? '可更新 v' + u.latestVersion : 'v' + (u?.currentVersion || '2.4.4'),
             title = newer ? '点击查看更新内容' : '';
           if (chip.textContent !== text) chip.textContent = text;
           if (chip.classList.contains('has-update') !== newer) chip.classList.toggle('has-update', newer);

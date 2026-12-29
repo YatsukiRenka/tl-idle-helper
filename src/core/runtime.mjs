@@ -493,10 +493,11 @@ import { TLPolicy } from './policy.mjs';
     function requestAllowed(action) {
       if (action?.type === 'XIAOXIAO_COMMAND') return ['open', 'join', 'create', 'claim', 'report'].includes(action.payload?.action);
       if (action?.type === 'QINHUANG_COMMAND') return ['BROWSE', 'JOIN', 'CREATE'].includes(action.payload?.action);
+      if (action?.type === 'WUHUN_COMMAND') return ['status', 'enter'].includes(action.payload?.action);
       return ALLOWED.has(action?.type) || (action?.type === 'USE_ITEM' &&
         (action.petHatch === true || action.doubleExp === true || action.ringsPotion === true));
     }
-    const responseHasId = (action) => ['ARENA_COMMAND', 'PET_COMMAND', 'RINGS_COMMAND', 'XIAOXIAO_COMMAND', 'ONLINE_LOTTERY_COMMAND', 'MARKET_COMMAND', 'MATERIAL_FAIR_COMMAND'].includes(action.type) || action.petHatch ||
+    const responseHasId = (action) => ['ARENA_COMMAND', 'PET_COMMAND', 'RINGS_COMMAND', 'WUHUN_COMMAND', 'XIAOXIAO_COMMAND', 'ONLINE_LOTTERY_COMMAND', 'MARKET_COMMAND', 'MATERIAL_FAIR_COMMAND'].includes(action.type) || action.petHatch ||
       (['SHOP_SELL', 'SHOP_SELL_BATCH'].includes(action.type) && action.payload?.requestId != null);
     const responseType = (action) => action.responseType || action.type + '_RESPONSE';
     const responseKey = (action) => JSON.stringify([responseType(action),
@@ -546,7 +547,9 @@ import { TLPolicy } from './policy.mjs';
         return requestId == null ? soleSaleOwner : String(requestId) === String(waiter.requestId);
       }
       return packet.type === waiter.responseType && (!responseHasId(waiter) ||
-        packet.data?.requestId === waiter.requestId || (waiter.type === 'RINGS_COMMAND' &&
+        packet.data?.requestId === waiter.requestId ||
+        (waiter.type === 'WUHUN_COMMAND' && packet.requestId === waiter.requestId) ||
+        (waiter.type === 'RINGS_COMMAND' &&
           (packet.requestId ?? packet.ringsRequestId) === waiter.requestId));
     }
     const statsFields = 'wall battle exp expBase gold sell potion hpPotions mpPotions kills deaths hpLost mpUsed low'.split(' ');
@@ -1398,7 +1401,7 @@ import { TLPolicy } from './policy.mjs';
               this.fairRequests.set(packet.payload.requestId, packet.payload.kind);
               if (this.fairRequests.size > 20) this.fairRequests.delete(this.fairRequests.keys().next().value);
             }
-            if (!this.sending && this.waiter && !this.waiter.petHatch && !this.waiter.towerCommand && packet.type === this.waiter.type && !['ARENA_COMMAND', 'PET_COMMAND', 'RINGS_COMMAND', 'XIAOXIAO_COMMAND', 'MARKET_COMMAND', 'MATERIAL_FAIR_COMMAND'].includes(packet.type))
+            if (!this.sending && this.waiter && !this.waiter.petHatch && !this.waiter.towerCommand && packet.type === this.waiter.type && !['ARENA_COMMAND', 'PET_COMMAND', 'RINGS_COMMAND', 'WUHUN_COMMAND', 'XIAOXIAO_COMMAND', 'MARKET_COMMAND', 'MATERIAL_FAIR_COMMAND'].includes(packet.type))
               this.waiter.interference = true;
           } catch {}
         }
@@ -1626,6 +1629,11 @@ import { TLPolicy } from './policy.mjs';
             typeof packet.data.claimedToday !== 'undefined') {
           this.cache.activityStatus.wushuang = copy(packet.data);
           (this.cache.activityStamp || (this.cache.activityStamp = {})).wushuang = Date.now();
+        }
+        if (type === 'WUHUN_RESPONSE' && packet.success && packet.data?.wuhun &&
+            typeof packet.data.wuhun === 'object') {
+          this.cache.activityStatus.wuhun = copy(packet.data.wuhun);
+          (this.cache.activityStamp || (this.cache.activityStamp = {})).wuhun = Date.now();
         }
         const data = packet.data;
         if (type === 'SYSTEM_MSG' && data?.notificationId) {
@@ -2039,7 +2047,7 @@ import { TLPolicy } from './policy.mjs';
       }
       reconnectVisible() { return host.page.reconnectVisible(this); }
       expireActivityStatus() {
-        for (const key of ['zl', 'camp', 'wushuang'])
+        for (const key of ['zl', 'camp', 'wushuang', 'wuhun'])
           if (
             this.cache.activityStatus[key] &&
             Date.now() - P.num(this.cache.activityStamp?.[key]) > 300000
@@ -2082,8 +2090,9 @@ import { TLPolicy } from './policy.mjs';
           'BEAR_ENTER',
         ];
         const nested = [
-          'ARENA_RESPONSE', 'PET_RESPONSE', 'TRIAL_RESPONSE', 'RINGS_RESPONSE', 'XIAOXIAO_RESPONSE', 'XIAOXIAO_STATE', 'ONLINE_LOTTERY_RESPONSE',
+          'ARENA_RESPONSE', 'PET_RESPONSE', 'TRIAL_RESPONSE', 'RINGS_RESPONSE', 'WUHUN_RESPONSE', 'XIAOXIAO_RESPONSE', 'XIAOXIAO_STATE', 'ONLINE_LOTTERY_RESPONSE',
           'MATERIAL_FAIR_RESPONSE',
+          'RECYCLE_RESPONSE',
           'USE_ITEM_RESPONSE',
           'CALC_MONSTER_DROP_RESPONSE',
           'CALC_MAP_DROP_RESPONSE',
@@ -3694,7 +3703,7 @@ import { TLPolicy } from './policy.mjs';
             active: s?.pets?.pets.find((entry) => entry.pet.id === s.pets.activePetId) || null,
             eggs: s ? P.petEggs(s).reduce((sum, item) => sum + P.num(item.count), 0) : null,
             list: s?.pets?.pets || null },
-          version: '2.4.3',
+          version: '2.4.4',
         };
       }
       loadTower(roleId) {
@@ -4177,8 +4186,19 @@ import { TLPolicy } from './policy.mjs';
           delete this.bridge.cache.activityStatus.zl;
         if (type === 'ZL_ENTER_RESPONSE' && packet.success)
           delete this.bridge.cache.activityStatus.zl;
-        if (type === 'CAMP_ENTER_RESPONSE' && packet.success)
+        if (type === 'CAMP_ENTER_RESPONSE' && packet.success) {
           delete this.bridge.cache.activityStatus.camp;
+          delete this.bridge.cache.activityStatus.wuhun;
+        }
+        if (type === 'BEAR_ENTER_RESPONSE' && packet.success)
+          delete this.bridge.cache.activityStatus.wuhun;
+        if (type === 'WUHUN_RESPONSE' && packet.success && packet.data?.entered)
+          delete this.bridge.cache.activityStatus.wuhun;
+        if (type === 'COMBAT_ERROR' && this.activity?.name === 'gerong' &&
+            P.num(this.bridge.character()?.role?.mapId) === this.activity.mapId) {
+          this.activity = null;
+          this.bridge.cache.activityStatus = {};
+        }
         this.paint();
       }
       perfStatus() {
@@ -4947,12 +4967,19 @@ import { TLPolicy } from './policy.mjs';
               delete this.ledger.restock[a.stockItemId];
           }
           if (success && a.activity) {
-            this.ledger.activities[a.activity] = P.num(this.ledger.activities[a.activity]) + 1;
-            this.activity = {
-              name: a.activity,
-              mapId: P.num(after.role.mapId),
-              started: Date.now(),
-            };
+            const entered = a.type !== 'WUHUN_COMMAND' ||
+              (result.data?.entered !== false && P.num(after.role.mapId) !== P.num(before.role.mapId));
+            if (entered) {
+              this.ledger.activities[a.activity] = P.num(this.ledger.activities[a.activity]) + 1;
+              this.activity = {
+                name: a.activity,
+                mapId: P.num(after.role.mapId),
+                started: Date.now(),
+              };
+            } else {
+              this.suppress(a, 300000);
+              this.log(a.label + '：未进入副本，稍后复查', 'warning');
+            }
           }
           if (a.noResponse) {
             this.lastSettings = Date.now();
@@ -5482,7 +5509,7 @@ import { TLPolicy } from './policy.mjs';
         }
         if (!runtime.player || (!runtime.player.isDead && P.num(runtime.player.currentHp) > 0))
           this.lastDeathKey = '';
-        if (this.activity && !special) {
+        if (this.activity && (!special || (this.activity.name === 'gerong' && runtime.stage === 'idle' && now - this.activity.started > 150000))) {
           this.log('活动已离场，继续核对日常次数');
           this.activity = null;
           this.lastDeathKey = '';
@@ -5529,7 +5556,7 @@ import { TLPolicy } from './policy.mjs';
             return;
           }
           if (candidate.family === 'rings' && candidate.requiresTown &&
-              queries.some((q) => q.type === 'ZL_STATUS' || q.type === 'CAMP_STATUS')) return;
+              queries.some((q) => q.type === 'ZL_STATUS' || q.type === 'CAMP_STATUS' || (q.type === 'WUHUN_COMMAND' && q.readOnly))) return;
           if (
             candidate.readOnly && candidate.family === 'rings' || candidate.type === 'UPDATE_SETTINGS' ||
             (candidate.inBattle && !candidate.requiresTown)

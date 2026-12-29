@@ -125,6 +125,8 @@
         campRuns: 5,
         bear: true,
         bearRuns: 1,
+        gerong: true,
+        gerongRuns: 1,
         tianlingClaim: true,
         lotteryDraw: false,
         lotteryTen: true,
@@ -867,6 +869,7 @@
       return id >= 661001 && id <= 661006;
     };
     const isSpirit = eq => !!(eq && (eq.spirit || num(eq.quality, eq.equipTmpl?.qualityBase) === 6));
+    const isWuhun = eq => !!(eq && (eq.wuhun || num(template(eq).slotType) === 14));
     const sectOfEffect = (tid) => (tid >= 660001 && tid <= 660045 ? Math.floor((tid - 660001) / 5) + 1 : 0);
     const isAssignedSectEffect = (eq) => {
       if (!eq) return false;
@@ -906,6 +909,7 @@
       if (!eq) return '';
       if (isQinwu(eq)) return '秦武装备';
       if (isArtifactEquipment(eq, s)) return '神器';
+      if (isWuhun(eq)) return '武魂';
       if (isSpirit(eq)) return '灵装';
       if (isAssignedSectEffect(eq)) return '已赋予门派特效';
       return '';
@@ -3494,7 +3498,7 @@
         unclassifiedExp: 0,
         ops: {},
         arena: { attempts: 0, lost: [] },
-        activities: { zl: 0, camp: 0, bear: 0 },
+        activities: { zl: 0, camp: 0, bear: 0, gerong: 0 },
         invasion: invasionDaily(day),
         tianlingUsedAt: 0,
         petHatched: [],
@@ -3520,7 +3524,7 @@
         out.smeltExp = source.expAccountingVersion === 2 ? Math.max(0, num(source.smeltExp)) : 0;
       out.exp = Math.max(out.exp, out.levelExp + out.skillExp + num(out.smeltExp) + out.unclassifiedExp);
       out.ops = out.ops || {};
-      out.activities = { zl: 0, camp: 0, bear: 0, ...out.activities };
+      out.activities = { zl: 0, camp: 0, bear: 0, gerong: 0, ...out.activities };
       const recycleUsed = out.recycle?.usedByGroup && typeof out.recycle.usedByGroup === 'object' ? out.recycle.usedByGroup : {};
       out.recycle = {
         usedByGroup: Object.fromEntries(
@@ -4744,6 +4748,35 @@
               activity: 'bear',
             }),
           );
+        if (
+          p.activities.gerong &&
+          num(role.level) >= 60 &&
+          num(ledger.activities.gerong) < p.activities.gerongRuns
+        ) {
+          const wuhun = state.wuhun;
+          if (!wuhun || (wuhun.day && ledger.day && wuhun.day !== ledger.day))
+            add(action('WUHUN_COMMAND', { action: 'status' }, '查询追击葛荣资格', 'read', {
+              readOnly: true,
+              responseType: 'WUHUN_RESPONSE',
+              strictErrorId: true,
+              key: 'WUHUN_COMMAND:status',
+            }));
+          else if ((wuhun.bear || num(wuhun.camps) >= 2) && (!wuhun.day || wuhun.day !== wuhun.lastWin) && !holdDungeons)
+            add(
+              action('WUHUN_COMMAND', {
+                action: 'enter',
+                ...(wuhun.revision !== undefined ? { revision: wuhun.revision } : {}),
+                ...(wuhun.day !== undefined ? { day: wuhun.day } : {}),
+              }, '进入除匪力破三关·追击葛荣', 'activity', {
+                requiresTown: true,
+                npc: NPC.camp,
+                activity: 'gerong',
+                responseType: 'WUHUN_RESPONSE',
+                strictErrorId: true,
+                key: 'WUHUN_COMMAND:enter',
+              }),
+            );
+        }
       }
       if (ring) add(ring);
       const invasion = invasionPlan(s, p, ledger, now);
