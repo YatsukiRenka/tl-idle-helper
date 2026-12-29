@@ -461,7 +461,7 @@ const settingFieldDetails = {
     showWhen: Object.freeze({ path: 'gems.synthMode', value: 'optimal' }),
     help: '仅智能成本最优模式下生效：缺少对应合成符（3～4级需低级符，5级及以上需高级符）时跳过3级及以上宝石合成。',
   }),
-  'gems.maxLevel': Object.freeze({ max: 6, unit: '级' }),
+  'gems.maxLevel': Object.freeze({ max: 9, unit: '级' }),
   'gems.minSynthSuccess': Object.freeze({
     max: 100,
     unit: '%',

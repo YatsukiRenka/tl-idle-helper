@@ -58,7 +58,17 @@
       20: 'fireIgnoreDef',
       21: 'poisonIgnoreDef',
       22: 'holyIgnoreDef',
+      23: 'strength',
+      24: 'spirit',
+      25: 'vitality',
+      26: 'concentration',
+      27: 'agility',
     };
+    const PRIMARY_KEYS = ['strength', 'spirit', 'vitality', 'concentration', 'agility'];
+    const PRIMARY_CONVERSION_STATS = ['extAtk', 'intAtk', 'hp', 'extDef', 'mp', 'intDef',
+      'precision', 'avoidance', 'critRate', 'critDef'];
+    const PRIMARY_CONVERSION_SOURCE = [0, 1, 2, 2, 3, 3, 4, 4, 4, 4];
+    const MAX_GEM_LEVEL = 9;
     const IGNORE_RESISTANCE_WEIGHTS = { iceIgnoreDef: 'iceAtk', fireIgnoreDef: 'fireAtk',
       poisonIgnoreDef: 'poisonAtk', holyIgnoreDef: 'holyAtk' };
     const STAT_KEYS = [...Object.keys(WEIGHTS), ...Object.keys(IGNORE_RESISTANCE_WEIGHTS)];
@@ -69,9 +79,9 @@
     };
     function gemFitsSlot(gemType, slotType) {
       const slot = num(slotType);
-      if (gemType === '胜利宝石') return [1, 4, 6, 7, 8, 11, 12, 13].includes(slot);
-      if (GEM_TYPES.attack.includes(gemType)) return [1, 6, 7, 8, 11, 12, 13].includes(slot);
-      return GEM_TYPES.defense.includes(gemType) && [2, 3, 4, 5, 9, 10, 13].includes(slot);
+      if (gemType === '胜利宝石') return [1, 4, 6, 7, 8, 11, 12, 13, 14].includes(slot);
+      if (GEM_TYPES.attack.includes(gemType)) return [1, 6, 7, 8, 11, 12, 13, 14].includes(slot);
+      return GEM_TYPES.defense.includes(gemType) && [2, 3, 4, 5, 9, 10, 13, 14].includes(slot);
     }
     const NPC = {
       petKeeper: 'npc_pet_keeper',
@@ -753,7 +763,7 @@
       p.tickMs = Math.max(700, Math.min(MAX_TIMER_MS, integer(p.tickMs, 1000)));
       p.requestTimeoutMs = Math.max(6000, Math.min(MAX_TIMER_MS, integer(p.requestTimeoutMs, 10000)));
       p.warehouse.minQuality = Math.min(5, Math.max(1, integer(p.warehouse.minQuality, 3)));
-      p.gems.maxLevel = Math.min(6, Math.max(1, integer(p.gems.maxLevel, 3)));
+      p.gems.maxLevel = Math.min(MAX_GEM_LEVEL, Math.max(1, integer(p.gems.maxLevel, 3)));
       if (!['success', 'optimal'].includes(p.gems.synthMode)) p.gems.synthMode = 'success';
       p.gems.requireCharmFromLevel3 = typeof p.gems.requireCharmFromLevel3 === 'boolean' ? p.gems.requireCharmFromLevel3 : true;
       const lockMinQuality = Number(p.lock.minQuality);
@@ -1163,7 +1173,30 @@
           return [key, level === 1 || level === 2 ? Math.round(value * (10 + level) / 10) : value];
         }));
     }
-    function equipmentStats(eq, gemInfos) {
+    function primaryDeltaFromValues(values) {
+      return PRIMARY_KEYS.map((key) => num(values?.[key]) + num(values?.allPrimary));
+    }
+    function primaryConversionStats(primary, delta, baseTotals = primary?.total) {
+      if (!primary || !Array.isArray(primary.rates) || !Array.isArray(baseTotals) || !delta.some(Boolean)) return {};
+      const out = {};
+      PRIMARY_CONVERSION_STATS.forEach((stat, index) => {
+        const source = PRIMARY_CONVERSION_SOURCE[index];
+        const rate = num(primary.rates[index]), base = num(baseTotals[source]);
+        const gain = Math.floor((base + num(delta[source])) * rate / 100) - Math.floor(base * rate / 100);
+        if (gain) out[stat] = (out[stat] || 0) + gain;
+      });
+      return out;
+    }
+    function gemEffectiveStats(gem, primary) {
+      const raw = gemAttributeStats(gem);
+      const converted = primaryConversionStats(primary, primaryDeltaFromValues(raw));
+      if (!Object.keys(converted).length) return raw;
+      const out = { ...raw };
+      for (const key of PRIMARY_KEYS) delete out[key];
+      addStats(out, converted);
+      return out;
+    }
+    function equipmentStats(eq, gemInfos, primary) {
       const t = template(eq),
         base = stats(t.baseStats),
         out = {};
@@ -1186,6 +1219,14 @@
         if (id <= 0) continue;
         const gem = gemOf(eq, gemInfos, id);
         addStats(out, gemAttributeStats(gem));
+      }
+      if (primary && Array.isArray(primary.rates) && Array.isArray(primary.total)) {
+        const eqPrimary = primaryDeltaFromValues(out);
+        if (eqPrimary.some(Boolean)) {
+          const baseTotals = eq?.isEquipped
+            ? primary.total.map((v, i) => num(v) - eqPrimary[i]) : primary.total;
+          addStats(out, primaryConversionStats(primary, eqPrimary, baseTotals));
+        }
       }
       return out;
     }
@@ -1250,7 +1291,7 @@
             if (known) return [id, true, known.slotType];
             const item = array(state.equipments).find((e) => num(e.tmplId || template(e).id) === num(id));
             return [id, !!item, template(item).slotType];
-          })]), items.map((e) => wornReplaceable(e, state))]);
+          })]), items.map((e) => wornReplaceable(e, state)), state.primary?.rates, state.primary?.total]);
       if (scoringPass?.state === state) scoringPass.worn = key;
       return key;
     }
@@ -1284,7 +1325,7 @@
     }
     function equipmentScoreFrom(eq, state, prefs) {
       const weights = gearWeights(state, prefs), ctx = combatContext(state, prefs);
-      const fallback = () => scoreStats(equipmentStats(eq, state?.gemInfos), weights);
+      const fallback = () => scoreStats(equipmentStats(eq, state?.gemInfos, state?.primary), weights);
       if (!ctx) return fallback();
       const key = wornSignature(state) + ':' + scoringKey([equipmentInputs(eq, state), weights]);
       return scoreMemo(ctx, 'equipment', key, () => {
@@ -1334,7 +1375,7 @@
     function gemScoreOrder(state, prefs, tie = () => 0, gems = array(state.bagItems).filter((b) => b.itemTmpl)) {
       const scores = new Map();
       for (const gem of gems)
-        scores.set(gem, statScore(gemAttributeStats(gem.itemTmpl), state, prefs));
+        scores.set(gem, statScore(gemEffectiveStats(gem.itemTmpl, state?.primary), state, prefs));
       return (a, b) => scores.get(b) - scores.get(a) || tie(a, b);
     }
     function statScore(values, state, prefs) {
@@ -1358,6 +1399,17 @@
     function sumEquipment(items, state) {
       const out = {};
       for (const item of items) addStats(out, equipmentStats(item, state.gemInfos));
+      if (state?.primary && Array.isArray(state.primary.rates) && Array.isArray(state.primary.total)) {
+        const itemDelta = primaryDeltaFromValues(out);
+        const wornRaw = {};
+        for (const worn of array(state.equipments).filter((e) => !!e.isEquipped))
+          addStats(wornRaw, equipmentStats(worn, state.gemInfos));
+        const wornDelta = primaryDeltaFromValues(wornRaw);
+        if (itemDelta.some(Boolean) || wornDelta.some(Boolean)) {
+          const baseTotals = state.primary.total.map((v, i) => num(v) - wornDelta[i]);
+          addStats(out, primaryConversionStats(state.primary, itemDelta, baseTotals));
+        }
+      }
       return out;
     }
     function wornBaseline(state, ctx) {
@@ -2122,7 +2174,7 @@
     }
     function gemSynthUsable(bag, s) {
       return gemUsable(bag, s) && bag.itemTmpl.gemAttributes == null &&
-        Number.isInteger(num(bag.itemTmpl.gemLevel)) && num(bag.itemTmpl.gemLevel) < 6;
+        Number.isInteger(num(bag.itemTmpl.gemLevel)) && num(bag.itemTmpl.gemLevel) < MAX_GEM_LEVEL;
     }
     function standardGemType(type) {
       return GEM_TYPES.attack.includes(type) || GEM_TYPES.defense.includes(type);
@@ -2132,27 +2184,24 @@
       return (
         bagUsable(s, bag) &&
         num(t.gemLevel) >= 1 &&
-        num(t.gemLevel) <= 6 &&
+        num(t.gemLevel) <= MAX_GEM_LEVEL &&
         Number.isInteger(num(t.gemLevel)) &&
         !!GEM_ATTR[num(t.subType)] &&
         standardGemType(t.gemType)
       );
     }
     const gemTemplate = (s, id) => lookup(s.gemInfos, id) || bagItem(s, id)?.itemTmpl || null;
+    const fourthHoleBlocked = (gem) => /^(红宝石|血精石)\(\d+级\)$/.test(String(gem?.name || ''));
+    function canInlayGemAt(s, holes, candidate, index) {
+      if (!Array.isArray(holes) || holes[index] !== 0) return false;
+      const gem = candidate?.itemTmpl || candidate || {};
+      if (!gem.gemType) return false;
+      if (index === 3) return !fourthHoleBlocked(gem);
+      const firstThree = holes.slice(0, 3).filter((id) => id > 0).map((id) => gemTemplate(s, id));
+      return !firstThree.some((g) => !g || g.gemType === gem.gemType);
+    }
     function canInlayGemType(s, holes, candidate) {
-      const gem = candidate?.itemTmpl || candidate || {},
-        gemType = gem.gemType,
-        firstOpen = holes.findIndex((id) => id === 0);
-      if (firstOpen === 3 && /^(红宝石|血精石)\(\d+级\)$/.test(String(gem.name || ''))) return false;
-      const current = holes.filter((id) => id > 0).map((id) => gemTemplate(s, id));
-      const sameTypeCount = current.filter((gem) => gem?.gemType === gemType).length;
-      if (sameTypeCount === 0) return true;
-      if (current.some((gem) => !gem)) return false;
-      return (
-        sameTypeCount === 1 &&
-        firstOpen === 3 &&
-        holes.slice(0, 3).every((id) => id > 0)
-      );
+      return Array.isArray(holes) && holes.some((_, index) => canInlayGemAt(s, holes, candidate, index));
     }
     function requiresAdvancedGemRemoval(gem) {
       const template = gem?.itemTmpl || gem;
@@ -2181,24 +2230,26 @@
         ![5058, 5059, 5069, 5060].includes(materialId(bag));
     }
     function charmCompatible(s, bag, kind, gem) {
+      const id = materialId(bag);
       const embedded =
         kind === 'remove' &&
         gem?.itemTmpl &&
         (!!gem.itemTmpl.gemAttributes ||
           (num(gem.itemTmpl.gemLevel) >= 1 &&
-            num(gem.itemTmpl.gemLevel) <= 6 &&
+            num(gem.itemTmpl.gemLevel) <= MAX_GEM_LEVEL &&
             !!GEM_ATTR[num(gem.itemTmpl.subType)]));
       const usable = kind === 'synth' ? gemSynthUsable(gem, s)
         : kind === 'inlay' ? gemUsable(gem, s) : legacyWorkshopGem(s, gem);
       const matchesKind = kind === 'inlay' ? manualInlayCharm(s, bag) : gemCharmKind(s, bag) === kind;
+      const fixedCharm = [5055, 5058, 5059, 5060, 5069].includes(id);
       if (
         !matchesKind ||
         !(embedded || usable) ||
-        (kind === 'remove' && materialId(bag) === 5055 && requiresAdvancedGemRemoval(gem)) ||
-        (kind !== 'inlay' && !materialSupports(bag, '宝石', num(gem.itemTmpl.gemLevel)))
+        (kind === 'remove' && id === 5055 && requiresAdvancedGemRemoval(gem)) ||
+        (kind !== 'inlay' && !fixedCharm && !materialSupports(bag, '宝石', num(gem.itemTmpl.gemLevel)))
       )
         return false;
-      return kind !== 'synth' || materialId(bag) === (num(gem.itemTmpl.gemLevel) <= 4 ? 5058 : 5059);
+      return kind !== 'synth' || id === (num(gem.itemTmpl.gemLevel) <= 4 ? 5058 : 5059);
     }
     function gemCharm(s, kind, gem) {
       return (
@@ -2206,8 +2257,8 @@
           .filter((b) => charmCompatible(s, b, kind, gem))
           .sort(
             (a, b) =>
-              (itemRange(a.itemTmpl, '宝石')?.max || 6) -
-                (itemRange(b.itemTmpl, '宝石')?.max || 6) ||
+              (itemRange(a.itemTmpl, '宝石')?.max || MAX_GEM_LEVEL) -
+                (itemRange(b.itemTmpl, '宝石')?.max || MAX_GEM_LEVEL) ||
               num(a.itemTmpl.price) - num(b.itemTmpl.price) ||
               num(a.id) - num(b.id),
           )[0] || null
@@ -2319,7 +2370,7 @@
                 num(bag.itemTmpl.subType) !== num(t.subType),
             )
           )
-            return fail('合成宝石必须同模板、同等级，且未达到6级');
+            return fail('合成宝石必须同模板、同等级，且未达到9级');
           if (
             payload.charmBagItemId != null &&
             !charmCompatible(s, byId(payload.charmBagItemId), 'synth', first)
@@ -2373,8 +2424,11 @@
             !materialSupports(gem, '装备', level)
           )
             return fail('镶嵌需要开放孔位、足够宝石及适用部位/等级');
-          const current = holes.filter((id) => id > 0).map((id) => gemTemplate(s, id));
-          if (current.some((g) => !g) || !canInlayGemType(s, holes, gem.itemTmpl))
+          const slotIndex = payload.gemSlotIndex == null ? null : num(payload.gemSlotIndex, -1);
+          const slotOk = slotIndex == null
+            ? canInlayGemType(s, holes, gem.itemTmpl)
+            : Number.isInteger(slotIndex) && canInlayGemAt(s, holes, gem.itemTmpl, slotIndex);
+          if (!slotOk)
             return fail('已镶宝石数据不完整或与新宝石类型重复');
           const charm = byId(payload.charmBagItemId);
           return charmCompatible(s, charm, 'inlay', gem)
@@ -2966,6 +3020,7 @@
       if (data.artifact) artifactSkills.set(num(data.artifact.weaponId), data.artifact);
       const state = {
         role: { id: num(role.roleId ?? role.id), level: num(role.level), sect: num(role.sect), nickname: role.nickname },
+        primary: source.primaryOverride ?? data.primary ?? null,
         finalAttributes: source.statsOverride ?? data.stats,
         skills: data.skills.map((s) => s.skillDetail ? s : ({ skillId: s.id, currentLevel: s.level,
           skillDetail: { id: s.id, name: s.name, type: s.skillType, cd: s.cd, hitCount: s.hitCount,
@@ -3000,12 +3055,22 @@
       if (num(item.owner_id) === num(role.id)) return false;
       return item.target_id == null || item.target_id === '' || num(item.target_id) === num(role.id);
     }
-    function tradeCategory(template) {
-      const name = template?.name;
-      if (num(template?.gemLevel) > 0) return 'gem';
+    const GEM_NAME_PATTERN = /^(?:猫眼石|虎眼石|(?:纯净)?[黄蓝红绿]晶石|紫玉|变石|石榴石|尖晶石|(?:纯净)?(?:黄玉|皓石|月光石|碧玺)|血精石|祖母绿|[黄蓝红绿]冥石|[黄蓝红黑绿]宝石)\(\d+级\)$|^[黄蓝红绿]冥晶石\(\d+级·\d+级\)$/;
+    function isGemTemplate(template, name = template?.name, id = template?.id) {
+      const itemId = num(id ?? template?.id);
+      if (num(template?.gemLevel) > 0) return true;
+      if (typeof template?.gemType === 'string' && template.gemType.trim()) return true;
+      if (template?.gemAttributes && typeof template.gemAttributes === 'object' && !Array.isArray(template.gemAttributes))
+        return true;
+      if ((itemId >= 4000 && itemId <= 4119) || (itemId >= 50100000 && itemId <= 50999999) ||
+          (itemId >= 98051011 && itemId <= 98051095)) return true;
+      return typeof name === 'string' && GEM_NAME_PATTERN.test(name.trim());
+    }
+    function tradeCategory(template, name = template?.name, id = template?.id) {
+      if (isGemTemplate(template, name, id)) return 'gem';
       if (typeof name !== 'string') return '';
-      if (name === '棉布碎片' || /^\d级棉布$/.test(name)) return 'cotton';
-      if (name === '秘银碎片' || /^\d级秘银$/.test(name)) return 'mithril';
+      if (name === '棉布碎片' || /^\d+级棉布$/.test(name)) return 'cotton';
+      if (name === '秘银碎片' || /^\d+级秘银$/.test(name)) return 'mithril';
       if (name.endsWith('技能秘籍残页')) return 'fragment';
       if (name.startsWith('珍兽技能书·')) return 'book';
       return '';
@@ -3014,12 +3079,16 @@
       const template = asset?.display?.itemTmpl;
       return { id: num(asset?.bag?.itemId ?? template?.id), template, name: asset?.display?.itemName || template?.name };
     };
-    const tradeBagItem = bag => ({ id: num(bag?.itemId ?? bag?.itemTmpl?.id), template: bag?.itemTmpl, name: bag?.itemTmpl?.name });
+    const tradeBagItem = bag => ({
+      id: num(bag?.itemId ?? bag?.itemTmpl?.id),
+      template: bag?.itemTmpl,
+      name: bag?.name || bag?.itemName || bag?.itemTmpl?.name,
+    });
     const tradeNameMatches = (item, entry) => item === entry.name || item === entry.template?.name;
     const tradeSellMatches = (rule, entry) => !isExtractionCharm(entry.id) && (typeof rule.item === 'number'
-      ? rule.item === entry.id : rule.item === tradeCategory(entry.template));
+      ? rule.item === entry.id : rule.item === tradeCategory(entry.template, entry.name, entry.id));
     const tradeBuyMatches = (rule, entry) => !rule.item || (tradeCategoryKey(rule.item)
-      ? rule.item === tradeCategory(entry.template) : tradeNameMatches(rule.item, entry));
+      ? rule.item === tradeCategory(entry.template, entry.name, entry.id) : tradeNameMatches(rule.item, entry));
     const tradeNeedsTarget = item => !item || tradeCategoryKey(item);
     // The buyer a sell rule names: a full player name (client of 2026-11-24) or a role ID.
     const tradeTarget = rule => rule.targetName || rule.targetId;
@@ -3056,7 +3125,7 @@
       const checkPrice = prefs.sell.some(rule => rule.maxMode && tradeLotPrice(rule, rule.count) > TRADE_MAX_PRICE);
       const bag = checkPrice ? tradeStacks(s?.bagItems) : null;
       const warehouse = checkPrice && prefs.fromWarehouse ? tradeStacks(s?.warehouseItems) : null;
-      const inventory = checkPrice && s?.trade?.inventory ? tradeInventoryStacks(s.trade.inventory) : bag;
+      const inventory = checkPrice && s?.trade?.inventory ? tradeInventoryStacks(s.trade.inventory, s?.bagItems) : bag;
       return { sell: prefs.sell.map(rule => ({
         rule, reason: tradeSellReason(rule, s?.role) || tradeMaxPriceReason(rule, inventory, warehouse, bag),
       })),
@@ -3753,7 +3822,7 @@
     function tradeStacks(rows) {
       const stacks = new Map();
       for (const bag of array(rows)) {
-        if (bag?.id == null || bag.isBound || num(bag.count) <= 0) continue;
+        if (entityId(bag) == null || bag.isBound || num(bag.count) <= 0) continue;
         const item = tradeBagItem(bag);
         if (!item.id) continue;
         const group = stacks.get(item.id) || { ...item, name: bag.name || item.name, units: 0, largest: bag };
@@ -3763,11 +3832,38 @@
       }
       return stacks;
     }
-    function tradeInventoryStacks(inventory) {
-      return tradeStacks(array(inventory?.assets).filter(asset => asset?.kind === 'BAG').map(asset => {
+    function tradeInventoryStacks(inventory, bagItems) {
+      const bags = array(bagItems), byId = new Map(), byItemId = new Map();
+      for (const b of bags) {
+        const key = entityId(b);
+        if (key != null) byId.set(String(key), b);
+        const itemId = materialId(b);
+        if (itemId && b?.itemTmpl && !byItemId.has(itemId)) byItemId.set(itemId, b.itemTmpl);
+      }
+      const rows = [], seen = new Set();
+      for (const asset of array(inventory?.assets)) {
+        if (asset?.kind !== 'BAG') continue;
+        const bagKey = asset.bag?.id == null ? '' : String(asset.bag.id);
+        if (bagKey) seen.add(bagKey);
+        const live = bagKey ? byId.get(bagKey) : null;
         const { id, name, template } = tradeAsset(asset);
-        return { ...asset.bag, itemId: id, itemTmpl: template, name };
-      }));
+        const itemId = id || materialId(live);
+        rows.push({
+          ...live,
+          ...asset.bag,
+          id: asset.bag?.id ?? entityId(live),
+          itemId,
+          itemTmpl: template || live?.itemTmpl || byItemId.get(itemId),
+          name: name || live?.itemTmpl?.name,
+        });
+      }
+      for (const b of bags) {
+        const bagKey = entityId(b) == null ? '' : String(entityId(b));
+        if (!bagKey || seen.has(bagKey) || !b.itemTmpl) continue;
+        seen.add(bagKey);
+        rows.push({ ...b, id: entityId(b) });
+      }
+      return tradeStacks(rows);
     }
     function tradeLotCount(rule, item, stored) {
       const q = Math.min(rule.count, num(item.largest.count), item.units + num(stored?.units) - rule.keep);
@@ -3790,7 +3886,7 @@
       const label = '上架「' + (item.name || item.id) + '」×' + count + '（' + tradeAmount(price, currency) +
         '，单价 ' + tradeUnitText(price, count, currency) + '）' + (target ? '，指定 ' + target : '');
       // Only one target field is sent: the server accepts either, and how it treats both is unknown.
-      const a = tradeRequest('create', { mode: 'SALE', assets: [{ kind: 'BAG', id: String(item.largest.id), count }],
+      const a = tradeRequest('create', { mode: 'SALE', assets: [{ kind: 'BAG', id: String(entityId(item.largest)), count }],
         price, currency, ...targetName ? { targetNickname: targetName } : { targetId: targetId || null }, note: '' }, label);
       a.key = 'MARKET_COMMAND:create:' + JSON.stringify([rule.id, item.id]);
       return a;
@@ -3803,7 +3899,7 @@
       if (!s.trade?.mine || !s.trade.inventory) return [];
       const active = tradeActiveSells(s, prefs), room = TRADE_MAX_LISTINGS - tradeOpenListings(s.trade.mine);
       if (!active.length || room <= 0) return [];
-      const items = [...tradeInventoryStacks(s.trade.inventory).values()];
+      const items = [...tradeInventoryStacks(s.trade.inventory, s.bagItems).values()];
       const warehouse = prefs.fromWarehouse ? tradeStacks(s.warehouseItems) : null;
       return active.flatMap(rule => items.map(item => tradeSellPlan(rule, item, warehouse?.get(item.id))).filter(Boolean))
         .slice(0, room);
@@ -4181,7 +4277,7 @@
       const id = materialId(b);
       if (isWanling(b)) return true;
       if (id >= 5038 && id <= 5043) return true;
-      if (num(b?.itemTmpl?.gemLevel) >= 1) return true;
+      if (isGemTemplate(b?.itemTmpl, b?.itemTmpl?.name, id)) return true;
       if (String(b?.itemTmpl?.name || '').includes('冥')) return true;
       return false;
     };
@@ -5263,7 +5359,7 @@
         const known = { GEM_INLAY: [5053, 5052], GEM_SYNTH: [5058, 5059], GEM_REMOVE: [5055, 5069], GEM_POLISH: [5060] }[mode] || [];
         const oldGem = eq && gemTemplate(s, slots(eq)[current.selectedRemoveGemIndex]);
         const requiresAdvanced = requiresAdvancedGemRemoval(oldGem);
-        const preferred = mode === 'GEM_SYNTH' && level(current.selectedSynthGems?.[0] || {}) === 5 ? 5059 : known[0];
+        const preferred = mode === 'GEM_SYNTH' && level(current.selectedSynthGems?.[0] || {}) >= 5 ? 5059 : known[0];
         return array(s.bagItems).filter((b) => charmUsable(s, b) && (known.includes(id(b)) || fn && num(b.itemTmpl.functionType) === fn) && !(mode === 'GEM_REMOVE' && requiresAdvanced && id(b) === 5055))
           .sort((a, b) => Number(id(b) === preferred) - Number(id(a) === preferred) || bound(a, b));
       }

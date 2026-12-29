@@ -1584,6 +1584,7 @@ import { TLPolicy } from './policy.mjs';
             entries = this.cache.viewedPlayers || (this.cache.viewedPlayers = new Map()), id = P.num(role.id);
           entries.delete(id);
           entries.set(id, { role: { id, level: role.level, sect: role.sect, nickname: role.nickname },
+            primary: copy(data.primary),
             skills: copy(data.skills), equipments: copy(data.equipments), gemInfo: copy(data.gemInfo),
             equipSets: copy(data.equipSets), at: Date.now() });
           while (entries.size > 5) entries.delete(entries.keys().next().value);
@@ -2029,6 +2030,7 @@ import { TLPolicy } from './policy.mjs';
           allEquipTemplates: c.allEquipTemplates,
           shopItems: copy(shop?.items) || [],
           potionTemplates: this.cache.potions,
+          primary: copy(c.primary),
           finalAttributes: copy(c.finalAttributes),
           ...scoringState(c, this, this.scoringPrefs?.() || P.DEFAULTS),
           maxAttrs: { hp: P.num(c.finalAttributes?.hp), mp: P.num(c.finalAttributes?.mp) },

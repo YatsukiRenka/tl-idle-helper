@@ -723,6 +723,7 @@ import { TLRuntime } from '../core/runtime.mjs';
           weights = P.combatWeights(state, combat), ctx = P.combatContext(state, combat),
           worn = state.equipments.filter((e) => e.isEquipped),
           structural = JSON.stringify([mode, prefs.gear.scoring, prefs.gear.weights, state.role?.id, state.role?.level,
+            state.primary?.rates, state.primary?.total,
             worn.map(MarketScore.equipmentSignature), !!ctx, weights !== null,
             // A locked worn item cannot be replaced, which changes every gain of its slot.
             worn.map((e) => P.wornReplaceable(e, state)),
@@ -752,7 +753,7 @@ import { TLRuntime } from '../core/runtime.mjs';
       static score(entry, type, view) {
         if (!Object.hasOwn(entry.scores, type))
           entry.scores[type] = type === 'power'
-            ? P.scoreStats(P.equipmentStats(entry.eq, view.state.gemInfos), P.WEIGHTS)
+            ? P.scoreStats(P.equipmentStats(entry.eq, view.state.gemInfos, view.state.primary), P.WEIGHTS)
             : P.equipmentScore(entry.eq, view.state, view.combat);
         return entry.scores[type];
       }
@@ -1109,6 +1110,7 @@ import { TLRuntime } from '../core/runtime.mjs';
               skills: copy(field('skills')),
               characterSkills: copy(field('characterSkills')),
               maps: field('maps'),
+              primary: copy(field('primary')),
               finalAttributes: copy(field('finalAttributes')),
               pets: this.controller.bridge.petListRequired ? null : this.controller.bridge.cache.pets?.state ?? null,
               ...scoringState(c, this.controller.bridge, this.controller.prefs, true),

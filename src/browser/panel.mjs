@@ -1715,7 +1715,7 @@ footer{position:absolute;bottom:0;width:100%;flex-wrap:wrap;justify-content:cent
             f('使用合成符', 'gems.synthCharm', { dependsOn: 'gems.synth', help: '开启后自动合成会放入匹配的合成符；关闭则只用宝石合成，不消耗合成符。智能成本最优模式下，1级永远不消耗合成符，2级及以上有符用2颗加符、无符用5颗。' }) +
             f('无合成符时不合成3级及以上宝石', 'gems.requireCharmFromLevel3') +
             f('材料不足时从仓库取出', 'gems.fromWarehouse', { help: HELP.gemsWarehouse, dependsOn: 'gems.synth' }) +
-            f('宝石目标等级', 'gems.maxLevel', { max: 6, unit: '级' }) +
+            f('宝石目标等级', 'gems.maxLevel', { max: 9, unit: '级' }) +
             f('最低合成成功率', 'gems.minSynthSuccess', { max: 100, unit: '%', dependsOn: 'gems.synth' }) +
             f('每日宝石操作上限', 'gems.maxPerDay', { unit: '次', help: '0 不限' }), true) +
             g('铁匠', f('自动鉴定50级以上武器', 'smithy.appraisal'));
