@@ -7,7 +7,8 @@ import { TLPanel } from './panel.mjs';
 
   if (
     location.protocol === 'https:' &&
-    ((location.hostname === 'tl.jayczee.top' && location.port === '1212') ||
+    ((location.hostname === 'gjtl.jayczee.top' && location.port === '') ||
+      (location.hostname === 'tl.jayczee.top' && location.port === '1212') ||
       (location.hostname === 'tl2.jayczee.top' && location.port === '11212') ||
       (location.hostname === 'tl3.jayczee.top' && location.port === '11212')) &&
     window.top === window

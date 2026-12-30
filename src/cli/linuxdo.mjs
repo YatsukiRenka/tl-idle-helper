@@ -1,12 +1,14 @@
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import https, { Agent } from 'node:https';
-import { SITE_HOSTS } from '../node/connection.mjs';
+import { DEFAULT_SITE, SITE_ERROR, SITE_HOSTS } from '../node/connection.mjs';
 
 const HANDOFF_PATH = '/linuxdo';
 const HANDOFF_TIMEOUT = 3 * 60 * 1000;
 const REQUEST_TIMEOUT = 15_000;
 const RESPONSE_LIMIT = 64 * 1024;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const MAX_REDIRECTS = 5;
 const SUCCESS_PAGE = '登录信息已交给命令行，可以关闭此页';
 
 export const LINUXDO_USERSCRIPT_URL = 'https://raw.githubusercontent.com/YatsukiRenka/tl-idle-helper/main/tl-autopilot.user.js';
@@ -94,14 +96,14 @@ export function canOpenSystemBrowser({ platform = process.platform, env = proces
   return platform === 'linux' && Boolean(env?.DISPLAY || env?.WAYLAND_DISPLAY);
 }
 
-export function linuxDoCodeAddress(site = 'tl', siteHosts = SITE_HOSTS) {
+export function linuxDoCodeAddress(site = DEFAULT_SITE, siteHosts = SITE_HOSTS) {
   const host = siteHosts[site];
-  if (!host) throw new Error('站点必须是 tl、tl2 或 tl3');
+  if (!host) throw new Error(SITE_ERROR);
   return `https://${host}/?tl-cli=code`;
 }
 
-export function parseLinuxDoCode(value, fallbackSite = 'tl', siteHosts = SITE_HOSTS) {
-  if (!siteHosts[fallbackSite]) throw new Error('站点必须是 tl、tl2 或 tl3');
+export function parseLinuxDoCode(value, fallbackSite = DEFAULT_SITE, siteHosts = SITE_HOSTS) {
+  if (!siteHosts[fallbackSite]) throw new Error(SITE_ERROR);
   const code = typeof value === 'string' ? value.trim() : '';
   if (!code || /[\r\n\t]/u.test(code)) throw new Error('请输入有效的 linux.do 登录码');
 
@@ -125,9 +127,20 @@ export function parseLinuxDoCode(value, fallbackSite = 'tl', siteHosts = SITE_HO
   return { site: fallbackSite, ticket: code };
 }
 
-function requestJson(url, { httpsModule = https, timeoutMs = REQUEST_TIMEOUT, signal } = {}) {
+function requestJson(url, {
+  httpsModule = https,
+  timeoutMs = REQUEST_TIMEOUT,
+  signal,
+  allowedHosts = new Set(),
+  maxRedirects = MAX_REDIRECTS,
+  secrets = [],
+} = {}) {
   return new Promise((resolve, reject) => {
-    let request, settled = false;
+    let currentRequest = null;
+    let settled = false;
+    const effectiveTimeout = Math.max(1, timeoutMs);
+    const deadline = Date.now() + effectiveTimeout;
+    const redactSecrets = [url.searchParams.get('ticket'), ...secrets];
     const finish = (error, value) => {
       if (settled) return;
       settled = true;
@@ -136,49 +149,100 @@ function requestJson(url, { httpsModule = https, timeoutMs = REQUEST_TIMEOUT, si
       else resolve(value);
     };
     const failRequest = (error) => {
-      request?.destroy(error);
+      currentRequest?.destroy(error);
       finish(error);
     };
     const hardTimeout = setTimeout(() => {
       failRequest(new Error('linux.do 登录信息请求超时'));
-    }, Math.max(1, timeoutMs));
-    try {
-      request = httpsModule.get(url, { timeout: timeoutMs, agent: new Agent(), signal }, (response) => {
-        let body = '';
-        response.setEncoding('utf8');
-        response.on('data', (chunk) => {
-          body += chunk;
-          if (Buffer.byteLength(body, 'utf8') > RESPONSE_LIMIT) {
-            failRequest(new Error('linux.do 登录信息响应过大'));
-          }
-        });
-        response.on('error', (error) => finish(error));
-        response.on('end', () => {
-          if (response.statusCode < 200 || response.statusCode >= 300) {
-            const fallback = `linux.do 登录信息请求失败（HTTP ${response.statusCode}）`;
-            let result;
-            try {
-              result = JSON.parse(body);
-            } catch {
-              result = null;
+    }, effectiveTimeout);
+
+    const send = (currentUrl, redirects) => {
+      if (settled) return;
+      if (signal?.aborted) {
+        finish(new Error('已取消'));
+        return;
+      }
+      const remaining = redirects === 0 ? timeoutMs : deadline - Date.now();
+      if (redirects > 0 && remaining <= 0) {
+        finish(new Error('linux.do 登录信息请求超时'));
+        return;
+      }
+      let request;
+      try {
+        request = httpsModule.get(currentUrl, { timeout: remaining, agent: new Agent(), signal }, (response) => {
+          if (settled || currentRequest !== request) return;
+          const location = response.headers?.location;
+          if (REDIRECT_STATUSES.has(response.statusCode) && typeof location === 'string' && location.trim()) {
+            response.resume?.();
+            if (redirects >= maxRedirects) {
+              finish(new Error('linux.do 登录信息重定向次数过多'));
+              return;
             }
-            finish(new Error(safeMessage(result?.message, fallback,
-              [url.searchParams.get('ticket'), result?.password])));
+            let nextUrl;
+            try {
+              nextUrl = new URL(location, currentUrl);
+            } catch {
+              finish(new Error('linux.do 登录信息重定向地址无效'));
+              return;
+            }
+            if (nextUrl.protocol !== 'https:' || !allowedHosts.has(nextUrl.host.toLowerCase())) {
+              finish(new Error(safeMessage(
+                `linux.do 登录信息重定向到不受信任的地址：${nextUrl.protocol}//${nextUrl.host}`,
+                'linux.do 登录信息重定向地址不受信任',
+                [...redactSecrets, nextUrl.searchParams.get('ticket')],
+              )));
+              return;
+            }
+            send(nextUrl, redirects + 1);
             return;
           }
-          try {
-            finish(null, JSON.parse(body));
-          } catch (error) {
-            finish(new Error('linux.do 登录信息响应格式无效', { cause: error }));
-          }
+          let body = '';
+          response.setEncoding('utf8');
+          response.on('data', (chunk) => {
+            if (settled || currentRequest !== request) return;
+            body += chunk;
+            if (Buffer.byteLength(body, 'utf8') > RESPONSE_LIMIT) {
+              failRequest(new Error('linux.do 登录信息响应过大'));
+            }
+          });
+          response.on('error', (error) => {
+            if (currentRequest === request) finish(error);
+          });
+          response.on('end', () => {
+            if (settled || currentRequest !== request) return;
+            if (response.statusCode < 200 || response.statusCode >= 300) {
+              const fallback = `linux.do 登录信息请求失败（HTTP ${response.statusCode}）`;
+              let result;
+              try {
+                result = JSON.parse(body);
+              } catch {
+                result = null;
+              }
+              finish(new Error(safeMessage(result?.message, fallback,
+                [...redactSecrets, currentUrl.searchParams.get('ticket'), result?.password])));
+              return;
+            }
+            try {
+              finish(null, JSON.parse(body));
+            } catch (error) {
+              finish(new Error('linux.do 登录信息响应格式无效', { cause: error }));
+            }
+          });
         });
+      } catch (error) {
+        finish(error);
+        return;
+      }
+      currentRequest = request;
+      request.setTimeout?.(remaining, () => {
+        if (currentRequest === request) failRequest(new Error('linux.do 登录信息请求超时'));
       });
-    } catch (error) {
-      finish(error);
-      return;
-    }
-    request.setTimeout?.(timeoutMs, () => failRequest(new Error('linux.do 登录信息请求超时')));
-    request.on('error', (error) => finish(error));
+      request.on('error', (error) => {
+        if (currentRequest === request) finish(error);
+      });
+    };
+
+    send(url, 0);
   });
 }
 
@@ -189,11 +253,18 @@ export async function exchangeLinuxDoTicket(ticket, site, {
   signal,
 } = {}) {
   const host = siteHosts[site];
-  if (!host) throw new Error('站点必须是 tl、tl2 或 tl3');
+  if (!host) throw new Error(SITE_ERROR);
 
+  const allowedHosts = new Set(Object.values(siteHosts).map((value) => String(value).toLowerCase()));
   const url = new URL('/api/auth/ticket', `https://${host}`);
   url.searchParams.set('ticket', ticket);
-  const result = await requestJson(url, { httpsModule, timeoutMs, signal });
+  const result = await requestJson(url, {
+    httpsModule,
+    timeoutMs,
+    signal,
+    allowedHosts,
+    secrets: [ticket],
+  });
   if (!result || typeof result !== 'object' || Array.isArray(result)) {
     throw new Error('linux.do 登录信息响应格式无效');
   }
@@ -216,7 +287,7 @@ function closeServer(server) {
 }
 
 async function receiveLocalLinuxDoLogin({
-  site = 'tl',
+  site = DEFAULT_SITE,
   onAddress = (address) => process.stdout.write(`请在浏览器打开：${address}\n`),
   openBrowser = openSystemBrowser,
   exchangeTicket = exchangeLinuxDoTicket,
@@ -226,7 +297,7 @@ async function receiveLocalLinuxDoLogin({
   signal,
   onTicket = () => {},
 } = {}) {
-  if (!SITE_HOSTS[site]) throw new Error('站点必须是 tl、tl2 或 tl3');
+  if (!SITE_HOSTS[site]) throw new Error(SITE_ERROR);
   if (signal?.aborted) throw new Error('已取消');
 
   let accepted = false;
@@ -335,13 +406,13 @@ async function exchangeAndSaveCode(code, site, { exchangeTicket, saveCredentials
 
 async function receiveLinuxDoLoginWithCode(options) {
   const {
-    site = 'tl', code = '', readCode, noBrowser = false, onCodeAddress = (address) =>
+    site = DEFAULT_SITE, code = '', readCode, noBrowser = false, onCodeAddress = (address) =>
       process.stdout.write(`请在浏览器中打开 ${address} 获取登录码\n`),
     onAddress, openBrowser = openSystemBrowser, exchangeTicket = exchangeLinuxDoTicket,
     saveCredentials = (credentials) => credentials, timeoutMs = HANDOFF_TIMEOUT,
     serverFactory = createServer, signal, platform = process.platform, env = process.env,
   } = options;
-  if (!SITE_HOSTS[site]) throw new Error('站点必须是 tl、tl2 或 tl3');
+  if (!SITE_HOSTS[site]) throw new Error(SITE_ERROR);
   if (signal?.aborted) throw new Error('已取消');
   onCodeAddress(linuxDoCodeAddress(site));
 

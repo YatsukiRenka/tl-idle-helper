@@ -3,8 +3,9 @@ import { cp, lstat, mkdir, mkdtemp, open, readFile, realpath, rename, rm } from 
 import path from 'node:path';
 import { acquireLocalLock } from './lock.mjs';
 import { renameWithRetry } from './rename-retry.mjs';
+import { SITE_ERROR, SITE_HOSTS } from './connection.mjs';
 
-const SITES = new Set(['tl', 'tl2', 'tl3']);
+const SITES = new Set(Object.keys(SITE_HOSTS));
 const ACCOUNT_ID = /^[A-Za-z0-9_-]{1,48}$/;
 
 function accountsFile(home) {
@@ -124,7 +125,7 @@ async function updateAccounts(home, update) {
 }
 
 function validateAccount({ site, username, password, name }) {
-  if (!SITES.has(site)) throw new Error('站点必须是 tl、tl2 或 tl3');
+  if (!SITES.has(site)) throw new Error(SITE_ERROR);
   if (typeof username !== 'string' || !username.trim()) throw new Error('账号不能为空');
   if (/[\r\n]/.test(username) || /[\r\n]/.test(name || '')) throw new Error('账号和显示名不能包含换行');
   if (typeof password !== 'string' || !password) throw new Error('密码不能为空');

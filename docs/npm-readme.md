@@ -2,7 +2,7 @@
 
 [![npm](https://img.shields.io/npm/v/tl-idle-helper?logo=npm)](https://www.npmjs.com/package/tl-idle-helper) [![Node.js](https://img.shields.io/node/v/tl-idle-helper?label=Node.js&logo=nodedotjs)](https://nodejs.org/) [![构建](https://img.shields.io/github/actions/workflow/status/YatsukiRenka/tl-idle-helper/cli-release.yml?label=%E6%9E%84%E5%BB%BA)](https://github.com/YatsukiRenka/tl-idle-helper/actions/workflows/cli-release.yml) [![许可证](https://img.shields.io/github/license/YatsukiRenka/tl-idle-helper?label=%E8%AE%B8%E5%8F%AF%E8%AF%81)](https://github.com/YatsukiRenka/tl-idle-helper/blob/main/LICENSE)
 
-网页游戏「天龙八部挂机版」（`jayczee.top` 的 tl、tl2、tl3 站点）的终端客户端，内置 TL挂机助手的托管逻辑。不用开浏览器就能同时挂多个账号，也可以手动玩：战斗、选图、组队、背包、装备、技能、商店、聊天都能在终端里操作。适合常开的电脑和 VPS。
+网页游戏「天龙八部挂机版」（`gjtl.jayczee.top`，兼容 `tl`、`tl2`、`tl3` 站点）的终端客户端，内置 TL挂机助手的托管逻辑。不用开浏览器就能同时挂多个账号，也可以手动玩：战斗、选图、组队、背包、装备、技能、商店、聊天都能在终端里操作。适合常开的电脑和 VPS。
 
 想在浏览器里挂机，用同一套托管逻辑的[油猴脚本](https://github.com/YatsukiRenka/tl-idle-helper#readme)。
 

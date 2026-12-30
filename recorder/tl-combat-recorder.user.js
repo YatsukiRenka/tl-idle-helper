@@ -1,8 +1,9 @@
 // ==UserScript==
 // @name TL战斗数据记录器
 // @namespace https://github.com/YatsukiRenka/tl-idle-helper
-// @version 0.1.9
+// @version 0.1.10
 // @description 本地记录自身战斗数据用于评分校准，不上传任何数据。
+// @match https://gjtl.jayczee.top/*
 // @match https://tl.jayczee.top/*
 // @match https://tl2.jayczee.top/*
 // @match https://tl3.jayczee.top/*
@@ -346,7 +347,7 @@
       const hours = Object.keys(this.data.hours), configs = Object.values(this.data.configs);
       return { battleHours: Object.values(this.data.hours).reduce((n, b) => n + b.battle, 0) / 3600000, configs: configs.length, hours: hours.length, samples: configs.reduce((n, c) => n + c.out.length + c.in.length, 0), bytes: JSON.stringify(this.data).length, since: hours.length ? Math.min(...hours.map(k => Number(k.split('|')[0]))) * 3600000 : null };
     }
-    exportData(meta) { return { format: 'tl-combat-data', version: 1, recorder: '0.1.9', exportedAt: this.now(), ...meta, data: clone(this.data) }; }
+    exportData(meta) { return { format: 'tl-combat-data', version: 1, recorder: '0.1.10', exportedAt: this.now(), ...meta, data: clone(this.data) }; }
   }
   // The battle lane (client of 2026-12-01) sends a full COMBAT_STATE now and then and BATTLE_DELTA frames in between:
   // [path, value] changes on the frame `base` of the same session, every key on a path existing. Null when it does not fit.

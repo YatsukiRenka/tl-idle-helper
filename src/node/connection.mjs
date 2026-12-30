@@ -8,11 +8,67 @@ function connectionNotReady(message) {
   return error;
 }
 
+export const DEFAULT_SITE = 'gjtl';
+
 export const SITE_HOSTS = Object.freeze({
+  gjtl: 'gjtl.jayczee.top',
   tl: 'tl.jayczee.top:1212',
   tl2: 'tl2.jayczee.top:11212',
   tl3: 'tl3.jayczee.top:11212',
 });
+
+export const SITE_LIST = Object.freeze(Object.keys(SITE_HOSTS));
+export const SITE_ERROR = '站点必须是 gjtl、tl、tl2 或 tl3';
+
+const KNOWN_SITE_HOSTS = new Set(Object.values(SITE_HOSTS).map((host) => host.toLowerCase()));
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+const MAX_REDIRECTS = 5;
+
+function isLoopbackHost(hostname) {
+  return LOOPBACK_HOSTS.has(String(hostname || '').toLowerCase());
+}
+
+export function isAllowedRedirect(fromUrl, toUrl) {
+  let from, to;
+  try {
+    from = fromUrl instanceof URL ? fromUrl : new URL(fromUrl);
+    to = toUrl instanceof URL ? toUrl : new URL(toUrl);
+  } catch {
+    return false;
+  }
+  if (from.protocol === 'wss:') {
+    if (to.protocol !== 'wss:') return false;
+  } else if (from.protocol === 'ws:') {
+    if (to.protocol !== 'ws:' && to.protocol !== 'wss:') return false;
+  } else {
+    return false;
+  }
+  if (KNOWN_SITE_HOSTS.has(to.host.toLowerCase())) return true;
+  return isLoopbackHost(from.hostname) && isLoopbackHost(to.hostname);
+}
+
+function attachRedirectGuard(socket, initialUrl, onAllowed) {
+  let currentUrl = initialUrl;
+  socket.on?.('redirect', (redirectUrl, request) => {
+    let nextUrl;
+    try {
+      nextUrl = new URL(redirectUrl);
+    } catch {
+      socket.terminate?.();
+      if (!socket.terminate) socket.close();
+      return;
+    }
+    if (!isAllowedRedirect(currentUrl, nextUrl)) {
+      socket.terminate?.();
+      if (!socket.terminate) socket.close();
+      return;
+    }
+    currentUrl = nextUrl.href;
+    const nextOrigin = pageOrigin(nextUrl);
+    request?.setHeader?.('Origin', nextOrigin);
+    onAllowed?.(nextUrl, nextOrigin);
+  });
+}
 
 const DEFAULT_TIMINGS = Object.freeze({
   primaryRetry: 3000,
@@ -128,6 +184,8 @@ export class GameConnection extends EventTarget {
     this.account = account;
     this.url = mainUrl(account, options.url).href;
     this.origin = pageOrigin(new URL(this.url));
+    this.activeUrl = this.url;
+    this.activeOrigin = this.origin;
     this.WebSocketImpl = options.WebSocketImpl || WebSocket;
     this.timings = { ...DEFAULT_TIMINGS, ...options.timings };
 
@@ -387,6 +445,8 @@ export class GameConnection extends EventTarget {
     if (this.stopped || this.terminal) return;
     const retryAttempt = this.retryStartedAt !== null;
     this._clearPrimaryTimers();
+    this.activeUrl = this.url;
+    this.activeOrigin = this.origin;
     this.battleReady = false;
     this.messagesReadyBefore = false;
     this.localRoleId = null;
@@ -399,7 +459,12 @@ export class GameConnection extends EventTarget {
 
     let socket;
     try {
-      socket = new this.WebSocketImpl(this.url, { origin: this.origin, agent: false });
+      socket = new this.WebSocketImpl(this.url, {
+        origin: this.origin,
+        agent: false,
+        followRedirects: true,
+        maxRedirects: MAX_REDIRECTS,
+      });
     } catch (error) {
       this._retryAfterSocketFailure(error);
       return;
@@ -407,6 +472,12 @@ export class GameConnection extends EventTarget {
 
     const generation = ++this.primaryGeneration;
     this.primary = socket;
+    attachRedirectGuard(socket, this.url, (nextUrl, nextOrigin) => {
+      if (this.primary === socket && generation === this.primaryGeneration) {
+        this.activeUrl = nextUrl.href;
+        this.activeOrigin = nextOrigin;
+      }
+    });
     const facade = new PrimaryFacade(this, socket, this.url);
     this.facade = facade;
     this.dispatchEvent(event('socket', facade));
@@ -911,13 +982,20 @@ export class GameConnection extends EventTarget {
     channel.frame = null;
     channel.ticket = { primary: data.primary, key: data.key };
 
+    const targetUrl = laneUrl(this.activeUrl, channel.lane);
     let socket;
     try {
-      socket = new this.WebSocketImpl(laneUrl(this.url, channel.lane), { origin: this.origin, agent: false });
+      socket = new this.WebSocketImpl(targetUrl, {
+        origin: this.activeOrigin,
+        agent: false,
+        followRedirects: true,
+        maxRedirects: MAX_REDIRECTS,
+      });
     } catch {
       this._scheduleLaneRetry(channel);
       return;
     }
+    attachRedirectGuard(socket, targetUrl);
     channel.socket = socket;
     channel.ready = false;
     channel.readyTimer = setTimeout(() => {

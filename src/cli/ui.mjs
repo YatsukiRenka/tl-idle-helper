@@ -17,6 +17,7 @@ import { ActionBarDividersContext, findMouseTarget, FocusContext, HoverContext, 
   ScreenActionsContext, Selectable, SubTabs, listMove, useFocusZone, useListWindow, useRequestFocus } from './ui-layout.mjs';
 import { actionMatches, ActionBar, RowMenu, runButton, useClientFocus } from './ui-navigation.mjs';
 import { sectName } from '../node/names.mjs';
+import { DEFAULT_SITE, SITE_LIST } from '../node/connection.mjs';
 import { configExportName } from './config-export.mjs';
 
 const html = htm.bind(React.createElement);
@@ -614,7 +615,7 @@ export function ClientApp({
     const controller = new AbortController();
     closeOverlay();
     setOverlay({ type: 'addAccount', field: 'mode', linuxdo: false,
-      values: { site: 'tl', username: '', code: '', name: '' }, passwordLength: 0,
+      values: { site: DEFAULT_SITE, username: '', code: '', name: '' }, passwordLength: 0,
       busy: false, error: '', address: '', controller });
   }, [closeOverlay, setOverlay]);
 
@@ -1081,16 +1082,17 @@ export function ClientApp({
       return true;
     }
     if (active.field === 'site' && (key.leftArrow || key.rightArrow)) {
-      const sites = ['tl', 'tl2', 'tl3'];
-      const next = (sites.indexOf(active.values.site) + (key.rightArrow ? 1 : 2)) % sites.length;
-      setOverlay({ ...active, values: { ...active.values, site: sites[next] }, error: '' });
+      const current = SITE_LIST.indexOf(active.values.site);
+      const siteIndex = current < 0 ? 0 : current;
+      const next = (siteIndex + (key.rightArrow ? 1 : SITE_LIST.length - 1)) % SITE_LIST.length;
+      setOverlay({ ...active, values: { ...active.values, site: SITE_LIST[next] }, error: '' });
       return true;
     }
-    if (active.field === 'site' && ['1', '2', '3'].includes(input)) {
-      setOverlay({ ...active, values: { ...active.values, site: ['tl', 'tl2', 'tl3'][Number(input) - 1] }, error: '' });
+    if (active.field === 'site' && ['1', '2', '3', '4'].includes(input)) {
+      setOverlay({ ...active, values: { ...active.values, site: SITE_LIST[Number(input) - 1] }, error: '' });
       return true;
     }
-    if (active.field === 'site' && ['tl', 'tl2', 'tl3'].includes(input.toLowerCase())) {
+    if (active.field === 'site' && SITE_LIST.includes(input.toLowerCase())) {
       setOverlay({ ...active, values: { ...active.values, site: input.toLowerCase() }, error: '' });
       return true;
     }
@@ -1395,7 +1397,7 @@ export function ClientApp({
     }
     if (active.field === 'site') {
       const site = pasted.trim().toLowerCase();
-      if (['tl', 'tl2', 'tl3'].includes(site)) {
+      if (SITE_LIST.includes(site)) {
         setOverlay({ ...active, values: { ...active.values, site }, error: '' });
       }
       return;

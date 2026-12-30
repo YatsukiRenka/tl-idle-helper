@@ -259,7 +259,7 @@ export function UiOverlay({ overlay, columns, rows, joinBottom, wide, onRow, onW
         hint=${`编辑${label}`} onClick=${!busy ? () => onRow(id) : undefined}>
         ${`${field === id ? '› ' : '  '}${label}：${value || ' '}`}
       </${Selectable}>`)}
-      ${field === 'site' && !busy ? hints('←/→ 或 1 tl　2 tl2　3 tl3') : null}
+      ${field === 'site' && !busy ? hints('←/→ 或 1 gjtl　2 tl　3 tl2　4 tl3') : null}
       ${field === 'mode' ? hints('←/→ 或 1 账号密码　2 linux.do') : null}
       ${linuxdo ? html`<${React.Fragment}>
         <${Text} wrap="truncate-end">${`登录码地址：${codeAddress || linuxDoCodeAddress(values.site)}`}</${Text}>

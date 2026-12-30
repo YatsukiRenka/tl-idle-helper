@@ -7,6 +7,7 @@ import { parseArgs } from 'node:util';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { addAccount, assertUniqueAccounts, findAccount, isAccountOffline, readAccounts, removeAccount, selectAccount, setAccount } from '../node/accounts.mjs';
+import { DEFAULT_SITE, SITE_ERROR, SITE_HOSTS } from '../node/connection.mjs';
 import { resolveHome } from '../node/home.mjs';
 import { LINUXDO_USERSCRIPT_URL, receiveLinuxDoLogin } from './linuxdo.mjs';
 import { createSupervisor } from './supervisor.mjs';
@@ -20,7 +21,7 @@ import { createUpdater, latestRelease, downloadUpdate, newerBundle, UPDATE_RESTA
 import { cliVersion } from './version.mjs';
 
 export { cliVersion as version };
-const sites = new Set(['tl', 'tl2', 'tl3']);
+const sites = new Set(Object.keys(SITE_HOSTS));
 const optionNames = ['help', 'version', 'site', 'username', 'name', 'yes', 'purge', 'autostart', 'relogin-after', 'linuxdo',
   'no-browser', 'preview', 'keep-settings', 'overwrite-settings', 'overwrite-records'];
 
@@ -30,8 +31,8 @@ export function helpText() {
 用法：
   tl
   tl accounts list
-  tl accounts add [--site tl|tl2|tl3] [--username 账号] [--name 显示名] [--relogin-after 分钟]
-  tl accounts add --linuxdo [--site tl|tl2|tl3] [--name 显示名] [--no-browser]
+  tl accounts add [--site gjtl|tl|tl2|tl3] [--username 账号] [--name 显示名] [--relogin-after 分钟]
+  tl accounts add --linuxdo [--site gjtl|tl|tl2|tl3] [--name 显示名] [--no-browser]
   tl accounts export <名称|id> [文件或目录]    只导出该角色的托管设置
   tl accounts import <名称|id> <file> [--preview] [--keep-settings | --overwrite-settings 角色ID,...] [--overwrite-records 角色ID,...]
   tl accounts set <名称|id> [--name 显示名] [--autostart on|off] [--relogin-after 分钟]
@@ -188,7 +189,7 @@ async function askHidden(query, input, output) {
 
 async function collectAccountInput(values, io) {
   const { stdin, stderr } = io;
-  const site = (values.site ?? 'tl').trim().toLowerCase();
+  const site = (values.site ?? DEFAULT_SITE).trim().toLowerCase();
   if (!stdin.isTTY) {
     const lines = await readInputLines(stdin);
     let index = 0;
@@ -251,8 +252,8 @@ async function addAccountCommand(home, values, io, linuxDoLogin) {
   io.stdout.write('账号密码以明文保存在本机配置目录。\n');
   let account;
   if (values.linuxdo) {
-    const site = (values.site ?? 'tl').trim().toLowerCase();
-    if (!sites.has(site)) throw new Error('站点必须是 tl、tl2 或 tl3');
+    const site = (values.site ?? DEFAULT_SITE).trim().toLowerCase();
+    if (!sites.has(site)) throw new Error(SITE_ERROR);
     if (/[\r\n]/.test(values.name ?? '')) throw new Error('显示名不能包含换行');
     const login = await linuxDoLogin({
       site,
